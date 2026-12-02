@@ -37,7 +37,7 @@ from nvflare.app_opt.job_launcher.study_runtime import (
     resolve_study_runtime,
     study_runtime_file_path,
 )
-from nvflare.private.fed.client.task_runtime import get_job_launch_options
+from nvflare.private.fed.client.task_runtime import get_job_launch_options, get_job_parent_environment
 from nvflare.utils.job_launcher_utils import add_custom_dir_to_path, get_credential_env
 from nvflare.utils.process_utils import ProcessAdapter, spawn_process
 
@@ -140,7 +140,7 @@ class ProcessJobLauncher(JobLauncherSpec):
 
     def _job_environment(self, job_meta, fl_ctx):
         options = get_job_launch_options(fl_ctx)
-        new_env = os.environ.copy() if options.environment is None else dict(options.environment)
+        new_env = dict(get_job_parent_environment(fl_ctx) if options.environment is None else options.environment)
         workspace_obj: Workspace = fl_ctx.get_prop(FLContextKey.WORKSPACE_OBJECT)
         runtime_file = study_runtime_file_path(workspace_obj.get_root_dir())
         if options.apply_study_runtime and os.path.exists(runtime_file):

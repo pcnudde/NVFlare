@@ -30,6 +30,7 @@ from nvflare.app_common.job_launcher.client_process_launcher import ClientProces
 from nvflare.app_common.job_launcher.process_launcher import ProcessHandle, ProcessJobLauncher
 from nvflare.app_common.job_launcher.server_process_launcher import ServerProcessJobLauncher
 from nvflare.client.cell.bootstrap import bootstrap_file_name
+from nvflare.private.fed.client.task_runtime import JOB_LAUNCH_OPTIONS, JOB_PARENT_ENVIRONMENT, JobLaunchOptions
 from tests.timing_utils import isolate_time
 
 
@@ -243,6 +244,32 @@ def test_runtime_is_optional_and_legacy_is_ignored(tmp_path, monkeypatch, legacy
     with mock.patch("nvflare.app_common.job_launcher.process_launcher.spawn_process") as spawn:
         DummyLauncher().launch_job({JobConstants.JOB_ID: "job"}, _build_fl_ctx(DummyWorkspace(tmp_path)))
     assert spawn.call_args.args[1] == expected_env
+
+
+def test_job_environment_starts_from_the_environment_captured_at_job_start(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    captured = {"CUDA_VISIBLE_DEVICES": "0"}
+    custom_path = str(tmp_path / "custom")
+    ctx = _build_fl_ctx(DummyWorkspace(tmp_path, custom_path))
+    ctx.set_prop(JOB_PARENT_ENVIRONMENT, captured, private=True, sticky=False)
+    with mock.patch("nvflare.app_common.job_launcher.process_launcher.spawn_process") as spawn:
+        DummyLauncher().launch_job({JobConstants.JOB_ID: "job"}, ctx)
+    child_env = spawn.call_args.args[1]
+    assert child_env["CUDA_VISIBLE_DEVICES"] == "0"
+    assert custom_path in child_env["PYTHONPATH"].split(os.pathsep)
+    # Later launches of the job start from the same capture, without this launch's additions.
+    assert captured == {"CUDA_VISIBLE_DEVICES": "0"}
+
+
+def test_launch_options_environment_replaces_the_environment_captured_at_job_start(tmp_path):
+    ctx = _build_fl_ctx(DummyWorkspace(tmp_path))
+    ctx.set_prop(JOB_PARENT_ENVIRONMENT, {"CUDA_VISIBLE_DEVICES": "0", "CAPTURED": "1"}, private=True, sticky=False)
+    options = JobLaunchOptions(environment={"CUDA_VISIBLE_DEVICES": ""})
+    ctx.set_prop(JOB_LAUNCH_OPTIONS, options, private=True, sticky=False)
+    with mock.patch("nvflare.app_common.job_launcher.process_launcher.spawn_process") as spawn:
+        DummyLauncher().launch_job({JobConstants.JOB_ID: "job"}, ctx)
+    assert spawn.call_args.args[1] == {"CUDA_VISIBLE_DEVICES": ""}
+    assert options.environment == {"CUDA_VISIBLE_DEVICES": ""}
 
 
 @pytest.mark.parametrize("failure", ["missing-secret", "malformed", "unsupported", "read-error"])

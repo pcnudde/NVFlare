@@ -19,6 +19,7 @@ import os
 import secrets
 import threading
 from dataclasses import dataclass, field, replace
+from typing import Mapping
 
 from nvflare.apis.fl_constant import FLContextKey, JobConstants
 from nvflare.apis.job_launcher_spec import JobHandleSpec, JobReturnCode
@@ -26,6 +27,20 @@ from nvflare.apis.workspace import Workspace
 from nvflare.fuel.utils.config_service import ConfigService
 
 JOB_LAUNCH_OPTIONS = "_job_launch_options"
+JOB_PARENT_ENVIRONMENT = "_job_parent_environment"
+
+
+def get_job_parent_environment(fl_ctx) -> Mapping[str, str]:
+    """Return the parent's environment captured when the job was accepted.
+
+    A launcher that passes the parent environment to the job process copies this
+    instead of ``os.environ``: the parent keeps per-job resource assignments such
+    as GPUs there, and a later job can overwrite them before this job's
+    replacement process is launched. It is ``os.environ`` when nothing was
+    captured, as in the server parent. Do not modify the returned mapping.
+    """
+    environment = fl_ctx.get_prop(JOB_PARENT_ENVIRONMENT)
+    return os.environ if environment is None else environment
 
 
 @dataclass(frozen=True)

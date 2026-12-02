@@ -14,6 +14,7 @@
 
 import importlib
 import json
+import os
 import shlex
 import shutil
 import threading
@@ -39,6 +40,7 @@ from nvflare.apis.job_def import JobMetaKey
 from nvflare.apis.job_launcher_spec import JobHandleSpec, JobProcessArgs, JobReturnCode, publish_job_handle
 from nvflare.apis.workspace import Workspace
 from nvflare.app_common.job_launcher.client_process_launcher import ClientProcessJobLauncher
+from nvflare.app_common.resource_consumers.list_resource_consumer import ListResourceConsumer
 from nvflare.app_opt.job_launcher.docker_launcher import ClientDockerJobLauncher
 from nvflare.app_opt.job_launcher.slurm.launcher import ServerSlurmJobLauncher
 from nvflare.fuel.common.exit_codes import ProcessExitCode
@@ -454,6 +456,63 @@ def test_abort_while_replacement_launcher_has_not_returned(tmp_path):
     launcher, _, handles = _run_recovery(tmp_path, [(True, 104), (False, 9)], on_wait=intercept_launch)
     assert launcher.launch_job.call_count == 2
     handles[-1].terminate.assert_called_once()
+
+
+def test_replacement_inherits_environment_captured_at_start(tmp_path):
+    """Every launch of a job gets that job's GPU assignment, whatever a later job wrote into the parent."""
+    _, workspace, client, first_ctx = _make_start_app_inputs(tmp_path, "job-1")
+    (tmp_path / "job-2").mkdir()
+    Path(workspace.get_job_meta_path("job-2")).write_text(json.dumps({JobConstants.JOB_ID: "job-2"}))
+    contexts = {"job-1": first_ctx, "job-2": first_ctx._get_ctx_manager().new_context()}
+    client.cell.get_fqcn.return_value = "site-1"
+    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor.max_cj_restart_failures = 1
+    resources = MagicMock()
+
+    def exited_handle(code):
+        handle = MagicMock(spec=JobHandleSpec)
+        handle.poll.return_value = code
+        handle.can_restart.return_value = True
+        return handle
+
+    def start_job(job_id, gpus):
+        # The START_JOB handler consumes the allocation, then starts the app, on one thread.
+        consumer.consume({"gpu": gpus})
+        executor.start_app(
+            client,
+            job_id,
+            {JobConstants.JOB_ID: job_id},
+            SimpleNamespace(workspace=str(tmp_path), set=[]),
+            {"gpu": gpus},
+            "token",
+            resources,
+            contexts[job_id],
+        )
+
+    launcher_module = "nvflare.app_common.job_launcher.process_launcher"
+    handles = [exited_handle(ProcessExitCode.INFRASTRUCTURE_ERROR), exited_handle(0), exited_handle(0)]
+    with (
+        patch.dict(os.environ),
+        patch(f"{launcher_module}.spawn_process") as spawn,
+        patch(f"{launcher_module}.ProcessHandle", side_effect=handles),
+        patch(
+            "nvflare.private.fed.client.client_executor.get_job_launcher",
+            return_value=ClientProcessJobLauncher(),
+        ),
+        patch.object(threading.Thread, "start", _skip_completion_monitor),
+    ):
+        consumer = ListResourceConsumer()
+        start_job("job-1", [0])
+        start_job("job-2", [1])
+        executor._wait_child_process_finish(
+            client, "job-1", {"gpu": [0]}, "token", resources, str(tmp_path), contexts["job-1"]
+        )
+
+    launches = [
+        (argv[argv.index("-n") + 1], environment["CUDA_VISIBLE_DEVICES"])
+        for argv, environment in (call.args for call in spawn.call_args_list)
+    ]
+    assert launches == [("job-1", "0"), ("job-2", "1"), ("job-1", "0")]
 
 
 EXPECTED_REPORTABLE_JOB_FAILURES = {

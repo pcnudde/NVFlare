@@ -50,7 +50,7 @@ from nvflare.fuel.utils.log_utils import get_obj_logger
 from nvflare.job_config.defs import ExecutionLifetime
 from nvflare.job_config.task_execution import get_client_execution_lifetime
 from nvflare.private.defs import CellChannel, CellChannelTopic, JobOutcomeMsgKey, RequestHeader, new_cell_message
-from nvflare.private.fed.client.task_runtime import launch_task_job
+from nvflare.private.fed.client.task_runtime import JOB_PARENT_ENVIRONMENT, launch_task_job
 from nvflare.private.fed.resource_stats.collector import assemble_participant_summary
 from nvflare.private.fed.resource_stats.handoff import (
     canonical_json_bytes,
@@ -556,6 +556,7 @@ class JobExecutor(ClientExecutor):
             if parent_conn_sec:
                 job_args[JobProcessArgs.PARENT_CONN_SEC] = ("--parent_conn_sec", parent_conn_sec)
 
+        fl_ctx.set_prop(JOB_PARENT_ENVIRONMENT, dict(os.environ), private=True, sticky=False)
         restart = _JobRestart(job_launcher, copy.deepcopy(job_meta), job_args)
         pending_handle = _PendingJobHandle()
         state = _RunState(
