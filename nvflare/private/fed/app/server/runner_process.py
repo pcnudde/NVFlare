@@ -50,6 +50,11 @@ from nvflare.private.fed.utils.fed_utils import (
 from nvflare.security.logging import secure_format_exception, secure_log_traceback
 from nvflare.utils.job_launcher_utils import refresh_custom_dir_import_path
 
+# The parent monitor ends as soon as it is told to stop: the bound only guards against a monitor that hangs.
+PARENT_MONITOR_JOIN_TIMEOUT = 2.0
+# How long the threads that the run left behind get to end before the process is forced to exit.
+THREAD_GRACE_TIME = 2.0
+
 
 def main(args):
     launch_generation = launch_generation_from_options(args.set)
@@ -85,6 +90,7 @@ def main(args):
 
     server = None
     logger = None
+    parent_monitor = None
     message_traffic_incomplete = False
     try:
         os.chdir(args.workspace)
@@ -133,9 +139,13 @@ def main(args):
             server.parent_link = ParentLink(server.cell, args.job_id, server.end_cause, server.stop_run)
 
             server_app_runner = ServerAppRunner(server)
-            # start parent process checking thread
-            thread = threading.Thread(target=monitor_parent_process, args=(server_app_runner, parent_pid, stop_event))
-            thread.start()
+            parent_monitor = threading.Thread(
+                target=monitor_parent_process,
+                args=(server_app_runner, parent_pid, stop_event),
+                name="parent_monitor",
+                daemon=True,
+            )
+            parent_monitor.start()
 
             server_app_runner.start_server_app(
                 workspace, args, args.app_root, args.job_id, logger, args.set, event_handlers=event_handlers
@@ -196,6 +206,8 @@ def main(args):
                 if deployer:
                     deployer.close()
                 stop_event.set()
+                if parent_monitor is not None:
+                    parent_monitor.join(PARENT_MONITOR_JOIN_TIMEOUT)
 
     except ConfigError as e:
         logger = get_script_logger()
@@ -248,5 +260,6 @@ if __name__ == "__main__":
     # main()
     args = parse_arguments()
     run_dir = os.path.join(args.workspace, args.job_id)
-    rc = mpm.run(main_func=main, run_dir=run_dir, args=args)
+    # The main function stops the communication of the process itself, so nothing is pending when it returns.
+    rc = mpm.run(main_func=main, run_dir=run_dir, shutdown_grace_time=0, thread_grace_time=THREAD_GRACE_TIME, args=args)
     sys.exit(rc)

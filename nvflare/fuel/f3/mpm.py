@@ -14,6 +14,7 @@
 import os
 import threading
 import time
+from typing import List
 
 from nvflare.apis.fl_constant import FLMetaKey
 from nvflare.fuel.common.excepts import ComponentNotAuthorized, ConfigError
@@ -98,7 +99,8 @@ class MainProcessMonitor:
             return
 
         logger.debug(f"=========== {cls.name}: Shutting down. Starting cleanup ...")
-        time.sleep(shutdown_grace_time)  # let pending activities finish
+        if shutdown_grace_time > 0:
+            time.sleep(shutdown_grace_time)  # let pending activities finish
 
         cleanup_waiter = threading.Event()
         t = threading.Thread(target=cls._do_cleanup, args=(cleanup_waiter,))
@@ -145,7 +147,38 @@ class MainProcessMonitor:
         waiter.set()
 
     @classmethod
-    def run(cls, main_func, run_dir=None, shutdown_grace_time=3, cleanup_grace_time=3, **kwargs):
+    def _join_threads(cls, timeout: float) -> List[threading.Thread]:
+        """Waits for the non-daemon threads to end. They share one deadline.
+
+        Args:
+            timeout: seconds to wait for all of them together; nothing is waited for when it is not positive
+
+        Returns: the non-daemon threads that are still alive
+        """
+        threads = [t for t in threading.enumerate() if t.name != "MainThread" and not t.daemon]
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(remaining)
+        return [t for t in threads if t.is_alive()]
+
+    @classmethod
+    def run(cls, main_func, run_dir=None, shutdown_grace_time=3, cleanup_grace_time=3, thread_grace_time=0.0, **kwargs):
+        """Runs the main function of the process on the main thread, then shuts the process down.
+
+        Args:
+            main_func: the main function; it is called with ``kwargs``
+            run_dir: the folder of the process return code file
+            shutdown_grace_time: seconds that pending activities get before the cleanup starts; a process whose
+                main function has already stopped its own communication passes 0
+            cleanup_grace_time: seconds that the cleanup callbacks get to complete
+            thread_grace_time: seconds that the non-daemon threads get to end after the cleanup. The process is
+                forced to exit when one of them is still alive after that.
+
+        Returns: the return code of the process
+        """
         if not callable(main_func):
             raise ValueError("main_func must be runnable")
 
@@ -188,13 +221,11 @@ class MainProcessMonitor:
         AioContext.close_global_context()
 
         logger.debug(f"=========== {cls.name}: checking running threads")
-        num_active_threads = 0
-        for thread in threading.enumerate():
-            if thread.name != "MainThread" and not thread.daemon:
-                logger.warning(f"#### {cls.name}: still running thread {thread.name}")
-                num_active_threads += 1
+        leftover = cls._join_threads(thread_grace_time)
+        for thread in leftover:
+            logger.warning(f"#### {cls.name}: still running thread {thread.name}")
         logger.info(f"{cls.name}: Good Bye!")
-        if num_active_threads > 0:
+        if leftover:
             # main_func may return None when it completes without an explicit return
             # statement; coerce any non-int value to 0 so the parent's int() parse of
             # _process_rc.txt doesn't fail with ValueError and mislog a successful job

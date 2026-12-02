@@ -22,6 +22,7 @@ from nvflare.apis.fl_constant import FLMetaKey
 from nvflare.fuel.common.excepts import ComponentNotAuthorized, ConfigError
 from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.mpm import MainProcessMonitor
+from tests.timing_utils import WAIT_TIMEOUT, ManualClock, isolate_time
 
 
 @pytest.fixture
@@ -201,3 +202,109 @@ def test_cleanup_deadline_policy_does_not_depend_on_thread_scheduling(cleanup_mo
     cleanup_thread.start.assert_called_once_with()
     waiter.wait.assert_called_once_with(timeout=0.1)
     assert cleanup_monitor.logger().warning.called is (not completed)
+
+
+def test_zero_shutdown_grace_does_not_sleep(cleanup_monitor, monkeypatch):
+    from nvflare.fuel.f3 import mpm
+
+    clock = isolate_time(monkeypatch, mpm)
+    monkeypatch.setattr(clock, "sleep", MagicMock(name="sleep"))
+    cleaned_up = []
+    cleanup_monitor.add_cleanup_cb(cleaned_up.append, "done")
+
+    cleanup_monitor._start_shutdown(shutdown_grace_time=0, cleanup_grace_time=WAIT_TIMEOUT)
+
+    assert cleaned_up == ["done"]
+    clock.sleep.assert_not_called()
+
+    cleanup_monitor.add_cleanup_cb(cleaned_up.append, "done again")
+    cleanup_monitor._start_shutdown(shutdown_grace_time=3, cleanup_grace_time=WAIT_TIMEOUT)
+
+    assert cleaned_up == ["done", "done again"]
+    clock.sleep.assert_called_once_with(3)
+
+
+class _Straggler:
+    """A non-daemon thread that is still alive when the main function has returned.
+
+    It ends once it has been waited for ``ends_after`` seconds in total, and never when that is None. Waiting
+    for it advances the clock of the test, so no time passes for real.
+    """
+
+    daemon = False
+
+    def __init__(self, name, clock, ends_after=None):
+        self.name = name
+        self.join_timeouts = []
+        self._clock = clock
+        self._ends_after = ends_after
+        self._alive = True
+
+    def is_alive(self):
+        return self._alive
+
+    def join(self, timeout=None):
+        self.join_timeouts.append(timeout)
+        if self._ends_after is not None and self._ends_after <= timeout:
+            self._clock.advance(self._ends_after)
+            self._alive = False
+        else:
+            self._clock.advance(timeout)
+            if self._ends_after is not None:
+                self._ends_after -= timeout
+
+
+def _run_with_stragglers(monkeypatch, tmp_path, stragglers, clock, **run_args):
+    """Runs a main function that returns 7 while the given threads are still alive.
+
+    Returns: what ``run`` returned, and the stand-in of the forced process exit
+    """
+    from nvflare.fuel.f3 import mpm
+
+    monkeypatch.setattr(mpm, "time", clock)
+    main_thread = _fake_thread("MainThread", daemon=False)
+    daemon_thread = _fake_thread("daemon", daemon=True)
+    with (
+        patch("nvflare.fuel.f3.mpm.threading.current_thread", return_value=main_thread),
+        patch("nvflare.fuel.f3.mpm.threading.enumerate", return_value=[main_thread, daemon_thread, *stragglers]),
+        patch("nvflare.fuel.f3.mpm.AioContext.close_global_context"),
+        patch("nvflare.fuel.f3.mpm.os._exit") as force_exit,
+    ):
+        rc = MainProcessMonitor.run(lambda: 7, run_dir=str(tmp_path), shutdown_grace_time=0, **run_args)
+    daemon_thread.join.assert_not_called()
+    main_thread.join.assert_not_called()
+    return rc, force_exit
+
+
+@pytest.mark.parametrize("first_ends_after", [1.5, None], ids=["all_end_in_time", "one_never_ends"])
+def test_thread_grace_joins_stragglers_before_force_exit(cleanup_monitor, monkeypatch, tmp_path, first_ends_after):
+    clock = ManualClock()
+    first = _Straggler("first", clock, ends_after=first_ends_after)
+    second = _Straggler("second", clock, ends_after=0.25)
+
+    rc, force_exit = _run_with_stragglers(monkeypatch, tmp_path, [first, second], clock, thread_grace_time=2.0)
+
+    assert first.join_timeouts == [2.0]
+    warnings = "\n".join(call.args[0] for call in cleanup_monitor.logger().warning.call_args_list)
+    if first_ends_after is None:
+        # The first thread used up the grace period that all share: the second gets no time on top of it.
+        assert second.join_timeouts == []
+        assert "still running thread first" in warnings
+        force_exit.assert_called_once_with(7)
+    else:
+        # The second thread got what the first left of the grace period. Both ended: run returns as usual.
+        assert second.join_timeouts == [0.5]
+        assert warnings == ""
+        force_exit.assert_not_called()
+        assert rc == 7
+        assert not (tmp_path / FLMetaKey.PROCESS_RC_FILE).exists()
+
+
+def test_no_thread_grace_by_default(cleanup_monitor, monkeypatch, tmp_path):
+    clock = ManualClock()
+    straggler = _Straggler("straggler", clock, ends_after=0.25)
+
+    _, force_exit = _run_with_stragglers(monkeypatch, tmp_path, [straggler], clock)
+
+    assert straggler.join_timeouts == []
+    force_exit.assert_called_once_with(7)

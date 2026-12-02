@@ -54,6 +54,7 @@ TESTS = (
     "tests/integration_test/fast/resource_stats_cpu_process_test.py",
     "tests/integration_test/fast/resource_stats_task_process_test.py",
     "tests/integration_test/fast/routed_stream_error_test.py",
+    "tests/integration_test/fast/server_job_process_test.py",
     "tests/integration_test/fast/server_transit_e2e_test.py",
     "tests/integration_test/fast/slurm_command_resolution_test.py",
     "tests/integration_test/fast/slurm_task_worker_test.py",
