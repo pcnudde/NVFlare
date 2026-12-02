@@ -778,7 +778,6 @@ For traditional job structures (with meta.json and app/config directories), use 
 
 
     2022-10-17 17:31:26,302 - SimulatorServer - INFO - shutting down server
-    2022-10-17 17:31:26,302 - SimulatorServer - INFO - canceling sync locks
     2022-10-17 17:31:26,302 - SimulatorServer - INFO - server off
 
 .. raw:: html

@@ -14,7 +14,7 @@
 
 import logging
 from contextlib import nullcontext
-from threading import Lock
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -61,6 +61,7 @@ from nvflare.private.fed.server.fed_server import DEFAULT_SERVICE_SESSION_ID, Ba
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_commands import GetTaskCommand
 from nvflare.private.fed.server.server_engine import ServerEngine
+from tests.timing_utils import WAIT_TIMEOUT, ThreadGroup
 
 
 def assert_client_outcome_unresolved(job_runner):
@@ -339,6 +340,30 @@ def test_parent_accepts_server_job_and_simulator_self_heartbeat(parent_command_s
     else:
         server.engine.abort_app_on_server.assert_called_once_with("job-a")
         server._set_job_aborted.assert_called_once_with("job-a")
+
+
+@pytest.mark.parametrize("held_by_another_thread", [False, True])
+def test_base_server_close_leaves_lock_alone(held_by_another_thread, caplog):
+    server = BaseServer()
+    caplog.set_level(logging.INFO, logger=server.logger.name)
+    holding = Event()
+    release = Event()
+
+    def hold_lock():
+        with server.lock:
+            holding.set()
+            assert release.wait(WAIT_TIMEOUT), "holder was never released"
+
+    with ThreadGroup(release) as threads:
+        if held_by_another_thread:
+            threads.start(hold_lock)
+            assert holding.wait(WAIT_TIMEOUT), "holder did not take the server lock"
+
+        assert server.close() == 0
+        assert server.lock.locked() == held_by_another_thread
+
+    assert not server.lock.locked()
+    assert [record.getMessage() for record in caplog.records if record.name == server.logger.name] == ["server off"]
 
 
 @pytest.mark.parametrize(

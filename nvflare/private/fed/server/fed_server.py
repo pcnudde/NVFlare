@@ -172,8 +172,6 @@ class BaseServer:
         self.shutdown = False
         self.status = ServerStatus.NOT_STARTED
 
-        self.executor = None
-
         self.logger = get_obj_logger(self)
 
     def get_all_clients(self) -> Dict[str, Client]:
@@ -189,11 +187,6 @@ class BaseServer:
 
     def close(self):
         """Shutdown the server."""
-        try:
-            if self.lock:
-                self.lock.release()
-        except RuntimeError:
-            self.logger.info("canceling sync locks")
         self.logger.info("server off")
         return 0
 
@@ -344,8 +337,6 @@ class BaseServer:
                 self.logger.info("There are still clients connected. But shutdown the server after timeout.")
                 break
         self.close()
-        if self.executor:
-            self.executor.shutdown()
 
 
 class FederatedServer(BaseServer):
