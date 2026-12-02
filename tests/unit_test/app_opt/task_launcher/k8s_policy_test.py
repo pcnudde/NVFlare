@@ -85,6 +85,7 @@ def test_canonical_selection_through_cj_execution_routes_cpu_gpu_and_resends_wit
     profile, tmp_path, isolated_fobs, gpu_count, monkeypatch
 ):
     _, config = profile
+    config["task_execution"]["poll_interval"] = 0.001
     (tmp_path / "local").mkdir()
     (tmp_path / "startup").mkdir()
     (tmp_path / "local" / "resources.json").write_text(json.dumps(config))

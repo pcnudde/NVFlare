@@ -46,12 +46,17 @@ from nvflare.apis.task_launcher_spec import (
 from .artifacts import FileTaskArtifactStore, IncompleteTaskArtifactError, TaskCompletion
 from .protocol import TaskAttemptIdentity, WorkerBootstrap, write_bootstrap
 
+# Every poll of a parent-owned backend is a request to CP plus reads on the
+# shared job filesystem, and CP cannot learn of a change more often than its
+# own backend observation interval.
+DEFAULT_POLL_INTERVAL = 0.5
+
 
 @dataclass(frozen=True)
 class TaskSupervisorOptions:
     worker_timeout: Optional[float] = None
     settlement_timeout: float = 10.0
-    poll_interval: float = 0.05
+    poll_interval: float = DEFAULT_POLL_INTERVAL
 
     def __post_init__(self):
         for name in ("worker_timeout", "settlement_timeout", "poll_interval"):

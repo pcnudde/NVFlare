@@ -584,4 +584,6 @@ def local_policy(**kwargs):
             )
             return environment
 
-    return LocalPolicy(ProcessTaskLauncher(), **kwargs)
+    # Process scenarios assert sub-second deadlines, which the supervisor only
+    # observes once per poll interval.
+    return LocalPolicy(ProcessTaskLauncher(), **{"poll_interval": 0.05, **kwargs})

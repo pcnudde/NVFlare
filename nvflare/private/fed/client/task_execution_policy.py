@@ -30,7 +30,7 @@ from nvflare.job_config.task_execution import _timeout, reject_job_gpu_reservati
 from nvflare.private.fed.client.task_runtime import _prepare_docker_slurm_cj, _prepare_process_slurm_cj
 from nvflare.private.fed.task_worker.config_vars import ENV_WORKER_CONFIG_VARS
 from nvflare.private.fed.task_worker.protocol import _require_payload_limit
-from nvflare.private.fed.task_worker.supervisor import TaskSupervisorOptions
+from nvflare.private.fed.task_worker.supervisor import DEFAULT_POLL_INTERVAL, TaskSupervisorOptions
 
 GPU_ENVIRONMENT_NAMES = {
     "CUDA_VISIBLE_DEVICES",
@@ -137,7 +137,7 @@ class TaskExecutionPolicy:
     artifact_cleanup: str = "receipt"
     worker_timeout: float | None = None
     settlement_timeout: float = 10.0
-    poll_interval: float = 0.05
+    poll_interval: float = DEFAULT_POLL_INTERVAL
     max_payload_bytes: int | None = None
     finalization_timeout: float = 30.0
     launcher_config: dict | None = None
@@ -179,7 +179,7 @@ class TaskExecutionPolicy:
         options = TaskSupervisorOptions(
             worker_timeout=_timeout("worker_timeout", config.get("worker_timeout")),
             settlement_timeout=config.get("settlement_timeout", 10.0),
-            poll_interval=config.get("poll_interval", 0.05),
+            poll_interval=config.get("poll_interval", DEFAULT_POLL_INTERVAL),
         )
         limit = config.get("max_payload_bytes")
         _require_payload_limit(limit)

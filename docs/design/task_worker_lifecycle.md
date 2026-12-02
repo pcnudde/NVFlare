@@ -282,7 +282,7 @@ policy or task state. A Kubernetes site can configure:
     },
     "worker_timeout": 600,
     "settlement_timeout": 10,
-    "poll_interval": 0.05,
+    "poll_interval": 0.5,
     "finalization_timeout": 30,
     "artifact_cleanup": "receipt"
   }
@@ -332,12 +332,26 @@ Transient API errors preserve the last-known phase. Missing/replaced Pods, node 
 or ambiguous create replies without evidence leave ownership fenced; a timeout or
 404 alone cannot authorize retry or result publication.
 
-Unknown cancellation identities are retained to fence delayed launches, capped at
-128 per job. Trusted `max_attempts` (default 10,000) bounds all retained identities,
-including cheap rejected launches. Exceeding either limit closes admission and
-cancels known execution without evicting replay fences. Existing poll/cancel and
-CP cleanup remain available. Released supervisor attempts drop heavy handles;
-lightweight launch identities remain until job shutdown.
+CP observes each Pod at the launcher's own `poll_interval` (default 0.5 seconds),
+however often CJ asks: a poll returns the last observed status and causes no
+Kubernetes API call. Only a request that gives CP new work, such as a new launch
+or the first cancel of an attempt, makes it act before its next interval.
+
+While admission is open, unknown cancellation identities are retained to fence
+delayed launches, capped at 128 per job. Trusted `max_attempts` (default 10,000)
+bounds all retained identities, including launches that the backend refused before
+any Pod existed. Exceeding either limit closes admission and cancels known
+execution without evicting replay fences. Existing poll/cancel and CP cleanup
+remain available. Released supervisor attempts drop heavy handles; lightweight
+launch identities remain until job shutdown.
+
+A request that CP refuses is answered with an explicit rejection and its reason.
+A rejected launch acquired nothing: CJ gets no handle, the attempt is recorded as
+never started and only that task fails, with the CP reason. A reply that is lost
+or carries no explicit rejection leaves the outcome unknown, so CJ keeps a handle
+and cancels it. Once admission is closed, CP rejects every launch of an identity
+it does not know, so a cancel of such an identity settles at once and no fence is
+retained for it.
 
 ## Payloads, checkpoints and receipts
 
@@ -496,6 +510,7 @@ Elapsed deadlines use a monotonic clock; wall-clock timestamps are diagnostic.
 | `result_wait_timeout` | Client API application execution through script exit/finalizers; framework result serialization pauses this deadline. |
 | `finalization_timeout` | Finite post-staging application finalization bound, default 30 seconds. Later checkpoint sealing and publication remain subject to the absolute worker deadline. |
 | `settlement_timeout` | Supervisor's bounded wait for terminal execution to settle, default 10 seconds; expiry fences further attempts and retains ownership/evidence. |
+| `poll_interval` | Supervisor's interval between checks of the abort signal, the worker status held by CP and a parent-cleanup backend's completion record, default 0.5 seconds. It does not change how often CP observes the backend. |
 | `cleanup_timeout` | Kubernetes cleanup-call bound; CP can continue reconciliation after CJ exits. |
 
 Resident job-mode Kubernetes `pending_timeout` remains a separate existing policy.

@@ -35,6 +35,7 @@ from nvflare.private.fed.client import task_execution_policy as policy_module
 from nvflare.private.fed.client.task_execution_policy import TaskExecutionPolicy
 from nvflare.private.fed.client.task_worker_executor import TASK_ATTEMPT_IDENTITY, TaskWorkerExecutor
 from nvflare.private.fed.task_worker.artifacts import FileTaskArtifactStore
+from nvflare.private.fed.task_worker.supervisor import TaskSupervisorOptions
 from tests.local_task_launcher import local_policy
 from tests.task_execution_test_utils import _config, _configure, _statistics_config
 from tests.timing_utils import isolate_time
@@ -885,6 +886,26 @@ def test_shared_native_selection_is_exact_lazy_and_delegates_site_validation(
     monkeypatch.setattr(policy_module._SiteBuilder, "build_component", lambda *_: Impersonator())
     with pytest.raises(ValueError, match="supported"):
         TaskExecutionPolicy.from_config(config)
+
+
+def test_default_supervisor_poll_interval(monkeypatch):
+    class NativeLauncher(TaskLauncherSpec):
+        launch_mode = "k8s"
+
+        def launch_task(self, request):
+            raise NotImplementedError()
+
+    module_name, class_name = policy_module._NATIVE_TASK_LAUNCHERS["k8s"]
+    monkeypatch.setitem(sys.modules, module_name, SimpleNamespace(**{class_name: NativeLauncher}))
+    monkeypatch.setattr(policy_module._SiteBuilder, "build_component", lambda *_: NativeLauncher())
+    site = {"launcher": {"path": module_name + "." + class_name}}
+
+    assert TaskSupervisorOptions().poll_interval == 0.5
+    assert TaskExecutionPolicy(NativeLauncher()).poll_interval == 0.5
+    site_default = TaskExecutionPolicy.from_config(site)
+    assert site_default.poll_interval == 0.5
+    assert TaskWorkerExecutor({}, (), site_default).options.poll_interval == 0.5
+    assert TaskExecutionPolicy.from_config({**site, "poll_interval": 0.05}).poll_interval == 0.05
 
 
 @pytest.mark.parametrize("mode", ["k8s", "slurm"])

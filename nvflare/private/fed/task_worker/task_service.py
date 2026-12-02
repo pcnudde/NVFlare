@@ -101,6 +101,10 @@ class _Attempt:
     status: TaskExecutionStatus = field(default_factory=lambda: TaskExecutionStatus(TaskExecutionPhase.QUEUED))
     execution_id: str = "pending"
 
+    def owner_work(self, now):
+        """What CJ requests ask the owner to do for an attempt it already knows."""
+        return self.cancel, self.completed, self.settlement_wait_until > now
+
 
 class _Job:
     pending_id = "pending"
@@ -455,6 +459,7 @@ class CPTaskService:
                         known.cancel = True
                     job.wake.set()
                     raise ValueError("task attempt history limit reached; job task admission is closed")
+                admitted_launch = False
                 if action == "launch":
                     for key in ("bootstrap", "cwd"):
                         self._check_path(job, data[key])
@@ -478,6 +483,7 @@ class CPTaskService:
                     else:
                         attempt = self._new_attempt(request)
                         job.attempts[identity] = attempt
+                        admitted_launch = True
                 elif attempt is None:
                     if action != "cancel":
                         raise ValueError("unknown attempt")
@@ -494,6 +500,8 @@ class CPTaskService:
                     request = TaskLaunchRequest(job.job_id, job.site_name, *identity, ("cancelled",))
                     attempt = self._new_attempt(request, cancel=True, status=_terminal("task cancelled before launch"))
                     job.attempts[identity] = attempt
+                now = time.monotonic()
+                known_work = attempt.owner_work(now)
                 if action == "cancel":
                     attempt.cancel = True
                 elif action == "complete":
@@ -504,12 +512,16 @@ class CPTaskService:
                     attempt.cancel |= not attempt.status.settled
                 if self.allow_settlement_poll and action in ("settle", "cancel"):
                     # Fast native queries only while CJ is actively waiting.
-                    attempt.settlement_wait_until = time.monotonic() + 2.0
+                    attempt.settlement_wait_until = now + 2.0
+                wake_owner = admitted_launch or attempt.owner_work(now) != known_work
                 result = _status_dict(attempt.status)
                 if self.allow_complete:
                     result["cancel_requested"] = bool(result["cancel_requested"] or attempt.cancel or job.closed)
                 result["execution_id"] = attempt.execution_id
-            job.wake.set()
+            if wake_owner:
+                # The owner observes its backend at the backend's poll interval,
+                # however often CJ asks. Only new work reaches it at once.
+                job.wake.set()
             return make_reply(ReturnCode.OK, body=json.dumps(result))
         except (ValueError, TypeError, KeyError) as error:
             reason = str(error)

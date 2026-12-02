@@ -36,6 +36,7 @@ from nvflare.private.fed.client.task_runtime import _TaskExecutionState, add_tas
 from nvflare.private.fed.task_worker import task_service
 from nvflare.private.fed.task_worker.supervisor import TaskSupervisor, TaskSupervisorOptions
 from tests.k8s_task_test_utils import ApiError, LoopbackCell, wire_client
+from tests.task_service_test_utils import paced_owner
 
 SERVICE_LOGGER = task_service.__name__
 
@@ -464,6 +465,47 @@ def test_cj_observer_is_a_slow_backstop_not_the_task_poll_loop():
     owner.attach_cj("cj", "cj-uid")
     owner.observe_cj()
     assert backend.core_v1.read_namespaced_pod.call_count == 2
+
+
+def test_poll_requests_do_not_wake_the_owner(control):
+    _, api, request, _, _, owner, client = control
+    with paced_owner(owner) as pace:
+        handle = client.launch(request)
+        pace.wait_idle()
+        assert api.calls.count("create") == 1
+        api.running()
+        pace.elapse()
+        assert handle.poll().phase == TaskExecutionPhase.RUNNING
+        passes, reads = pace.wait_idle(), api.calls.count("read")
+
+        for _ in range(20):
+            assert handle.poll().phase == TaskExecutionPhase.RUNNING
+        assert client.launch(request).poll().phase == TaskExecutionPhase.RUNNING
+        assert pace.wait_idle() == passes, "a CJ poll or a replayed launch must not make CP observe the Pod"
+        assert api.calls.count("read") == reads
+
+        assert pace.elapse() == passes + 1
+        assert api.calls.count("read") == reads + 1, "CP keeps observing the Pod at its own interval"
+
+
+def test_first_cancel_request_wakes_the_owner_repeats_do_not(control):
+    _, api, request, _, _, owner, client = control
+    cancel = dict(task_id=request.task_id, attempt_id=request.attempt_id)
+    with paced_owner(owner) as pace:
+        client.launch(request)
+        pace.wait_idle()
+        api.running()
+        passes = pace.elapse()
+
+        assert not client.call("cancel", **cancel)["settled"]
+        assert pace.wait_idle() == passes + 1, "the first cancel must reach the Pod without waiting an interval"
+        assert api.calls.count("delete") == 1
+        reads = api.calls.count("read")
+
+        for _ in range(20):
+            assert client.call("cancel", **cancel)["cancel_requested"]
+        assert pace.wait_idle() == passes + 1, "a repeated cancel must not make CP observe the Pod"
+        assert api.calls.count("read") == reads
 
 
 def test_end_run_is_safe_after_start_run_fails(control, monkeypatch):

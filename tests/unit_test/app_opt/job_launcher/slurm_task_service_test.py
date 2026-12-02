@@ -31,6 +31,7 @@ from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.apis.shareable import Shareable
 from nvflare.apis.task_launcher_spec import TaskLauncherError, TaskLaunchError, TaskLaunchRejected, TaskResourceRequest
 from nvflare.apis.workspace import Workspace
+from nvflare.app_opt.job_launcher.slurm import task_service as slurm_task_service
 from nvflare.app_opt.job_launcher.slurm.config import CommandResult, LookupStatus, QueryResult, SubmissionResult
 from nvflare.app_opt.job_launcher.slurm.task_launcher import SlurmTaskLauncher
 from nvflare.app_opt.job_launcher.slurm.task_service import (
@@ -46,6 +47,8 @@ from nvflare.private.fed.task_worker import task_service
 from nvflare.private.fed.task_worker.protocol import read_bootstrap, write_bootstrap
 from nvflare.private.fed.task_worker.supervisor import TaskSupervisor
 from tests.slurm_test_utils import _accounting, _backend, _query, _supervisor_case
+from tests.task_service_test_utils import paced_owner
+from tests.timing_utils import ManualClock
 
 SERVICE_LOGGER = task_service.__name__
 
@@ -465,6 +468,37 @@ def test_proxy_settlement_wait_refreshes_cp_evidence_before_long_poll_interval(o
     owned.adapter.task_accounting.return_value = _accounting()
     assert remote.wait_for_settlement(timeout=2.5).succeeded
     owned.adapter.cancel.assert_not_called()
+
+
+def test_first_settle_request_wakes_owner_repeats_do_not(owned, monkeypatch):
+    clock = ManualClock()
+    for module in (task_service, slurm_task_service):
+        monkeypatch.setattr(module, "time", clock)
+    owned.backend.manager.config = replace(owned.backend.manager.config, poll_interval=10.0)
+    remote = _launch(owned)
+
+    def settle():
+        return owned.client.call("settle", task_id=remote.request.task_id, attempt_id=remote.request.attempt_id)
+
+    def scheduler_queries():
+        return owned.adapter.active_by_id.call_count
+
+    with paced_owner(owned.owner) as pace:
+        passes, queries = pace.wait_idle(), scheduler_queries()
+
+        assert not settle()["settled"]
+        assert pace.wait_idle() == passes + 1, "the first settle must refresh scheduler evidence without delay"
+        assert scheduler_queries() == queries + 1
+
+        for _ in range(5):
+            settle()
+        assert pace.wait_idle() == passes + 1, "a repeated settle must not make CP query the scheduler"
+        assert scheduler_queries() == queries + 1
+
+        clock.advance(2.5)
+        settle()
+        assert pace.wait_idle() == passes + 2, "a settle after the fast window closed must open it again"
+        assert scheduler_queries() == queries + 2
 
 
 def test_proxy_settlement_timeout_does_not_sleep_past_deadline(owned):
