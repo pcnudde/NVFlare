@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from nvflare.apis.fl_constant import WorkspaceConstants
 from nvflare.fuel.f3.mpm import MainProcessMonitor
 from nvflare.private.fed.app.client import worker_process
 from nvflare.private.fed.client.client_app_runner import ClientAppRunner
@@ -68,6 +69,22 @@ def test_normal_worker_cleanup_stays_on_the_main_thread(tmp_path):
         worker_process.main(args)
 
     assert cleanup_threads == [threading.current_thread()]
+
+
+def test_cj_boot_keeps_supervisor_markers(tmp_path):
+    marker_names = [WorkspaceConstants.SHUTDOWN_FILE, WorkspaceConstants.RESTART_FILE]
+    for name in marker_names:
+        (tmp_path / name).touch()
+    runner = MagicMock()
+
+    with (
+        _worker_runtime(tmp_path, runner) as (args, _client),
+        patch.object(worker_process, "shutdown_job_process_runtime"),
+    ):
+        worker_process.main(args)
+
+    runner.run.assert_called_once()
+    assert [name for name in marker_names if (tmp_path / name).exists()] == marker_names
 
 
 def test_failed_worker_still_archives_after_command_close_failure(tmp_path, caplog):

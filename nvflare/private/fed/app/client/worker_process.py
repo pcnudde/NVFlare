@@ -76,16 +76,6 @@ def main(args):
         pass
     set_stats_pool_config_for_job(workspace, args.job_id)
 
-    try:
-        remove_restart_file(workspace)
-    except Exception:
-        print("Could not remove the restart.fl / shutdown.fl file.  Please check your system before starting FL.")
-        sys.exit(-1)
-
-    restart_file = workspace.get_file_path_in_root("restart.fl")
-    if os.path.exists(restart_file):
-        os.remove(restart_file)
-
     fobs_initialize(workspace=workspace, job_id=args.job_id)
 
     # initialize security processing and ensure that content in the startup has not been tampered with.
@@ -280,21 +270,6 @@ def parse_arguments():
     args.job_cert_pem = creds[JobProcessEnv.JOB_CERT]
     args.job_key_pem = creds[JobProcessEnv.JOB_KEY]
     return args
-
-
-def remove_restart_file(workspace: Workspace):
-    """To remove the restart.fl file.
-
-    Args:
-        workspace: workspace object
-
-    """
-    restart_file = workspace.get_file_path_in_root("restart.fl")
-    if os.path.exists(restart_file):
-        os.remove(restart_file)
-    restart_file = workspace.get_file_path_in_root("shutdown.fl")
-    if os.path.exists(restart_file):
-        os.remove(restart_file)
 
 
 if __name__ == "__main__":

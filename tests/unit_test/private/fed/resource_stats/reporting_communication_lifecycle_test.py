@@ -136,7 +136,6 @@ def test_job_samples_actual_cell_before_existing_archive(module, callbacks_drain
         return callbacks_drained
 
     if module is worker_process:
-        monkeypatch.setattr(module, "remove_restart_file", MagicMock())
         monkeypatch.setattr(module, "FLClientStarterConfiger", lambda **_: config)
         config.base_deployer.create_fed_client.return_value = client
         monkeypatch.setattr(module, "ClientAppRunner", lambda **_: app_runner)
