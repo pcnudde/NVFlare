@@ -30,6 +30,10 @@ def test_submit_token_extension_methods_are_not_abstract():
     assert extension_methods.isdisjoint(JobDefManagerSpec.__abstractmethods__)
 
 
+def test_compare_and_set_status_is_required_of_every_manager():
+    assert "transition_status" in JobDefManagerSpec.__abstractmethods__
+
+
 def test_new_submit_record_default_is_static_method():
     assert isinstance(JobDefManagerSpec.__dict__["new_submit_record"], staticmethod)
 

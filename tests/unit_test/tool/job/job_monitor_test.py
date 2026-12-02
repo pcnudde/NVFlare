@@ -139,9 +139,10 @@ def test_canonical_start_is_timezone_independent(tmp_path, producer_zone, consum
 
     manager = SimpleJobDefManager(uri_root=str(tmp_path / "jobs"))
     store = MagicMock()
+    store.get_meta.return_value = {JobMetaKey.STATUS.value: RunStatus.DISPATCHED.value}
     with patch.object(manager, "_get_job_store", return_value=store):
         with _process_timezone(producer_zone):
-            manager.set_status("job-1", RunStatus.RUNNING, FLContext())
+            assert manager.transition_status("job-1", RunStatus.DISPATCHED, RunStatus.RUNNING, FLContext())
 
     produced_meta = store.update_meta.call_args.kwargs["meta"]
     canonical_value = produced_meta[JobMetaKey.START_TIME.value]

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from abc import ABC, abstractmethod
+from collections.abc import Collection
 from typing import Any
 
 from nvflare.apis.fl_component import FLComponent
@@ -159,27 +160,38 @@ class JobDefManagerSpec(FLComponent, ABC):
         pass
 
     @abstractmethod
-    def update_meta(self, jid: str, meta, fl_ctx: FLContext):
-        """Update the meta of an existing Job.
+    def update_meta(self, jid: str, meta: dict, fl_ctx: FLContext) -> bool:
+        """Merge ``meta`` into the stored meta of an existing Job.
+
+        The keys that are written together with the job status (``job_id``, ``status``, ``start_time``,
+        ``duration``) cannot be updated this way; see ``transition_status``.
 
         Args:
             jid (str): Job ID
             meta: dictionary of metadata for the job
             fl_ctx (FLContext): FLContext information
 
+        Returns: True when the meta is stored; False when the job is confirmed missing or is being deleted
+
+        Raises:
+            ValueError: if ``meta`` has a key that is written together with the job status
+            StorageException: if the store fails or cannot tell whether the job exists
         """
         pass
 
     @abstractmethod
-    def refresh_meta(self, job: Job, meta_keys: list, fl_ctx: FLContext):
-        """Refresh meta of the job as specified in the meta keys
-        Save the values of the specified keys into job store
+    def refresh_meta(self, job: Job, meta_keys: list, fl_ctx: FLContext) -> bool:
+        """Save the values that the job object has for the specified meta keys into the job store.
+
+        The keys that are written together with the job status are skipped, so a job object that was read
+        before a status change cannot undo that change.
 
         Args:
             job: job object
-            meta_keys: meta keys need to updated
+            meta_keys: meta keys to save; all keys of the job's meta when empty
             fl_ctx: FLContext
 
+        Returns: True when the meta is stored; False when the job is confirmed missing or is being deleted
         """
         pass
 
@@ -229,13 +241,45 @@ class JobDefManagerSpec(FLComponent, ABC):
 
     @abstractmethod
     def set_status(self, jid: str, status: RunStatus, fl_ctx: FLContext):
-        """Set status of an existing Job.
+        """Set status of an existing Job, whatever its stored status is.
 
         Args:
             jid (str): Job ID
             status (RunStatus): status to set
             fl_ctx (FLContext): FLContext information
 
+        """
+        pass
+
+    @abstractmethod
+    def transition_status(
+        self,
+        jid: str,
+        expected: RunStatus | Collection[RunStatus],
+        new: RunStatus,
+        fl_ctx: FLContext,
+        extra_meta: dict | None = None,
+    ) -> bool:
+        """Set the stored status of a Job to ``new`` only if it is one of ``expected``.
+
+        The comparison and the write are one atomic step for all writers of the job's meta. The start time is
+        stored with ``RUNNING``, and the duration with a finished status of a job that has a start time
+        (except ``ABANDONED``, whose end time is unknown).
+
+        Args:
+            jid (str): Job ID
+            expected: the status, or the statuses, the job must be in; never a finished status
+            new (RunStatus): status to set; never ``SUBMITTED``
+            fl_ctx (FLContext): FLContext information
+            extra_meta: other meta to store in the same write; a value of None is stored as null
+
+        Returns: True when the status is stored; False when nothing is stored because the stored status is not
+            one of ``expected``, or the job is confirmed missing or is being deleted
+
+        Raises:
+            ValueError: if ``new`` is ``SUBMITTED``, ``expected`` has a finished status, or ``extra_meta`` has a
+                key that is written together with the job status
+            StorageException: if the store fails or cannot tell whether the job exists
         """
         pass
 
@@ -308,13 +352,19 @@ class JobDefManagerSpec(FLComponent, ABC):
         pass
 
     @abstractmethod
-    def delete(self, jid: str, fl_ctx: FLContext):
-        """Deletes the specified Job.
+    def delete(self, jid: str, fl_ctx: FLContext, unless_status: Collection[RunStatus] = ()) -> bool:
+        """Deletes the specified Job unless its stored status is one of ``unless_status``.
+
+        The decision is atomic with ``transition_status``: once a deletion is decided, no status write of
+        that job succeeds.
 
         Args:
             jid (str): Job ID
             fl_ctx (FLContext): FLContext information
+            unless_status: statuses in which the job is kept
 
+        Returns: True when the job is deleted; False when it is kept because of its status, is being deleted
+            by another caller, or is confirmed missing
         """
         pass
 

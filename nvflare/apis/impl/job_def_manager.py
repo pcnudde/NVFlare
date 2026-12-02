@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Collection, Dict, List, Optional, Union
 
 from nvflare.apis.client_engine_spec import ClientEngineSpec
 from nvflare.apis.fl_context import FLContext
@@ -29,6 +29,7 @@ from nvflare.apis.job_def import (
     JobMetaKey,
     SubmitRecordKey,
     SubmitRecordState,
+    is_terminal_job_status,
     job_from_meta,
     new_job_id,
 )
@@ -44,11 +45,29 @@ from nvflare.apis.utils.job_submit_token import (
 )
 from nvflare.fuel.utils import fobs
 from nvflare.fuel.utils.zip_utils import unzip_all_from_bytes, zip_directory_to_bytes
+from nvflare.security.logging import secure_format_exception
 
 _OBJ_TAG_SCHEDULED = "scheduled"
 _SUBMIT_RECORD_URI_ROOT = "job_submit_records"
 _SUBMIT_RECORD_JOB_INDEX_URI_ROOT = "job_submit_record_index"
 _SUBMIT_RECORD_URIS_KEY = "submit_record_uris"
+
+# Written only when a job is created and together with its status, never by a plain meta update.
+_STATUS_OWNED_META_KEYS = frozenset(
+    key.value for key in (JobMetaKey.JOB_ID, JobMetaKey.STATUS, JobMetaKey.START_TIME, JobMetaKey.DURATION)
+)
+
+
+def _status_values(statuses: Union[RunStatus, Collection[RunStatus]]) -> frozenset:
+    if isinstance(statuses, str):
+        statuses = (statuses,)
+    return frozenset(RunStatus(status).value for status in statuses)
+
+
+def _require_no_status_owned_keys(meta: dict):
+    owned = sorted(key for key in _STATUS_OWNED_META_KEYS if key in meta)
+    if owned:
+        raise ValueError(f"job meta keys {owned} are written only together with the job status")
 
 
 class JobInfo:
@@ -106,8 +125,8 @@ class _ScheduleJobFilter(_JobFilter):
     This filter is optimized for selecting jobs to schedule since it is used so frequently (every 1 sec).
     """
 
-    def __init__(self, store):
-        self.store = store
+    def __init__(self, tag_scheduled: Callable[[JobInfo], None]):
+        self.tag_scheduled = tag_scheduled
         self.result = []
 
     def filter_job(self, info: JobInfo):
@@ -116,7 +135,7 @@ class _ScheduleJobFilter(_JobFilter):
             self.result.append(job_from_meta(info.meta))
         elif status:
             # skip this job in all future calls (so the meta file of this job won't be read)
-            self.store.tag_object(uri=info.uri, tag=_OBJ_TAG_SCHEDULED)
+            self.tag_scheduled(info)
         return True
 
 
@@ -140,6 +159,11 @@ class SimpleJobDefManager(JobDefManagerSpec):
             os.path.dirname(uri_root), _SUBMIT_RECORD_JOB_INDEX_URI_ROOT
         )
         self._submit_record_lock = threading.Lock()
+        # Serializes every read-modify-write of a job's meta and the decision to delete a job. It is held for
+        # one meta read and one meta write, never across a call out of the manager or the removal of a job.
+        self._meta_lock = threading.Lock()
+        self._deleting = set()  # ids of the jobs whose stored object is being removed; guarded by _meta_lock
+        self._unreadable_jobs = set()
 
     def _get_job_store(self, fl_ctx):
         engine = fl_ctx.get_engine()
@@ -351,9 +375,80 @@ class SimpleJobDefManager(JobDefManagerSpec):
         )
         return meta
 
-    def delete(self, jid: str, fl_ctx: FLContext):
+    def delete(self, jid: str, fl_ctx: FLContext, unless_status: Collection[RunStatus] = ()) -> bool:
         store = self._get_job_store(fl_ctx)
-        store.delete_object(self.job_uri(jid))
+        uri = self.job_uri(jid)
+        blocking_statuses = _status_values(unless_status)
+        with self._meta_lock:
+            current = self._meta_of_present_job(store, jid, uri)
+            if current is None or current.get(JobMetaKey.STATUS.value) in blocking_statuses:
+                return False
+            self._deleting.add(jid)
+        try:
+            store.delete_object(uri)
+        finally:
+            with self._meta_lock:
+                self._deleting.discard(jid)
+        return True
+
+    def _mutate_meta(self, jid: str, fl_ctx: FLContext, mutate: Callable[[dict], Optional[dict]]) -> Optional[dict]:
+        """Change the stored meta of a job in one step that excludes every other meta writer and a deletion.
+
+        Args:
+            jid: Job ID
+            fl_ctx: FLContext
+            mutate: gets the stored meta; returns the keys to merge into it, or None to leave it as it is
+
+        Returns: the meta that is stored now; None when nothing was written because ``mutate`` returned None,
+            the job is being deleted, or the job is confirmed missing
+        """
+        store = self._get_job_store(fl_ctx)
+        uri = self.job_uri(jid)
+        with self._meta_lock:
+            current = self._meta_of_present_job(store, jid, uri)
+            updates = None if current is None else mutate(current)
+            if updates is None:
+                return None
+            merged = {**current, **updates}
+            if merged != current:
+                store.update_meta(uri=uri, meta=merged, replace=True)
+            return merged
+
+    def _meta_of_present_job(self, store: StorageSpec, jid: str, uri: str) -> Optional[dict]:
+        """With ``_meta_lock`` held: the stored meta, or None for a job that is being deleted or is confirmed missing.
+
+        A store that fails, or that cannot tell whether the job exists, raises its error.
+        """
+        if jid in self._deleting:
+            return None
+        try:
+            return store.get_meta(uri)
+        except StorageException:
+            if self._confirmed_missing(store, uri):
+                return None
+            raise
+
+    @staticmethod
+    def _confirmed_missing(store: StorageSpec, uri: str) -> bool:
+        try:
+            return not store.object_exists(uri)
+        except NotImplementedError:
+            return False
+
+    @staticmethod
+    def _status_updates(current: dict, new: RunStatus) -> dict:
+        updates = {JobMetaKey.STATUS.value: new.value}
+        start_time_value = current.get(JobMetaKey.START_TIME.value)
+        if new == RunStatus.RUNNING:
+            updates[JobMetaKey.START_TIME.value] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        elif is_terminal_job_status(new.value) and new != RunStatus.ABANDONED and start_time_value:
+            start_time = datetime.datetime.fromisoformat(start_time_value)
+            if start_time.tzinfo is not None:
+                duration = datetime.datetime.now(datetime.timezone.utc) - start_time.astimezone(datetime.timezone.utc)
+            else:
+                duration = datetime.datetime.now() - start_time
+            updates[JobMetaKey.DURATION.value] = str(duration)
+        return updates
 
     def _validate_meta(self, meta):
         """Validate meta
@@ -388,9 +483,7 @@ class SimpleJobDefManager(JobDefManagerSpec):
         return self._get_job_store(fl_ctx).object_exists(self.job_uri(jid))
 
     def set_results_uri(self, jid: str, result_uri: str, fl_ctx: FLContext):
-        store = self._get_job_store(fl_ctx)
-        updated_meta = {JobMetaKey.RESULT_LOCATION.value: result_uri}
-        store.update_meta(self.job_uri(jid), updated_meta, replace=False)
+        self.update_meta(jid, {JobMetaKey.RESULT_LOCATION.value: result_uri}, fl_ctx)
         return self.get_job(jid, fl_ctx)
 
     def get_app(self, job: Job, app_name: str, fl_ctx: FLContext) -> bytes:
@@ -460,52 +553,48 @@ class SimpleJobDefManager(JobDefManagerSpec):
         return store.list_components_of_object(self.job_uri(jid))
 
     def set_status(self, jid: str, status: RunStatus, fl_ctx: FLContext):
-        meta = {JobMetaKey.STATUS.value: status.value}
-        store = self._get_job_store(fl_ctx)
-        if status == RunStatus.RUNNING.value:
-            meta[JobMetaKey.START_TIME.value] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        elif status in [
-            RunStatus.FINISHED_ABORTED.value,
-            RunStatus.FINISHED_ABNORMAL.value,
-            RunStatus.FINISHED_COMPLETED.value,
-            RunStatus.FINISHED_EXECUTION_EXCEPTION.value,
-            RunStatus.FINISHED_CANT_SCHEDULE.value,
-        ]:
-            job_meta = store.get_meta(self.job_uri(jid))
-            start_time_value = job_meta.get(JobMetaKey.START_TIME.value)
-            if start_time_value:
-                start_time = datetime.datetime.fromisoformat(start_time_value)
-                if start_time.tzinfo is not None:
-                    meta[JobMetaKey.DURATION.value] = str(
-                        datetime.datetime.now(datetime.timezone.utc) - start_time.astimezone(datetime.timezone.utc)
-                    )
-                else:
-                    meta[JobMetaKey.DURATION.value] = str(datetime.datetime.now() - start_time)
-        store.update_meta(uri=self.job_uri(jid), meta=meta, replace=False)
+        status = RunStatus(status)
+        if self._mutate_meta(jid, fl_ctx, lambda current: self._status_updates(current, status)) is None:
+            raise StorageException(f"cannot set the status of job {jid}: the job does not exist")
 
-    def update_meta(self, jid: str, meta, fl_ctx: FLContext):
-        store = self._get_job_store(fl_ctx)
-        store.update_meta(uri=self.job_uri(jid), meta=meta, replace=False)
+    def transition_status(
+        self,
+        jid: str,
+        expected: Union[RunStatus, Collection[RunStatus]],
+        new: RunStatus,
+        fl_ctx: FLContext,
+        extra_meta: Optional[dict] = None,
+    ) -> bool:
+        new = RunStatus(new)
+        expected_statuses = _status_values(expected)
+        extra_meta = dict(extra_meta or {})
+        if new == RunStatus.SUBMITTED:
+            raise ValueError("a job never returns to the SUBMITTED status")
+        if any(is_terminal_job_status(status) for status in expected_statuses):
+            raise ValueError(
+                f"a finished job status never changes, so it cannot be expected: {sorted(expected_statuses)}"
+            )
+        _require_no_status_owned_keys(extra_meta)
 
-    def refresh_meta(self, job: Job, meta_keys: list, fl_ctx: FLContext):
-        """Refresh meta of the job as specified in the meta keys
-        Save the values of the specified keys into job store
+        def set_status_if_expected(current: dict) -> Optional[dict]:
+            if current.get(JobMetaKey.STATUS.value) not in expected_statuses:
+                return None
+            return {**extra_meta, **self._status_updates(current, new)}
 
-        Args:
-            job: job object
-            meta_keys: meta keys need to updated
-            fl_ctx: FLContext
+        return self._mutate_meta(jid, fl_ctx, set_status_if_expected) is not None
 
-        """
-        if meta_keys:
-            meta = {}
-            for k in meta_keys:
-                if k in job.meta:
-                    meta[k] = job.meta[k]
-        else:
-            meta = job.meta
-        if meta:
-            self.update_meta(job.job_id, meta, fl_ctx)
+    def update_meta(self, jid: str, meta: dict, fl_ctx: FLContext) -> bool:
+        updates = dict(meta)
+        _require_no_status_owned_keys(updates)
+        return self._mutate_meta(jid, fl_ctx, lambda current: updates) is not None
+
+    def refresh_meta(self, job: Job, meta_keys: list, fl_ctx: FLContext) -> bool:
+        meta = {
+            key: job.meta[key]
+            for key in (meta_keys or job.meta)
+            if key in job.meta and key not in _STATUS_OWNED_META_KEYS
+        }
+        return self.update_meta(job.job_id, meta, fl_ctx)
 
     def get_all_jobs(self, fl_ctx: FLContext) -> List[Job]:
         job_filter = _AllJobsFilter()
@@ -513,25 +602,45 @@ class SimpleJobDefManager(JobDefManagerSpec):
         return job_filter.result
 
     def get_jobs_to_schedule(self, fl_ctx: FLContext) -> List[Job]:
-        job_filter = _ScheduleJobFilter(self._get_job_store(fl_ctx))
+        store = self._get_job_store(fl_ctx)
+        job_filter = _ScheduleJobFilter(lambda info: self._tag_scheduled(store, info))
         self._scan(job_filter, fl_ctx, skip_tag=_OBJ_TAG_SCHEDULED)
         return job_filter.result
 
+    def _tag_scheduled(self, store: StorageSpec, info: JobInfo):
+        with self._meta_lock:
+            if info.job_id in self._deleting:
+                return
+            try:
+                store.tag_object(uri=info.uri, tag=_OBJ_TAG_SCHEDULED)
+            except Exception:
+                # The tag only saves later scans a meta read; a job that is gone is not listed again.
+                pass
+
     def _scan(self, job_filter: _JobFilter, fl_ctx: FLContext, skip_tag=None):
         store = self._get_job_store(fl_ctx)
-        obj_uris = store.list_objects(self.uri_root, without_tag=skip_tag)
+        obj_uris = store.list_objects(self.uri_root, without_tag=skip_tag) or []
         self.log_debug(fl_ctx, f"objects to scan: {len(obj_uris)}")
-        if not obj_uris:
-            return
 
         for uri in obj_uris:
             jid = pathlib.PurePath(uri).name
-            job_uri = self.job_uri(jid)
-            meta = store.get_meta(job_uri)
-            if meta:
-                ok = job_filter.filter_job(JobInfo(meta, jid, job_uri))
-                if not ok:
-                    break
+            try:
+                job_uri = self.job_uri(jid)
+                meta = store.get_meta(job_uri)
+            except Exception as e:
+                # The job was deleted after the listing, or its meta cannot be read: the scan goes on without it.
+                self._warn_once_about_unreadable_job(jid, e, fl_ctx)
+                continue
+            if meta and not job_filter.filter_job(JobInfo(meta, jid, job_uri)):
+                break
+
+    def _warn_once_about_unreadable_job(self, jid: str, error: Exception, fl_ctx: FLContext):
+        if jid in self._unreadable_jobs:
+            return
+        self._unreadable_jobs.add(jid)
+        self.log_warning(
+            fl_ctx, f"skipping job {jid}: its meta cannot be read: {secure_format_exception(error)}", fire_event=False
+        )
 
     def get_jobs_by_status(self, status: Union[RunStatus, List[RunStatus]], fl_ctx: FLContext) -> List[Job]:
         """Get jobs that are in the specified status
@@ -555,17 +664,12 @@ class SimpleJobDefManager(JobDefManagerSpec):
     def set_approval(
         self, jid: str, reviewer_name: str, approved: bool, note: str, fl_ctx: FLContext
     ) -> Dict[str, Any]:
-        meta = self.get_job(jid, fl_ctx).meta
-        if meta:
-            approvals = meta.get(JobMetaKey.APPROVALS)
-            if not approvals:
-                approvals = {}
-                meta[JobMetaKey.APPROVALS.value] = approvals
+        def approve(current: dict) -> dict:
+            approvals = dict(current.get(JobMetaKey.APPROVALS.value) or {})
             approvals[reviewer_name] = (approved, note)
-            updated_meta = {JobMetaKey.APPROVALS.value: approvals}
-            store = self._get_job_store(fl_ctx)
-            store.update_meta(self.job_uri(jid), updated_meta, replace=False)
-        return meta
+            return {JobMetaKey.APPROVALS.value: approvals}
+
+        return self._mutate_meta(jid, fl_ctx, approve)
 
     def save_job_outputs(self, jid: str, data: List[str], fl_ctx: FLContext):
         store = self._get_job_store(fl_ctx)

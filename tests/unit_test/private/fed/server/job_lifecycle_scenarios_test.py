@@ -219,7 +219,7 @@ def test_site_is_told_to_abort_a_job_the_server_does_not_run(sp):
 @pytest.mark.parametrize(
     "step",
     [
-        pytest.param("scan", marks=pytest.mark.xfail(strict=True, reason="A1")),
+        "scan",
         pytest.param("check", marks=pytest.mark.xfail(strict=True, reason="A1")),
         pytest.param("deploy", marks=pytest.mark.xfail(strict=True, reason="A1")),
     ],
