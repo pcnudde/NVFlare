@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
+import nvflare
 from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import (
@@ -42,17 +43,25 @@ from nvflare.app_common.job_launcher.client_process_launcher import ClientProces
 from nvflare.app_common.job_launcher.process_launcher import ProcessHandle
 from nvflare.app_common.resource_consumers.list_resource_consumer import ListResourceConsumer
 from nvflare.app_opt.job_launcher.docker_launcher import ClientDockerJobLauncher
+from nvflare.app_opt.job_launcher.k8s_launcher import JobState, K8sJobHandle, PodPhase
 from nvflare.app_opt.job_launcher.slurm.launcher import ServerSlurmJobLauncher
 from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.core_cell import FQCN
 from nvflare.fuel.f3.cellnet.defs import ReturnCode
-from nvflare.private.defs import CellChannel, CellChannelTopic, JobOutcomeMsgKey, RequestHeader
+from nvflare.private.defs import (
+    CellChannel,
+    CellChannelTopic,
+    ClientEndReason,
+    JobOutcomeMsgKey,
+    JobStatusAck,
+    JobStatusReplyKey,
+    RequestHeader,
+)
 from nvflare.private.fed.client import client_executor as client_executor_module
 from nvflare.private.fed.client.client_app_runner import ClientAppRunner
 from nvflare.private.fed.client.client_engine import ClientEngine
 from nvflare.private.fed.client.client_executor import (
     _CPU_ATTEMPT_DIR,
-    REPORTABLE_JOB_FAILURES,
     JobExecutor,
     _build_participant_resource_report,
     _record_client_cpu_attempt,
@@ -63,6 +72,7 @@ from nvflare.private.fed.client.communicator import Communicator
 from nvflare.private.fed.client.task_execution_policy import TaskExecutionPolicy
 from nvflare.private.fed.resource_stats.handoff import terminal_handoff_path, write_terminal_handoff
 from nvflare.private.fed.resource_stats.measurements import participant_measurements
+from nvflare.private.fed.utils.end_cause import EndOutcome
 from nvflare.private.fed.utils.job_cert_utils import find_job_cert, write_job_cert
 from tests.client_executor_test_utils import (
     ControlledProcessAdapter,
@@ -73,14 +83,18 @@ from tests.client_executor_test_utils import (
     make_start_app_inputs,
     manual_monitor,
     monitor_until_unresolved,
+    notify_status,
     on_retention,
+    outcome_messages,
     owned_monitors,
     register_run,
     registered_jobs,
+    report_end,
     reported_status,
     retain_unresolved,
     run_monitor,
     run_record,
+    server_reply,
     unregister_run,
     write_deployed_meta,
 )
@@ -89,6 +103,14 @@ from tests.timing_utils import WAIT_TIMEOUT, ManualClock, ThreadGroup, isolate_t
 
 _start_thread = threading.Thread.start
 STOP_REASON = "aborted by server"
+
+# How a run can end on the site, as the server is told: (outcome, reason).
+COMPLETED = (EndOutcome.COMPLETED, ClientEndReason.RUN_ENDED)
+STOPPED_BY_SERVER = (EndOutcome.ABORTED, ClientEndReason.STOP_REQUESTED)
+CRASHED = (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.CRASHED)
+INFRA_LOST = (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.INFRA_LOST)
+LAUNCH_FAILED = (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.LAUNCH_FAILED)
+RUNNER_FAILED = (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.RUNNER_FAILED)
 
 
 @pytest.fixture(autouse=True)
@@ -109,6 +131,20 @@ def clock(monkeypatch):
 def _outcome(client):
     """The payload of the outcome message the executor last sent to the server."""
     return client.send_request_before_shutdown.call_args.kwargs["request"].payload
+
+
+def _final_messages(client):
+    """The outcome messages that told the server that the client job is gone.
+
+    A failure that is final while the client job still exists is told before, in a message that is not final.
+    """
+    return [message for message in outcome_messages(client) if message[JobOutcomeMsgKey.FINAL]]
+
+
+def _ended(client):
+    """(outcome, reason) of the outcome message the executor last sent to the server."""
+    payload = _outcome(client)
+    return payload[JobOutcomeMsgKey.OUTCOME], payload[JobOutcomeMsgKey.REASON]
 
 
 def _checked(failures):
@@ -141,12 +177,17 @@ def _engine(executor):
 def _run_recovery(tmp_path, outcomes, on_wait=None, limit=3, confirmed=True, is_leaf=True, on_launch=None):
     """Start a job and run its monitor on the calling thread through every launch that outcomes describes.
 
+    An outcome is (ready, code) or (ready, code, report): whether the client job of that launch announces
+    itself, the code its handle ends with, and the (outcome, reason) it reports for the end of its run; a client
+    job without a report ends without saying anything.
+
     Launcher callbacks run inside the executor, which treats their errors as launcher errors: a failed
     assertion of a callback is collected and raised here.
     """
     meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
     ctx.set_prop(ReservedKey.IS_LEAF, is_leaf, private=False, sticky=True)
     client.cell.get_fqcn.return_value = "site-1"
+    client.send_request_before_shutdown.return_value = server_reply()
     executor = JobExecutor(client, workspace.get_startup_kit_dir())
     executor.max_cj_restart_failures = limit
     executor.job_cleanup_poll_interval = 0.01
@@ -162,7 +203,7 @@ def _run_recovery(tmp_path, outcomes, on_wait=None, limit=3, confirmed=True, is_
     def launch(*_):
         index = len(handles)
         assert ctx.get_prop(FLContextKey.JOB_RESTART_HANDLE) is (handles[-1] if handles else None)
-        ready, code = outcomes[index]
+        ready, code, *report = outcomes[index]
         launch_id = run_record(executor, "job-1").launch_id
         option = f"{RequestHeader.CJ_LAUNCH_ID}={launch_id}"
         assert ctx.get_prop(FLContextKey.ARGS).set == ["print_conf=True", option]
@@ -183,14 +224,15 @@ def _run_recovery(tmp_path, outcomes, on_wait=None, limit=3, confirmed=True, is_
                 assert find_job_cert(str(run_dir)) is not None
                 assert checkpoint.read_text() == "preserved"
                 assert executor.get_run_processes_keys() == ["job-1"]
-                client.send_request_before_shutdown.assert_not_called()
+                assert not _final_messages(client)
                 resources.free_resources.assert_not_called()
                 if ready:
-                    launch_id = run_record(executor, "job-1").launch_id
-                    executor.notify_job_status("job-1", ClientStatus.STARTED, launch_id)
-                    executor.notify_job_status("job-1", ClientStatus.READY, launch_id)
+                    assert notify_status(executor, "job-1", ClientStatus.STARTED)[0] == JobStatusAck.ACCEPTED
+                    assert notify_status(executor, "job-1", ClientStatus.READY)[0] == JobStatusAck.ACCEPTED
                 if on_wait:
                     on_wait(executor, index, handle)
+                if report:
+                    report_end(executor, "job-1", *report[0])
             except AssertionError as e:
                 # The executor would take it for a failed observation and call wait() again.
                 failed_checks.append(e)
@@ -229,24 +271,33 @@ def _run_recovery(tmp_path, outcomes, on_wait=None, limit=3, confirmed=True, is_
     assert find_job_cert(str(run_dir)) is None
     assert checkpoint.read_text() == "preserved"
     resources.free_resources.assert_called_once()
-    client.send_request_before_shutdown.assert_called_once()
+    assert len(_final_messages(client)) == 1
+    assert _outcome(client)[JobOutcomeMsgKey.FINAL] is True
     assert sum(call.args[0] == EventType.JOB_COMPLETED for call in ctx.get_engine().fire_event.call_args_list) == 1
     return launcher, client, handles
 
 
 @pytest.mark.parametrize(
-    "outcomes, launches, final_code",
+    "outcomes, launches, ended",
     [
-        ([(True, 104)] * 12 + [(True, 0)], 13, 0),
-        ([(True, 104)] + [(False, 1)] * 3, 4, 104),
-        ([(True, 104), (False, 1), (False, 1), (True, 104), (False, 1), (False, 1), (True, 0)], 7, 0),
+        ([(True, 104)] * 12 + [(True, 0, COMPLETED)], 13, COMPLETED),
+        ([(True, 104)] + [(False, 1)] * 3, 4, CRASHED),
+        (
+            [(True, 104), (False, 1), (False, 1), (True, 104), (False, 1), (False, 1), (True, 0, COMPLETED)],
+            7,
+            COMPLETED,
+        ),
     ],
     ids=["twelve-successful-replacements", "three-failed-startups", "ready-resets-failure-budget"],
 )
-def test_recovery_limits_failed_starts_not_successful_replacements(tmp_path, outcomes, launches, final_code):
+def test_recovery_limits_failed_starts_not_successful_replacements(tmp_path, outcomes, launches, ended):
     launcher, client, _ = _run_recovery(tmp_path, outcomes)
     assert launcher.launch_job.call_count == launches
-    assert client.send_request_before_shutdown.call_args.kwargs["request"].payload[JobOutcomeMsgKey.CODE] == final_code
+    assert _ended(client) == ended
+    if ended == CRASHED:
+        detail = _outcome(client)[JobOutcomeMsgKey.DETAIL]
+        assert "(code 1) before check-in" in detail
+        assert "not replaced: exhausted 3 consecutive failed restarts" in detail
     assert all(call.args[0] == {JobConstants.JOB_ID: "job-1"} for call in launcher.launch_job.call_args_list)
 
 
@@ -281,11 +332,114 @@ def test_nonretryable_outcomes_do_not_restart(tmp_path, code):
     assert launcher.launch_job.call_count == 1
 
 
+RECOVERABLE_REPORTS = [(EndOutcome.EXECUTION_EXCEPTION, reason) for reason in ClientEndReason.RECOVERABLE]
+FINAL_REPORTS = [
+    COMPLETED,
+    STOPPED_BY_SERVER,
+    RUNNER_FAILED,  # also what an exit request raised by task code is reported as
+    (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.FATAL_SYSTEM_ERROR),
+    (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.UNSAFE_JOB),
+    (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.CONFIG_ERROR),
+]
+
+
+@pytest.mark.parametrize(
+    "report, code, replaced",
+    [
+        *[(report, code, True) for report in RECOVERABLE_REPORTS for code in (0, 1, 101, 102)],
+        *[(report, code, False) for report in FINAL_REPORTS for code in (0, 1, 101, 104)],
+        *[(None, code, True) for code in (1, 101, 104)],
+        *[(None, code, False) for code in (0, 9, 102, 103, 127, 2)],
+    ],
+)
+def test_restart_rule_table(tmp_path, report, code, replaced):
+    """What the client job said about its end decides on a replacement; its exit code only when it said nothing."""
+    first = (True, code) if report is None else (True, code, report)
+
+    launcher, client, _ = _run_recovery(tmp_path, [first, (True, 0, COMPLETED)])
+
+    assert launcher.launch_job.call_count == (2 if replaced else 1)
+    if replaced:
+        assert _ended(client) == COMPLETED
+    elif report is not None:
+        assert _ended(client) == report
+
+
+@pytest.mark.parametrize("reported", [True, False])
+@pytest.mark.parametrize(
+    "code, reason",
+    [
+        (ProcessExitCode.CONFIG_ERROR, ClientEndReason.CONFIG_ERROR),
+        (ProcessExitCode.UNSAFE_COMPONENT, ClientEndReason.UNSAFE_JOB),
+    ],
+)
+def test_config_and_unsafe_boot_failures_are_not_restarted(tmp_path, code, reason, reported):
+    # A client job whose job config cannot be used fails before it announces itself, with or without a report.
+    boot_failure = (False, code, (EndOutcome.EXECUTION_EXCEPTION, reason)) if reported else (False, code)
+
+    launcher, client, _ = _run_recovery(tmp_path, [boot_failure])
+
+    assert launcher.launch_job.call_count == 1
+    assert _ended(client) == (EndOutcome.EXECUTION_EXCEPTION, reason)
+
+
+def test_k8s_pending_timeout_is_reported_as_crashed_and_not_restarted(tmp_path, monkeypatch):
+    """A CJ pod that waits for cluster resources past the launcher's pending timeout never runs a client job.
+
+    The handle ends with the code of an execution failure; nothing reports, and the launcher does not
+    confirm a restart: the server is told that the client job crashed.
+    """
+    pod = MagicMock()
+    pod.status.phase = PodPhase.PENDING.value
+    pod.status.node_name = None
+    pod.status.conditions = [MagicMock(type="PodScheduled", status="False", reason="Unschedulable")]
+    pod.status.container_statuses = pod.status.init_container_statuses = []
+    api = MagicMock()
+    api.read_namespaced_pod.return_value = pod
+    job_config = {
+        "name": "stuck-pod",
+        "image": "test:latest",
+        "container_name": "ctr",
+        "command": "nvflare.private.fed.app.client.worker_process",
+        "volume_mount_list": [],
+        "volume_list": [],
+        "module_args": {},
+    }
+    handle = K8sJobHandle(job_id="job-1", api_instance=api, job_config=job_config, pending_timeout=0)
+    client = MagicMock(client_name="site-1")
+    client.send_request_before_shutdown.return_value = server_reply()
+    executor = JobExecutor(client, "startup")
+    assert executor.max_cj_restart_failures > 0
+    run = register_run(executor, "job-1", handle, status=ClientStatus.STARTING)
+
+    launcher_clock = isolate_time(monkeypatch, "nvflare.app_opt.job_launcher.k8s_launcher")
+    launcher_clock.sleep = lambda _seconds: None
+
+    assert handle.enter_states([JobState.RUNNING]) is False
+    run_monitor(executor, "job-1", client=client, workspace=str(tmp_path), fl_ctx=MagicMock())
+
+    assert run.released
+    run.launcher.launch_job.assert_not_called()
+    assert _ended(client) == CRASHED
+    assert "(code 101) before check-in" in _outcome(client)[JobOutcomeMsgKey.DETAIL]
+    # The code that stands for the outcome is what the server takes for an execution failure of the job.
+    assert _outcome(client)[JobOutcomeMsgKey.CODE] == ProcessExitCode.EXCEPTION
+
+
+def test_exit_zero_without_report_is_crashed(tmp_path):
+    launcher, client, _ = _run_recovery(tmp_path, [(True, 0)])
+
+    assert launcher.launch_job.call_count == 1
+    assert _ended(client) == CRASHED
+    assert _outcome(client)[JobOutcomeMsgKey.DETAIL] == "client job exited without reporting its outcome"
+
+
 @pytest.mark.parametrize("limit, confirmed, is_leaf", [(0, True, True), (3, False, True), (3, True, False)])
 def test_recovery_requires_leaf_site_enabled_policy_and_confirmed_death(tmp_path, limit, confirmed, is_leaf):
     launcher, client, _ = _run_recovery(tmp_path, [(True, 104)], limit=limit, confirmed=confirmed, is_leaf=is_leaf)
     assert launcher.launch_job.call_count == 1
-    assert client.send_request_before_shutdown.call_args.kwargs["request"].payload[JobOutcomeMsgKey.CODE] == 104
+    assert _ended(client) == INFRA_LOST
+    assert "not replaced: " in _outcome(client)[JobOutcomeMsgKey.DETAIL]
 
 
 def test_delayed_readiness_from_dead_cj_does_not_reset_budget(tmp_path):
@@ -295,9 +449,9 @@ def test_delayed_readiness_from_dead_cj_does_not_reset_budget(tmp_path):
         run = run_record(executor, "job-1")
         old_ids.append(run.launch_id)
         if index:
-            executor.notify_job_status("job-1", ClientStatus.STARTED, old_ids[index - 1])
-            executor.notify_job_status("job-1", ClientStatus.READY, old_ids[index - 1])
-            executor.notify_job_status("job-1", ClientStatus.STOPPED, old_ids[index - 1])
+            for status in (ClientStatus.STARTED, ClientStatus.READY, ClientStatus.STOPPED):
+                ack, _ = notify_status(executor, "job-1", status, launch_id=old_ids[index - 1])
+                assert ack == JobStatusAck.NOT_TRACKED
             assert run.restart_attempts == index
             assert reported_status(executor, "job-1") == ClientStatus.STARTING
 
@@ -328,11 +482,11 @@ def test_abort_while_old_process_group_drains_prevents_recovery(tmp_path):
     handles[0].terminate.assert_not_called()  # It exited inside the grace period of a checked-in client job.
 
 
-@pytest.mark.parametrize("limit, legacy", [(3, False), (3, True), (0, True)])
-def test_command_start_does_not_reset_budget_and_preserves_graceful_abort(tmp_path, limit, legacy):
+@pytest.mark.parametrize("limit", [3, 0])
+def test_command_start_does_not_reset_budget_and_preserves_graceful_abort(tmp_path, limit):
     def started(executor, index, handle):
         run = run_record(executor, "job-1")
-        executor.notify_job_status("job-1", ClientStatus.STARTED, None if legacy else run.launch_id)
+        notify_status(executor, "job-1", ClientStatus.STARTED)
         assert reported_status(executor, "job-1") == ClientStatus.STARTED
         assert run.restart_attempts == index
         if index == limit:
@@ -345,25 +499,41 @@ def test_command_start_does_not_reset_budget_and_preserves_graceful_abort(tmp_pa
     handles[-1].terminate.assert_not_called()
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_stopped_runner_teardown_failure_does_not_restart(tmp_path, legacy):
+def test_stopped_runner_teardown_failure_does_not_restart(tmp_path):
     def stopped(executor, *_):
-        launch_id = run_record(executor, "job-1").launch_id
-        executor.notify_job_status("job-1", ClientStatus.STOPPED, None if legacy else launch_id)
-        executor.notify_job_status("job-1", ClientStatus.READY, launch_id)  # Delayed delivery.
+        report_end(executor, "job-1")
+        notify_status(executor, "job-1", ClientStatus.READY)  # Delayed delivery.
         assert reported_status(executor, "job-1") == ClientStatus.STOPPED
 
-    launcher, _, _ = _run_recovery(tmp_path, [(True, 104)], on_wait=stopped)
+    launcher, client, _ = _run_recovery(tmp_path, [(True, 104)], on_wait=stopped)
     assert launcher.launch_job.call_count == 1
+    assert _ended(client) == COMPLETED
 
 
-def test_legacy_started_crash_is_reported_as_execution_failure(tmp_path):
-    def started(executor, *_):
-        executor.notify_job_status("job-1", ClientStatus.STARTED)
+@pytest.mark.parametrize(
+    "ready, code, reason, detail",
+    [
+        (True, 104, ClientEndReason.INFRA_LOST, "client job ended without a report (code 104)"),
+        (True, 9, ClientEndReason.INFRA_LOST, "client job ended without a report (code 9)"),
+        (True, 102, ClientEndReason.UNSAFE_JOB, "client job ended without a report (code 102)"),
+        (True, 103, ClientEndReason.CONFIG_ERROR, "client job ended without a report (code 103)"),
+        (True, 0, ClientEndReason.CRASHED, "client job exited without reporting its outcome"),
+        (True, 1, ClientEndReason.CRASHED, "client job ended without a report (code 1)"),
+        (True, 101, ClientEndReason.CRASHED, "client job ended without a report (code 101)"),
+        (False, 1, ClientEndReason.CRASHED, "client job ended without a report (code 1) before check-in"),
+    ],
+)
+def test_outcome_of_a_client_job_that_did_not_report_comes_from_its_code(tmp_path, ready, code, reason, detail):
+    launcher, client, _ = _run_recovery(tmp_path, [(ready, code)], limit=0)
 
-    launcher, client, _ = _run_recovery(tmp_path, [(False, 1)], on_wait=started, limit=0)
     assert launcher.launch_job.call_count == 1
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == ProcessExitCode.EXCEPTION
+    assert _ended(client) == (EndOutcome.EXECUTION_EXCEPTION, reason)
+    reported_detail = _outcome(client)[JobOutcomeMsgKey.DETAIL]
+    if code in (1, 101, 104):
+        # A replacement could have continued the job: the server is told why there is none.
+        assert reported_detail == f"{detail}; not replaced: restart is disabled"
+    else:
+        assert reported_detail == detail
 
 
 def test_ambiguous_replacement_submission_is_not_retried(tmp_path):
@@ -372,7 +542,8 @@ def test_ambiguous_replacement_submission_is_not_retried(tmp_path):
 
     launcher, client, _ = _run_recovery(tmp_path, [(True, 104)], on_wait=fail_launch)
     assert launcher.launch_job.call_count == 2
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == 104
+    assert _ended(client) == LAUNCH_FAILED
+    assert "submission lost" in _outcome(client)[JobOutcomeMsgKey.DETAIL]
 
 
 def test_replacement_failure_after_attachment_reaps_worker_before_releasing_resources(tmp_path):
@@ -397,7 +568,7 @@ def test_replacement_failure_after_attachment_reaps_worker_before_releasing_reso
     assert launcher.launch_job.call_count == 2
     handles[-1].terminate.assert_called_once()
     handles[-1].wait.assert_called_once()
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == 104
+    assert _ended(client) == LAUNCH_FAILED
 
 
 @pytest.mark.parametrize("abort_before_publication", [False, True])
@@ -446,7 +617,7 @@ def test_replacement_submission_failure_after_publication_reaps_accepted_worker(
     assert launcher.launch_job.call_count == 2
     handles[-1].terminate.assert_called_once()
     handles[-1].wait.assert_called_once()
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == ProcessExitCode.INFRASTRUCTURE_ERROR
+    assert _ended(client) == LAUNCH_FAILED
 
 
 def test_abort_while_replacement_launcher_has_not_returned(tmp_path):
@@ -465,7 +636,8 @@ def test_abort_while_replacement_launcher_has_not_returned(tmp_path):
     launcher, client, handles = _run_recovery(tmp_path, [(True, 104), (False, 9)], on_wait=intercept_launch)
     assert launcher.launch_job.call_count == 2
     handles[-1].terminate.assert_called_once()
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == JobReturnCode.ABORTED
+    assert _ended(client) == STOPPED_BY_SERVER
+    assert _outcome(client)[JobOutcomeMsgKey.DETAIL] == STOP_REASON
 
 
 def test_stop_before_launch_creates_no_runtime(tmp_path):
@@ -511,7 +683,7 @@ def test_stop_before_replacement_launch_creates_no_runtime(tmp_path):
 
     assert launcher.launch_job.call_count == 1
     handles[0].terminate.assert_not_called()
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == JobReturnCode.ABORTED
+    assert _ended(client) == STOPPED_BY_SERVER
 
 
 def test_replacement_inherits_environment_captured_at_start(tmp_path):
@@ -571,19 +743,6 @@ def test_replacement_inherits_environment_captured_at_start(tmp_path):
         for argv, environment in (call.args for call in spawn.call_args_list)
     ]
     assert launches == [("job-1", "0"), ("job-1", "0"), ("job-2", "1")]
-
-
-EXPECTED_REPORTABLE_JOB_FAILURES = {
-    ProcessExitCode.EXCEPTION: "exception",
-    ProcessExitCode.UNSAFE_COMPONENT: "unsafe component",
-    ProcessExitCode.CONFIG_ERROR: "config error",
-    ProcessExitCode.INFRASTRUCTURE_ERROR: "infrastructure error",
-    JobReturnCode.ABORTED: "aborted",
-}
-
-
-def test_reportable_job_failures_has_expected_codes():
-    assert REPORTABLE_JOB_FAILURES == EXPECTED_REPORTABLE_JOB_FAILURES
 
 
 def test_build_participant_resource_report_binds_parent_identity_and_removes_handoff(tmp_path):
@@ -655,7 +814,7 @@ def test_slow_handoff_preserves_its_report_without_skipping_another_job(tmp_path
         payload = call.kwargs["request"].payload
         report = json.loads(payload[JobOutcomeMsgKey.RESOURCE_REPORT][JobOutcomeMsgKey.PARTICIPANT_SUMMARY])
         assert report["resource_utilization"]["cpu_consumed"] == {"cpu_seconds": 1.5}
-        assert payload[JobOutcomeMsgKey.CODE] == JobReturnCode.SUCCESS
+        assert payload[JobOutcomeMsgKey.FINAL] is True
         assert not terminal_handoff_path(
             tmp_path / payload[JobOutcomeMsgKey.JOB_ID], launch_generation="test-launch"
         ).exists()
@@ -736,6 +895,7 @@ def test_stop_gives_a_checked_in_job_its_grace_then_kills_it(tmp_path, clock, st
     if told:
         assert client.cell.fire_and_forget.call_args.kwargs["topic"] == AdminCommandNames.ABORT
         assert client.cell.fire_and_forget.call_args.kwargs["targets"] == "site-1.job-1"
+        assert client.cell.fire_and_forget.call_args.kwargs["message"].payload == {RequestHeader.REASON: STOP_REASON}
     clock.advance(grace - 0.5)
     run.wake_monitor()
     assert run.wait_until_idle() == pytest.approx(0.5)
@@ -747,7 +907,8 @@ def test_stop_gives_a_checked_in_job_its_grace_then_kills_it(tmp_path, clock, st
 
     assert runtime.terminate_count == 1
     assert run.released
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == JobReturnCode.ABORTED
+    # What the client job said about its own end stands; a client job that said nothing was stopped.
+    assert _ended(client) == (COMPLETED if status == ClientStatus.STOPPED else STOPPED_BY_SERVER)
 
 
 def test_stop_does_not_signal_a_job_that_exits_within_the_grace(tmp_path, clock):
@@ -762,7 +923,8 @@ def test_stop_does_not_signal_a_job_that_exits_within_the_grace(tmp_path, clock)
 
     assert runtime.terminate_count == 0
     assert run.released
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == JobReturnCode.SUCCESS
+    assert _ended(client) == STOPPED_BY_SERVER
+    assert _outcome(client)[JobOutcomeMsgKey.DETAIL] == STOP_REASON
 
 
 def test_stop_after_the_exit_was_observed_signals_nothing(tmp_path):
@@ -789,7 +951,7 @@ def test_stop_after_the_exit_was_observed_signals_nothing(tmp_path):
 
     assert runtime.terminate_count == 0
     assert run.released
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == ProcessExitCode.UNSAFE_COMPONENT
+    assert _ended(client) == STOPPED_BY_SERVER
 
 
 @pytest.mark.parametrize(
@@ -810,6 +972,331 @@ def test_kill_time_of_a_server_stop(tmp_path, clock, status, end_grace, kill_del
     executor.stop_job("job-1", STOP_REASON)
 
     assert runs["job-1"].stop.kill_at - clock.monotonic() == kill_delay
+
+
+def test_stop_after_report_keeps_teardown_window(tmp_path, clock):
+    executor, _, runs, _ = _stoppable_job(tmp_path)
+    report_end(executor, "job-1", *RUNNER_FAILED)
+    reported_at = clock.monotonic()
+    clock.advance(5)
+
+    executor.stop_job("job-1", STOP_REASON)
+
+    # The client job is in the end of its run: its handlers and uploads are not cut short by the stop.
+    assert runs["job-1"].stop.kill_at == reported_at + executor.end_grace
+
+
+def test_stop_before_report_keeps_short_grace(tmp_path, clock):
+    executor, _, runs, _ = _stoppable_job(tmp_path)
+    executor.stop_job("job-1", STOP_REASON)
+    stopped_at = clock.monotonic()
+    clock.advance(5)
+
+    report_end(executor, "job-1", *STOPPED_BY_SERVER)
+
+    assert runs["job-1"].stop.kill_at == stopped_at + executor.stop_grace
+
+
+def test_stop_after_boot_failure_report_keeps_the_end_grace(tmp_path, clock):
+    executor, _, runs, runtimes = _stoppable_job(tmp_path, status=ClientStatus.STARTING)
+    # A client job whose job config cannot be used reports its end without having announced itself.
+    report_end(executor, "job-1", EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.CONFIG_ERROR, "bad job config")
+    assert not runs["job-1"].checked_in
+    reported_at = clock.monotonic()
+    clock.advance(5)
+
+    executor.stop_job("job-1", STOP_REASON)
+
+    assert runs["job-1"].stop.kill_at == reported_at + executor.end_grace
+    assert runtimes["job-1"].terminate_count == 0
+
+
+def test_reported_failure_is_not_restarted_and_reaches_server(tmp_path):
+    """A client job whose task loop failed says so when it leaves the loop.
+
+    The server learns at once that the site is lost, while the client job still runs its end sequence; no
+    replacement is launched, also when the process then exits cleanly.
+    """
+    executor, client, runs, runtimes = _stoppable_job(tmp_path)
+    client.send_request_before_shutdown.return_value = server_reply()
+    run, runtime = runs["job-1"], runtimes["job-1"]
+    run.start_monitor()
+    assert run.wait_until_idle() is None
+
+    answer = report_end(executor, "job-1", *RUNNER_FAILED, detail="TypeError: cannot serialize the task result")
+
+    assert answer == (JobStatusAck.ACCEPTED, "")
+    wait_for(lambda: run.early_outcome_sent)
+    (early,) = outcome_messages(client)
+    assert (early[JobOutcomeMsgKey.OUTCOME], early[JobOutcomeMsgKey.REASON]) == RUNNER_FAILED
+    assert early[JobOutcomeMsgKey.DETAIL] == "TypeError: cannot serialize the task result"
+    assert early[JobOutcomeMsgKey.FINAL] is False
+    assert not run.released
+    assert run.wait_until_idle() is None
+
+    runtime.exit(JobReturnCode.SUCCESS)
+    join_thread(run.monitor)
+
+    run.launcher.launch_job.assert_not_called()
+    assert [message[JobOutcomeMsgKey.FINAL] for message in outcome_messages(client)] == [False, True]
+    assert _ended(client) == RUNNER_FAILED
+    assert run.released
+
+
+def test_early_outcome_is_not_final_and_has_no_resource_report(tmp_path):
+    executor, client, runs, runtimes = _stoppable_job(tmp_path)
+    client.send_request_before_shutdown.return_value = server_reply(resource_report_status="accepted")
+    run, runtime = runs["job-1"], runtimes["job-1"]
+    handoff = terminal_handoff_path(tmp_path / "job-1", launch_generation=run.launch_id)
+    write_terminal_handoff(tmp_path / "job-1", _participant_summary(), launch_generation=run.launch_id)
+    run.start_monitor()
+
+    report_end(executor, "job-1", EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.FATAL_SYSTEM_ERROR, "no GPU")
+    wait_for(lambda: run.early_outcome_sent)
+
+    (early,) = outcome_messages(client)
+    assert early[JobOutcomeMsgKey.FINAL] is False
+    assert JobOutcomeMsgKey.RESOURCE_REPORT not in early
+    assert handoff.exists()  # The measurements of the client job go with the message that says it is gone.
+
+    runtime.exit(JobReturnCode.SUCCESS)
+    join_thread(run.monitor)
+
+    final = _outcome(client)
+    assert final[JobOutcomeMsgKey.FINAL] is True
+    assert JobOutcomeMsgKey.PARTICIPANT_SUMMARY in final[JobOutcomeMsgKey.RESOURCE_REPORT]
+    assert {key: early[key] for key in early if key != JobOutcomeMsgKey.FINAL} == {
+        key: final[key] for key in early if key != JobOutcomeMsgKey.FINAL
+    }
+    assert not handoff.exists()
+
+
+@pytest.mark.parametrize(
+    "report",
+    [COMPLETED, STOPPED_BY_SERVER, *[(EndOutcome.EXECUTION_EXCEPTION, r) for r in ClientEndReason.RECOVERABLE]],
+)
+def test_no_early_outcome_for_a_run_that_did_not_fail_for_good(tmp_path, report):
+    executor, client, runs, runtimes = _stoppable_job(tmp_path)
+    run = runs["job-1"]
+    run.start_monitor()
+    assert run.wait_until_idle() is None
+
+    report_end(executor, "job-1", *report)
+
+    wait_for(lambda: run.report is not None and run.sleeps[-1] is None and len(run.sleeps) >= 2)
+    assert run.wait_until_idle() is None
+    client.send_request_before_shutdown.assert_not_called()
+    runtimes["job-1"].exit(JobReturnCode.SUCCESS)
+    join_thread(run.monitor)
+
+
+def test_early_outcome_retried_until_answered(tmp_path, clock):
+    executor, client, runs, runtimes = _stoppable_job(tmp_path)
+    client.send_request_before_shutdown.side_effect = [
+        server_reply(ReturnCode.TIMEOUT),
+        server_reply(),
+        server_reply(),
+    ]
+    run, runtime = runs["job-1"], runtimes["job-1"]
+    interval = executor.job_cleanup_poll_interval
+    run.start_monitor()
+    assert run.wait_until_idle() is None
+
+    report_end(executor, "job-1", *RUNNER_FAILED)
+
+    # The server did not answer: the monitor tries again one interval later, and not before.
+    run.wait_until_sleeping_for(interval)
+    assert client.send_request_before_shutdown.call_count == 1
+    assert not run.early_outcome_sent
+    clock.advance(interval - 1)
+    run.wake_monitor()
+    run.wait_until_sleeping_for(1)
+    assert client.send_request_before_shutdown.call_count == 1
+
+    clock.advance(1)
+    run.wake_monitor()
+    wait_for(lambda: run.early_outcome_sent)
+    assert run.wait_until_idle() is None
+    assert client.send_request_before_shutdown.call_count == 2
+    assert [message[JobOutcomeMsgKey.FINAL] for message in outcome_messages(client)] == [False, False]
+    assert executor.get_run_processes_keys() == ["job-1"]  # The client job still exists: the run stays owned.
+    assert not run.released
+
+    runtime.exit(JobReturnCode.SUCCESS)
+    join_thread(run.monitor)
+    assert [message[JobOutcomeMsgKey.FINAL] for message in outcome_messages(client)] == [False, False, True]
+
+
+@pytest.mark.parametrize("unconfirmed", ["result-query-fails", "terminate-blocked"])
+def test_early_outcome_retried_while_the_exit_is_not_confirmed(tmp_path, clock, unconfirmed):
+    """A run stays registered until the backend confirms that its client job is gone; the server is told meanwhile."""
+    confirm = threading.Event()
+
+    def exit_then_hang(runtime, _attempt):
+        runtime.exit(JobReturnCode.SUCCESS)
+        confirm.wait()
+
+    def query(*_args):
+        if not confirm.is_set():
+            raise RuntimeError("backend unavailable")
+        return JobReturnCode.SUCCESS
+
+    executor, client, runs, runtimes = _stoppable_job(tmp_path, on_terminate=exit_then_hang)
+    client.send_request_before_shutdown.side_effect = [
+        server_reply(ReturnCode.TIMEOUT),
+        server_reply(),
+        server_reply(),
+    ]
+    run, runtime = runs["job-1"], runtimes["job-1"]
+    interval = executor.job_cleanup_poll_interval
+    executor.stop_grace, executor.end_grace = 1.0, 0.0
+    with ThreadGroup(confirm), patch.object(client_executor_module, "get_return_code", side_effect=query):
+        run.start_monitor()
+        assert run.wait_until_idle() is None
+        report_end(executor, "job-1", *RUNNER_FAILED)
+        run.wait_until_sleeping_for(interval)  # The server did not answer the first attempt.
+
+        if unconfirmed == "result-query-fails":
+            runtime.exit(JobReturnCode.SUCCESS)
+            wait_for(lambda: run.unresolved == "observation")
+            run.wait_until_idle()
+            clock.advance(interval)
+        else:
+            executor.stop_job("job-1", STOP_REASON)
+            run.wait_until_sleeping_for(executor.stop_grace)
+            clock.advance(executor.stop_grace)
+            run.wake_monitor()
+            wait_for(lambda: run.observation.ok)  # The runtime is gone; its terminate call has not returned.
+            clock.advance(interval - executor.stop_grace)
+        run.wake_monitor()
+        run.wait_until_idle()
+
+        assert client.send_request_before_shutdown.call_count == 2
+        assert run.early_outcome_sent
+        assert executor.get_run_processes_keys() == ["job-1"]
+        assert not run.released
+
+        confirm.set()
+        clock.advance(interval)
+        run.wake_monitor()
+        join_thread(run.monitor)
+
+    assert [message[JobOutcomeMsgKey.FINAL] for message in outcome_messages(client)] == [False, False, True]
+    assert _ended(client) == RUNNER_FAILED
+    assert run.released
+
+
+def test_unknown_job_and_stale_launch_are_not_tracked(tmp_path):
+    executor, _, runs, _ = _stoppable_job(tmp_path, status=ClientStatus.STARTING)
+    run = runs["job-1"]
+    statuses = (ClientStatus.STARTED, ClientStatus.READY, ClientStatus.STOPPED)
+
+    for status in statuses:
+        assert notify_status(executor, "job-2", status, launch_id=run.launch_id) == (
+            JobStatusAck.NOT_TRACKED,
+            "no run registered for this job",
+        )
+        # A client job of an earlier launch, and one that was started without the launch id of the run.
+        for launch_id in ("an-earlier-launch", ""):
+            assert notify_status(executor, "job-1", status, launch_id=launch_id) == (
+                JobStatusAck.NOT_TRACKED,
+                "not the current execution",
+            )
+
+    assert not run.checked_in
+    assert run.report is None
+    assert not run.stop_requested
+
+
+def test_notification_is_answered_the_same_way_when_it_is_repeated(tmp_path):
+    executor, _, runs, _ = _stoppable_job(tmp_path, status=ClientStatus.STARTING)
+    run = runs["job-1"]
+
+    for status in (ClientStatus.STARTED, ClientStatus.STARTED, ClientStatus.READY, ClientStatus.READY):
+        assert notify_status(executor, "job-1", status) == (JobStatusAck.ACCEPTED, "")
+    assert run.checked_in
+    assert report_end(executor, "job-1", *RUNNER_FAILED, detail="first") == (JobStatusAck.ACCEPTED, "")
+    assert report_end(executor, "job-1", *COMPLETED, detail="second") == (JobStatusAck.ACCEPTED, "")
+
+    assert run.report == (*RUNNER_FAILED, "first")  # What a client job said first about its end is kept.
+    assert notify_status(executor, "job-1", "paused") == (JobStatusAck.REJECTED, "unknown status")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [None, "stopped", {}, {"outcome": "succeeded", "reason": "run_ended"}, {"outcome": EndOutcome.COMPLETED}],
+    ids=["none", "text", "empty", "unknown-outcome", "no-reason"],
+)
+def test_terminal_report_that_cannot_be_read_is_a_failure(tmp_path, body):
+    executor, _, runs, _ = _stoppable_job(tmp_path)
+
+    answer = executor.notify_job_status(
+        "job-1", ClientStatus.STOPPED, runs["job-1"].launch_id, nvflare.__version__, body
+    )
+
+    assert answer[JobStatusReplyKey.ACK] == JobStatusAck.ACCEPTED
+    assert runs["job-1"].report == (*RUNNER_FAILED, "invalid report")
+
+
+def test_cj_version_mismatch_is_rejected_killed_and_reported(tmp_path):
+    executor, client, runs, runtimes = _stoppable_job(tmp_path, status=ClientStatus.STARTING)
+    client.send_request_before_shutdown.return_value = server_reply()
+    run, runtime = runs["job-1"], runtimes["job-1"]
+    run.start_monitor()
+    assert run.wait_until_idle() is None
+
+    ack, detail = notify_status(executor, "job-1", ClientStatus.STARTED, version="0.1.0")
+
+    assert ack == JobStatusAck.REJECTED
+    assert "0.1.0" in detail and nvflare.__version__ in detail
+    assert not run.checked_in
+    join_thread(run.monitor)  # The client job is killed at once, without a grace period.
+    assert runtime.terminate_count == 1
+    client.cell.fire_and_forget.assert_not_called()
+    assert run.released
+    assert _ended(client) == (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.VERSION_MISMATCH)
+    assert _outcome(client)[JobOutcomeMsgKey.DETAIL] == detail
+    assert len(_final_messages(client)) == 1
+
+
+@pytest.mark.parametrize("status", [ClientStatus.STARTED, ClientStatus.READY, ClientStatus.STOPPED])
+def test_missing_version_is_rejected(tmp_path, status):
+    executor, _, runs, runtimes = _stoppable_job(tmp_path, status=ClientStatus.STARTING)
+    run = runs["job-1"]
+
+    ack, detail = notify_status(executor, "job-1", status, version=None)
+
+    assert ack == JobStatusAck.REJECTED
+    assert "did not state its version" in detail
+    assert not run.checked_in
+    assert run.report is None
+    assert run.stop.reason == ClientEndReason.VERSION_MISMATCH
+    wait_for(lambda: runtimes["job-1"].terminate_count == 1)
+
+
+def test_cj_result_upload_survives_client_end_grace(tmp_path, clock):
+    """A client job that reported its end keeps the time of its end sequence when the server then stops the job."""
+    executor, client, runs, runtimes = _stoppable_job(tmp_path)
+    run, runtime = runs["job-1"], runtimes["job-1"]
+    run.start_monitor()
+    assert run.wait_until_idle() is None
+
+    report_end(executor, "job-1")
+    # The server does not run the job any more: its next heartbeat reply names it, one stop grace after another.
+    executor.stop_job("job-1", "job is not running on the server")
+    assert run.wait_until_idle() == executor.end_grace
+    for _ in range(3):
+        clock.advance(executor.stop_grace)
+        executor.stop_job("job-1", "job is not running on the server")
+    assert run.wait_until_idle() == executor.end_grace - 3 * executor.stop_grace
+    assert runtime.terminate_count == 0
+    client.cell.fire_and_forget.assert_not_called()  # Nothing is left to tell a client job that reported.
+
+    runtime.exit(JobReturnCode.SUCCESS)  # Its handlers ran and its results are uploaded.
+    join_thread(run.monitor)
+
+    assert runtime.terminate_count == 0
+    assert _ended(client) == COMPLETED
 
 
 def test_stop_is_set_once(tmp_path, clock):
@@ -1183,7 +1670,7 @@ def test_failed_launch_restores_the_launch_context(tmp_path, publish_early):
     if publish_early:
         handle.terminate.assert_called_once_with()
         handle.wait.assert_called_once_with()
-        assert _outcome(client)[JobOutcomeMsgKey.CODE] == JobReturnCode.ABORTED
+        assert _ended(client) == STOPPED_BY_SERVER  # The stop came first.
     else:
         client.send_request_before_shutdown.assert_not_called()
 
@@ -1285,7 +1772,8 @@ def test_terminal_handle_from_launcher_is_released_without_restart(tmp_path):
     assert find_job_cert(str(tmp_path / job_id)) is None
     resources.free_resources.assert_called_once()
     client.send_request_before_shutdown.assert_called_once()
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == ProcessExitCode.EXCEPTION
+    assert _ended(client) == CRASHED
+    assert "(code 101) before check-in" in _outcome(client)[JobOutcomeMsgKey.DETAIL]
     events = [call.args[0] for call in fl_ctx.get_engine().fire_event.call_args_list]
     assert events == [EventType.AFTER_JOB_LAUNCH, EventType.JOB_COMPLETED]
 
@@ -1370,6 +1858,13 @@ def test_failed_launch_after_publication_reaches_server(tmp_path):
         run = run_record(executor, "job-1")
         assert kill_entered.wait(WAIT_TIMEOUT)
         assert run.stop.text == "RuntimeError: startup failed after acceptance"
+        # The server learns that the site is lost while the runtime still cannot be confirmed gone.
+        wait_for(lambda: run.early_outcome_sent)
+        (early,) = outcome_messages(client)
+        assert (early[JobOutcomeMsgKey.OUTCOME], early[JobOutcomeMsgKey.REASON]) == LAUNCH_FAILED
+        assert early[JobOutcomeMsgKey.DETAIL] == "RuntimeError: startup failed after acceptance"
+        assert early[JobOutcomeMsgKey.FINAL] is False
+        assert JobOutcomeMsgKey.RESOURCE_REPORT not in early
         assert executor.get_run_processes_keys() == ["job-1"]
         assert find_job_cert(str(tmp_path / "job-1")) is not None
         resources.free_resources.assert_not_called()
@@ -1380,9 +1875,8 @@ def test_failed_launch_after_publication_reaches_server(tmp_path):
     assert executor.get_run_processes_keys() == []
     assert find_job_cert(str(tmp_path / "job-1")) is None
     resources.free_resources.assert_called_once()
-    client.send_request_before_shutdown.assert_called_once()
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == ProcessExitCode.INFRASTRUCTURE_ERROR
-    assert _outcome(client)[JobOutcomeMsgKey.REASON] == REPORTABLE_JOB_FAILURES[ProcessExitCode.INFRASTRUCTURE_ERROR]
+    assert [message[JobOutcomeMsgKey.FINAL] for message in outcome_messages(client)] == [False, True]
+    assert _ended(client) == LAUNCH_FAILED
     assert [call.args[0] for call in ctx.get_engine().fire_event.call_args_list] == [EventType.JOB_COMPLETED]
 
 
@@ -1415,7 +1909,7 @@ def test_replacement_that_fails_before_the_start_reply_is_not_a_start_error(tmp_
         wait_for(lambda: len(launch_threads) == 2)
         join_thread(launch_threads[0])
         resources.free_resources.assert_called_once()
-        assert _outcome(client)[JobOutcomeMsgKey.CODE] == ProcessExitCode.INFRASTRUCTURE_ERROR
+        assert _ended(client) == LAUNCH_FAILED
 
         reply.set()
         join_thread(starter)  # The start is accepted: the request must not free the allocation again.
@@ -1686,22 +2180,23 @@ def test_start_app_rejects_launch_metadata_drift(tmp_path, deployed_meta, start_
 
 
 @pytest.mark.parametrize(
-    "return_code, reason",
+    "report, return_code",
     [
-        *EXPECTED_REPORTABLE_JOB_FAILURES.items(),
-        (JobReturnCode.SUCCESS, None),
-        (JobReturnCode.EXECUTION_ERROR, None),
-        (JobReturnCode.UNKNOWN, None),
+        (COMPLETED, JobReturnCode.SUCCESS),
+        (COMPLETED, JobReturnCode.EXECUTION_ERROR),  # Its exit code does not change what a client job reported.
+        (STOPPED_BY_SERVER, JobReturnCode.ABORTED),
+        (RUNNER_FAILED, JobReturnCode.SUCCESS),
     ],
 )
-def test_wait_child_process_reports_terminal_outcome_to_server(return_code, reason):
+def test_wait_child_process_reports_terminal_outcome_to_server(report, return_code):
     client = MagicMock()
     client.client_name = "site-1"
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
     job_executor = JobExecutor(client=client, startup="startup")
 
     job_handle = MagicMock()
-    register_run(job_executor, "job-1", job_handle, status=ClientStatus.STOPPED)
+    job_handle.wait.side_effect = lambda: report_end(job_executor, "job-1", *report, detail="how the run ended")
+    register_run(job_executor, "job-1", job_handle, status=ClientStatus.STARTED)
 
     engine = MagicMock()
     fl_ctx = MagicMock()
@@ -1718,19 +2213,19 @@ def test_wait_child_process_reports_terminal_outcome_to_server(return_code, reas
         )
 
     job_handle.wait.assert_called_once()
-    client.send_request_before_shutdown.assert_called_once()
 
     call_kwargs = client.send_request_before_shutdown.call_args.kwargs
     assert call_kwargs["target"] == FQCN.ROOT_SERVER
     assert call_kwargs["channel"] == CellChannel.SERVER_MAIN
     assert call_kwargs["topic"] == CellChannelTopic.REPORT_JOB_OUTCOME
-    assert call_kwargs["topic"] == "report_job_failure"  # Existing servers still receive the report.
+    assert call_kwargs["topic"] == "report_job_failure"  # The wire name of the topic is kept.
     assert call_kwargs["optional"] is True
 
     payload = call_kwargs["request"].payload
     assert payload[JobOutcomeMsgKey.JOB_ID] == "job-1"
-    assert payload[JobOutcomeMsgKey.CODE] == return_code
-    assert payload[JobOutcomeMsgKey.REASON] == reason
+    assert (payload[JobOutcomeMsgKey.OUTCOME], payload[JobOutcomeMsgKey.REASON]) == report
+    assert payload[JobOutcomeMsgKey.DETAIL] == "how the run ended"
+    assert payload[JobOutcomeMsgKey.FINAL] is True
     resource_report = payload[JobOutcomeMsgKey.RESOURCE_REPORT]
     assert set(resource_report) == {JobOutcomeMsgKey.PARTICIPANT_SUMMARY}
     participant_summary = json.loads(resource_report[JobOutcomeMsgKey.PARTICIPANT_SUMMARY])
@@ -1743,7 +2238,74 @@ def test_wait_child_process_reports_terminal_outcome_to_server(return_code, reas
     engine.fire_event.assert_called_once_with(EventType.JOB_COMPLETED, fl_ctx)
 
 
-@pytest.mark.parametrize("report_status", ["accepted", "duplicate", "invalid", "too_late", None])
+@pytest.mark.parametrize(
+    "outcome, code",
+    [
+        (COMPLETED, JobReturnCode.SUCCESS),
+        (STOPPED_BY_SERVER, JobReturnCode.ABORTED),
+        ((EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.UNSAFE_JOB), ProcessExitCode.UNSAFE_COMPONENT),
+        ((EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.CONFIG_ERROR), ProcessExitCode.CONFIG_ERROR),
+        (INFRA_LOST, ProcessExitCode.INFRASTRUCTURE_ERROR),
+        (LAUNCH_FAILED, ProcessExitCode.INFRASTRUCTURE_ERROR),
+        (RUNNER_FAILED, ProcessExitCode.EXCEPTION),
+        (CRASHED, ProcessExitCode.EXCEPTION),
+        ((EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.VERSION_MISMATCH), ProcessExitCode.EXCEPTION),
+        ((EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.TASK_INTERRUPTED), ProcessExitCode.EXCEPTION),
+    ],
+)
+def test_outcome_message_carries_the_code_that_stands_for_the_outcome(outcome, code):
+    executor = JobExecutor(client=MagicMock(), startup="startup")
+
+    message = executor._outcome_message("job-1", (*outcome, "detail"), final=True)
+
+    assert message[JobOutcomeMsgKey.CODE] == code
+
+
+def test_final_outcome_is_sent_again_while_the_server_cannot_be_reached(monkeypatch):
+    monkeypatch.setattr(client_executor_module, "_FINAL_OUTCOME_RETRY_WAITS", (0.01, 0.02))
+    client = MagicMock(client_name="site-1")
+    client.send_request_before_shutdown.side_effect = [
+        server_reply(ReturnCode.TIMEOUT),
+        server_reply(ReturnCode.COMM_ERROR),
+        server_reply(),
+    ]
+    executor = JobExecutor(client=client, startup="startup")
+    run = register_run(executor, "job-1", MagicMock(), status=ClientStatus.STOPPED)
+
+    run_monitor(executor, "job-1", client=client, resource_manager=MagicMock(), workspace="/tmp/ws", fl_ctx=MagicMock())
+
+    assert [message[JobOutcomeMsgKey.FINAL] for message in outcome_messages(client)] == [True, True, True]
+    assert run.sleeps[-2:] == [0.01, 0.02]
+    assert run.released
+
+
+@pytest.mark.parametrize(
+    "replies, attempts",
+    [
+        ([ReturnCode.TIMEOUT, ReturnCode.TARGET_UNREACHABLE, ReturnCode.TIMEOUT], 3),
+        ([ReturnCode.UNAUTHENTICATED], 1),
+        ([ReturnCode.INVALID_REQUEST], 1),
+        ([ReturnCode.TIMEOUT, None], 2),
+    ],
+    ids=["never-reached", "unauthenticated", "invalid-request", "client-shutdown"],
+)
+def test_final_outcome_gives_up_when_another_attempt_cannot_help(monkeypatch, replies, attempts):
+    monkeypatch.setattr(client_executor_module, "_FINAL_OUTCOME_RETRY_WAITS", (0.01, 0.02))
+    client = MagicMock(client_name="site-1")
+    # Once the client shuts down, no request is sent and the caller gets no reply.
+    client.send_request_before_shutdown.side_effect = [None if code is None else server_reply(code) for code in replies]
+    executor = JobExecutor(client=client, startup="startup")
+    run = register_run(executor, "job-1", MagicMock(), status=ClientStatus.STOPPED)
+    fl_ctx = MagicMock()
+
+    run_monitor(executor, "job-1", client=client, resource_manager=MagicMock(), workspace="/tmp/ws", fl_ctx=fl_ctx)
+
+    assert client.send_request_before_shutdown.call_count == attempts
+    assert run.released
+    fl_ctx.get_engine.return_value.fire_event.assert_called_once_with(EventType.JOB_COMPLETED, fl_ctx)
+
+
+@pytest.mark.parametrize("report_status", ["accepted", "duplicate", "invalid", "too_late", "not_expected", None])
 def test_wait_child_process_retires_credentials_and_acknowledged_attempt_marker(tmp_path, report_status):
     client = MagicMock()
     client.client_name = "site-1"
@@ -1776,7 +2338,7 @@ def test_wait_child_process_retires_credentials_and_acknowledged_attempt_marker(
     assert find_job_cert(str(run_dir)) is None
     assert (run_dir / "app_site-1").is_dir()
 
-    acknowledged = report_status in {"accepted", "duplicate"}
+    acknowledged = report_status in {"accepted", "duplicate", "too_late", "not_expected"}
     assert marker.exists() is not acknowledged
     assert ("job-1" in job_executor._cpu_seen_job_launches) is not acknowledged
 
@@ -1845,26 +2407,27 @@ def test_wait_child_process_preserves_launcher_infrastructure_error_over_rc_file
         job_executor, "job-1", client=client, resource_manager=MagicMock(), workspace=str(tmp_path), fl_ctx=fl_ctx
     )
 
-    payload = client.send_request_before_shutdown.call_args.kwargs["request"].payload
-    assert payload[JobOutcomeMsgKey.CODE] == ProcessExitCode.INFRASTRUCTURE_ERROR
+    assert _ended(client) == INFRA_LOST
     assert not rc_file.exists()
 
 
 @pytest.mark.parametrize(
-    ("return_code", "process_status", "abort_requested", "expected_code"),
+    ("return_code", "process_status", "abort_requested", "ended"),
     [
-        (JobReturnCode.SUCCESS, ClientStatus.STARTING, False, JobReturnCode.SUCCESS),
-        (JobReturnCode.UNKNOWN, ClientStatus.STARTING, False, JobReturnCode.UNKNOWN),
-        (JobReturnCode.UNKNOWN, ClientStatus.STARTED, False, JobReturnCode.UNKNOWN),
-        (JobReturnCode.EXECUTION_ERROR, ClientStatus.STARTING, False, ProcessExitCode.INFRASTRUCTURE_ERROR),
-        (JobReturnCode.EXECUTION_ERROR, ClientStatus.STARTED, False, ProcessExitCode.EXCEPTION),
-        (JobReturnCode.EXECUTION_ERROR, ClientStatus.STOPPED, False, JobReturnCode.EXECUTION_ERROR),
-        (JobReturnCode.EXECUTION_ERROR, ClientStatus.STARTING, True, JobReturnCode.EXECUTION_ERROR),
-        (JobReturnCode.EXECUTION_ERROR, ClientStatus.STARTED, True, JobReturnCode.EXECUTION_ERROR),
-        (JobReturnCode.ABORTED, ClientStatus.STARTED, False, JobReturnCode.ABORTED),
+        (JobReturnCode.SUCCESS, ClientStatus.STARTING, False, CRASHED),
+        (JobReturnCode.UNKNOWN, ClientStatus.STARTING, False, CRASHED),
+        (JobReturnCode.UNKNOWN, ClientStatus.STARTED, False, CRASHED),
+        (JobReturnCode.EXECUTION_ERROR, ClientStatus.STARTING, False, CRASHED),
+        (JobReturnCode.EXECUTION_ERROR, ClientStatus.STARTED, False, CRASHED),
+        (JobReturnCode.EXECUTION_ERROR, ClientStatus.STOPPED, False, COMPLETED),
+        (JobReturnCode.EXECUTION_ERROR, ClientStatus.STARTING, True, STOPPED_BY_SERVER),
+        (JobReturnCode.EXECUTION_ERROR, ClientStatus.STARTED, True, STOPPED_BY_SERVER),
+        (JobReturnCode.SUCCESS, ClientStatus.STOPPED, True, COMPLETED),
+        (JobReturnCode.ABORTED, ClientStatus.STARTED, False, INFRA_LOST),
     ],
 )
-def test_wait_child_process_reports_terminal_return_code(return_code, process_status, abort_requested, expected_code):
+def test_wait_child_process_reports_how_the_run_ended(return_code, process_status, abort_requested, ended):
+    """The report of the client job, else the stop, else the class of the code its handle ended with."""
     client = MagicMock()
     client.client_name = "site-1"
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
@@ -1888,9 +2451,7 @@ def test_wait_child_process_reports_terminal_return_code(return_code, process_st
         )
 
     client.send_request_before_shutdown.assert_called_once()
-    payload = client.send_request_before_shutdown.call_args.kwargs["request"].payload
-    assert payload[JobOutcomeMsgKey.CODE] == expected_code
-    assert payload[JobOutcomeMsgKey.REASON] == REPORTABLE_JOB_FAILURES.get(expected_code)
+    assert _ended(client) == ended
     assert not is_registered(job_executor, "job-1")
     engine.fire_event.assert_called_once_with(EventType.JOB_COMPLETED, fl_ctx)
 
@@ -2036,7 +2597,7 @@ def test_wait_child_process_releases_before_handoff_and_terminal_request(return_
         resources={"gpu": [0]}, token="token-1", fl_ctx=client.engine.new_context.return_value
     )
     payload = client.send_request_before_shutdown.call_args.kwargs["request"].payload
-    assert payload[JobOutcomeMsgKey.CODE] == return_code
+    assert payload[JobOutcomeMsgKey.FINAL] is True
     assert payload[JobOutcomeMsgKey.RESOURCE_REPORT] == {JobOutcomeMsgKey.PARTICIPANT_SUMMARY: b"{}"}
     assert ("admission release failed" in caplog.text) is release_fails
     assert not is_registered(job_executor, "job-1")
@@ -2049,7 +2610,7 @@ def test_wait_child_process_still_reports_outcome_when_resource_report_fails():
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
     job_executor = JobExecutor(client=client, startup="startup")
     job_handle = MagicMock()
-    register_run(job_executor, "job-1", job_handle)
+    register_run(job_executor, "job-1", job_handle, status=ClientStatus.STOPPED)
     fl_ctx = MagicMock()
 
     with (
@@ -2070,7 +2631,7 @@ def test_wait_child_process_still_reports_outcome_when_resource_report_fails():
 
     client.send_request_before_shutdown.assert_called_once()
     payload = client.send_request_before_shutdown.call_args.kwargs["request"].payload
-    assert payload[JobOutcomeMsgKey.CODE] == JobReturnCode.SUCCESS
+    assert _ended(client) == COMPLETED
     assert JobOutcomeMsgKey.RESOURCE_REPORT not in payload
     assert not is_registered(job_executor, "job-1")
 
@@ -2355,7 +2916,7 @@ def test_recovery_never_substitutes_stale_report_when_retirement_fails(tmp_path,
             run.launcher.launch_job.side_effect = RuntimeError("launch failed")
 
     with patch("nvflare.private.fed.client.client_executor.remove_terminal_handoff", side_effect=OSError("denied")):
-        _, client, _ = _run_recovery(tmp_path, [(True, 104), (True, 0)], on_wait=publish)
+        _, client, _ = _run_recovery(tmp_path, [(True, 104), (True, 0, COMPLETED)], on_wait=publish)
 
     payload = client.send_request_before_shutdown.call_args.kwargs["request"].payload
     report = json.loads(payload[JobOutcomeMsgKey.RESOURCE_REPORT][JobOutcomeMsgKey.PARTICIPANT_SUMMARY])
@@ -2367,7 +2928,7 @@ def test_recovery_never_substitutes_stale_report_when_retirement_fails(tmp_path,
     else:
         assert cpu == {"status": "unavailable"}
         assert "duration_seconds" not in report
-    assert payload[JobOutcomeMsgKey.CODE] == (104 if replacement == "failed-launch" else 0)
+    assert _ended(client) == (LAUNCH_FAILED if replacement == "failed-launch" else COMPLETED)
 
 
 def test_stop_during_restart_check_keeps_the_resource_handoff_for_the_report(tmp_path):
@@ -2496,7 +3057,7 @@ def test_launch_errors_retain_cleanup_owner_and_credentials(tmp_path, replacemen
     assert run_record(executor, "job-1").unresolved == ("observation" if failure == "query" else "cleanup")
     assert find_job_cert(str(run_dir)) is not None
     resources.free_resources.assert_not_called()
-    client.send_request_before_shutdown.assert_not_called()
+    assert not _final_messages(client)
     assert len(calls) == (2 if replacement else 1)
     if failure != "query":
         accepted.terminate.assert_called_once()
@@ -2567,7 +3128,7 @@ def test_failed_launch_observes_published_handle_even_when_cancel_fails(tmp_path
     assert ctx.get_prop(FLContextKey.JOB_HANDLE_CALLBACK) is None
     assert find_job_cert(str(tmp_path / "job-1")) is not None
     resources.free_resources.assert_not_called()
-    client.send_request_before_shutdown.assert_not_called()
+    assert not _final_messages(client)
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
         pytest.raises(RuntimeError, match="still registered"),
@@ -2668,7 +3229,7 @@ def test_failed_launch_with_a_confirmed_exit_is_released_and_reported(tmp_path):
 
     accepted.wait.assert_called_once()
     assert executor.get_run_processes_keys() == []
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == ProcessExitCode.INFRASTRUCTURE_ERROR
+    assert _ended(client) == LAUNCH_FAILED
     assert runs[0].stop.text == "ValueError: startup failure"
 
 
@@ -2843,7 +3404,7 @@ def test_blocked_terminate_after_exit_is_marked_unresolved(tmp_path, clock, capl
         release.set()
         join_thread(run.monitor)
     assert run.released
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == JobReturnCode.ABORTED
+    assert _ended(client) == STOPPED_BY_SERVER
 
 
 @pytest.mark.parametrize("raises", [False, True], ids=["ineffective", "error"])
@@ -2874,7 +3435,7 @@ def test_ineffective_terminate_is_retried_without_new_stop(tmp_path, clock, rais
     assert runtime.terminate_count == 2
     assert run.released
     client.cell.fire_and_forget.assert_not_called()
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == JobReturnCode.ABORTED
+    assert _ended(client) == STOPPED_BY_SERVER
 
 
 def test_supervise_does_not_spin(tmp_path, clock):
@@ -2911,7 +3472,7 @@ def test_supervise_does_not_spin(tmp_path, clock):
     assert all(timeout is None or timeout > 0 for timeout in run.sleeps)
     assert len(run.sleeps) <= 8  # One sleep per pass; a spinning monitor would enter thousands.
     assert run.released
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == JobReturnCode.ABORTED
+    assert _ended(client) == STOPPED_BY_SERVER
 
 
 def test_restart_check_exception_releases_once(tmp_path, caplog):
@@ -2923,7 +3484,10 @@ def test_restart_check_exception_releases_once(tmp_path, caplog):
     assert launcher.launch_job.call_count == 1
     handles[0].can_restart.assert_called_once()
     assert "restart check failed: RuntimeError: backend lookup failed" in caplog.text
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == ProcessExitCode.INFRASTRUCTURE_ERROR
+    assert _ended(client) == INFRA_LOST
+    assert _outcome(client)[JobOutcomeMsgKey.DETAIL].endswith(
+        "not replaced: restart check failed: RuntimeError: backend lookup failed"
+    )
 
 
 def test_outcome_failure_still_releases(tmp_path):
@@ -2931,15 +3495,15 @@ def test_outcome_failure_still_releases(tmp_path):
     run = runs["job-1"]
     runtimes["job-1"].exit(JobReturnCode.SUCCESS)
 
-    with patch.object(executor, "_legacy_outcome", side_effect=RuntimeError("no outcome")):
+    with patch.object(executor, "_final_outcome", side_effect=RuntimeError("no outcome")):
         run.run_monitor()
 
     assert run.released
     assert executor.get_run_processes_keys() == []
     assert executor._finalizing_runs == executor._deleting_runs == set()
     client.send_request_before_shutdown.assert_called_once()
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == ProcessExitCode.EXCEPTION
-    assert _outcome(client)[JobOutcomeMsgKey.REASON] == REPORTABLE_JOB_FAILURES[ProcessExitCode.EXCEPTION]
+    assert _ended(client) == CRASHED
+    assert _outcome(client)[JobOutcomeMsgKey.DETAIL] == "outcome could not be determined"
 
 
 @pytest.mark.parametrize("retained", [False, True], ids=["active", "retained"])
@@ -3011,7 +3575,7 @@ def test_slow_run_delete_allows_heartbeat_status_notifications_and_other_launche
     def other_operations():
         assert executor.get_run_processes_keys() == ["other-job"]  # Heartbeat job list.
         assert reported_status(executor, "other-job") == ClientStatus.STARTING
-        executor.notify_job_status("other-job", ClientStatus.READY)
+        notify_status(executor, "other-job", ClientStatus.READY)
         assert executor.check_status("other-job") == "started"
         with pytest.raises(RuntimeError, match="deletion in progress"):
             executor.start_app(
@@ -3247,7 +3811,8 @@ def test_late_launch_cleanup_finalizes_without_stop(tmp_path):
     resources.free_resources.assert_called_once()
     assert find_job_cert(str(run_dir)) is None
     assert checkpoint.read_text() == "preserved"
-    client.send_request_before_shutdown.assert_called_once()
+    assert len(_final_messages(client)) == 1
+    assert _ended(client) == LAUNCH_FAILED
     assert sum(c.args[0] == EventType.JOB_COMPLETED for c in ctx.get_engine().fire_event.call_args_list) == 1
 
 
@@ -3339,7 +3904,7 @@ def test_composed_handle_retains_shared_ownership_until_physical_cleanup(tmp_pat
                 with pytest.raises(RuntimeError, match="still registered"):
                     executor.delete_run("job-1", str(run_dir))
                 resources.free_resources.assert_not_called()
-                client.send_request_before_shutdown.assert_not_called()
+                assert not _final_messages(client)
                 assert owner.thread.is_alive()
             finally:
                 settled.set()
@@ -3353,8 +3918,8 @@ def test_composed_handle_retains_shared_ownership_until_physical_cleanup(tmp_pat
     assert executor.get_run_processes_keys() == []
     assert find_job_cert(str(run_dir)) is None
     resources.free_resources.assert_called_once()
-    client.send_request_before_shutdown.assert_called_once()
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == (ProcessExitCode.INFRASTRUCTURE_ERROR if launch_failed else 0)
+    assert len(_final_messages(client)) == 1
+    assert _ended(client) == (LAUNCH_FAILED if launch_failed else CRASHED)
     assert sum(call.args[0] == EventType.JOB_COMPLETED for call in ctx.get_engine().fire_event.call_args_list) == 1
 
 
@@ -3495,7 +4060,7 @@ def test_finalizing_job_stays_in_heartbeat_until_outcome_report_returns(tmp_path
         process_exited.wait()
 
     def report(**kwargs):
-        reported.append(kwargs["request"].payload[JobOutcomeMsgKey.CODE])
+        reported.append(kwargs["request"].payload[JobOutcomeMsgKey.FINAL])
         report_entered.set()
         release_report.wait()
         if report_error:
@@ -3526,7 +4091,7 @@ def test_finalizing_job_stays_in_heartbeat_until_outcome_report_returns(tmp_path
 
         release_report.set()
         join_thread(run.monitor)
-    assert reported == [JobReturnCode.SUCCESS]
+    assert reported == [True]
     assert executor.get_run_processes_keys() == []
     resources.free_resources.assert_called_once()
 
@@ -3548,13 +4113,13 @@ def test_transient_observation_error_preserves_normal_cj_recovery(tmp_path, capl
             replacement_reports.extend(executor.get_run_processes_keys())
             raise RuntimeError("first observation failure on replacement")
 
-    launcher, client, _ = _run_recovery(tmp_path, [(True, 104), (True, 0)], on_wait=observe)
+    launcher, client, _ = _run_recovery(tmp_path, [(True, 104), (True, 0, COMPLETED)], on_wait=observe)
     assert observed == [0, 0, 1, 1]
     assert launcher.launch_job.call_count == 2
     assert replacement_reports == ["job-1"]
     assert "still pending (age" not in caplog.text
     assert "cannot observe CJ completion: RuntimeError: first observation failure on replacement" in caplog.text
-    assert _outcome(client)[JobOutcomeMsgKey.CODE] == 0
+    assert _ended(client) == COMPLETED
 
 
 def test_observation_error_preserves_the_stop_grace(tmp_path, clock):
@@ -3591,7 +4156,7 @@ def test_observation_error_preserves_the_stop_grace(tmp_path, clock):
     ):
         _start_job(executor, client, meta, tmp_path, ctx, resources)
         run = run_record(executor, "job-1")
-        executor.notify_job_status("job-1", ClientStatus.STARTED)
+        notify_status(executor, "job-1", ClientStatus.STARTED)
         wait_for(lambda: run.unresolved == "observation")
         clock.advance(executor.job_cleanup_poll_interval)
         run.wake_monitor()
@@ -3690,7 +4255,8 @@ def test_failed_launch_outcome_is_mapped_after_late_completion(tmp_path, stopped
         assert adapter.wait_entered.wait(5)  # The monitor supervises: the failed launch has started its kill.
         assert run.cancel.done.wait(5)
         write_terminal_handoff(tmp_path / "job-1", _participant_summary(), launch_generation=run.launch_id)
-        client.send_request_before_shutdown.assert_not_called()
+        wait_for(lambda: run.early_outcome_sent)
+        assert [message[JobOutcomeMsgKey.FINAL] for message in outcome_messages(client)] == [False]
         if stopped:
             executor.stop_job("job-1", STOP_REASON)
         else:
@@ -3698,10 +4264,10 @@ def test_failed_launch_outcome_is_mapped_after_late_completion(tmp_path, stopped
         join_thread(run.monitor)
     resources.free_resources.assert_called_once()
     assert find_job_cert(str(tmp_path / "job-1")) is None
-    client.send_request_before_shutdown.assert_called_once()
+    assert [message[JobOutcomeMsgKey.FINAL] for message in outcome_messages(client)] == [False, True]
     payload = _outcome(client)
     # The first reason of a stop is kept: the launch failed before the server asked.
-    assert payload[JobOutcomeMsgKey.CODE] == ProcessExitCode.INFRASTRUCTURE_ERROR
+    assert _ended(client) == LAUNCH_FAILED
     summary = json.loads(payload[JobOutcomeMsgKey.RESOURCE_REPORT][JobOutcomeMsgKey.PARTICIPANT_SUMMARY])
     assert summary["resource_utilization"]["cpu_consumed"] == {"cpu_seconds": 1.5}
     assert executor.get_run_processes_keys() == []
@@ -3736,7 +4302,8 @@ def test_exit_during_a_blocked_terminate_is_not_released_before_the_terminate_re
     ):
         _start_job(executor, client, meta, tmp_path, ctx, resources)
         run = run_record(executor, "job-1")
-        executor.notify_job_status("job-1", status)
+        if status != ClientStatus.STARTING:
+            notify_status(executor, "job-1", status)
 
         executor.stop_job("job-1", STOP_REASON)
         clock.advance(run.stop.kill_at - clock.monotonic())  # Expire the grace period of this status.

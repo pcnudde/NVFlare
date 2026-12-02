@@ -25,7 +25,7 @@ from nvflare.fuel.utils.zip_utils import unzip_all_from_bytes
 from nvflare.lighter.tool_consts import NVFLARE_SIG_FILE
 from nvflare.lighter.utils import verify_folder_signature
 from nvflare.private.admin_defs import Message, error_reply, ok_reply
-from nvflare.private.defs import RequestHeader, ScopeInfoKey, TrainingTopic
+from nvflare.private.defs import CellMessageHeaderKeys, RequestHeader, ScopeInfoKey, TrainingTopic
 from nvflare.private.fed.client.admin import RequestProcessor
 from nvflare.private.fed.client.client_engine_internal_spec import ClientEngineInternalSpec
 from nvflare.private.fed.utils.fed_utils import get_scope_info, require_signed_jobs
@@ -213,7 +213,11 @@ class NotifyJobStatusProcessor(RequestProcessor):
         engine = app_ctx
         if not isinstance(engine, ClientEngineInternalSpec):
             raise TypeError("engine must be ClientEngineInternalSpec, but got {}".format(type(engine)))
-        job_id = req.get_header(RequestHeader.JOB_ID)
-        job_status = req.get_header(RequestHeader.JOB_STATUS)
-        engine.notify_job_status(job_id, job_status, req.get_header(RequestHeader.CJ_LAUNCH_ID))
-        return ok_reply(topic=f"reply_{req.topic}", body=f"notify status: {job_status}")
+        answer = engine.notify_job_status(
+            job_id=req.get_header(RequestHeader.JOB_ID),
+            job_status=req.get_header(RequestHeader.JOB_STATUS),
+            launch_id=req.get_header(RequestHeader.CJ_LAUNCH_ID),
+            version=req.get_header(CellMessageHeaderKeys.NVFLARE_VERSION),
+            body=req.body,
+        )
+        return ok_reply(topic=f"reply_{req.topic}", body=answer)

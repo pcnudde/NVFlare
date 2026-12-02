@@ -17,7 +17,7 @@ must show FINISHED:EXECUTION_EXCEPTION — both for the server's SJ pod and
 for a client's CJ pod.
 
 The pieces are exercised individually in their own test modules; this file
-chains them so a single regression test covers the full pipeline:
+chains the server side:
 
   Server scenario:
     K8sJobHandle (Pending → terminate)
@@ -25,10 +25,9 @@ chains them so a single regression test covers the full pipeline:
       → ServerEngine.wait_for_complete records exception_run_processes
       → JobRunner._get_finished_job_status → FINISHED_EXECUTION_EXCEPTION
 
-  Client scenario:
-    K8sJobHandle (Pending → terminate)
-      → poll() == JobReturnCode.EXCEPTION
-      → ClientExecutor.REPORTABLE_JOB_FAILURES has reason for code
+  Client scenario, server half (the client half, from the stuck pod to the
+  outcome that the client parent reports, is in client_executor_test.py):
+    outcome of the client with the code of an execution failure
       → FederatedServer.process_job_outcome → JobRunner.fail_run
       → JobRunner._get_finished_job_status → FINISHED_EXECUTION_EXCEPTION
 """
@@ -43,7 +42,6 @@ from nvflare.apis.job_def import RunStatus
 from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.app_opt.job_launcher.k8s_launcher import K8sJobHandle, PodPhase
 from nvflare.fuel.common.exit_codes import ProcessExitCode
-from nvflare.private.fed.client.client_executor import REPORTABLE_JOB_FAILURES
 from nvflare.private.fed.server.job_runner import JobRunner
 from nvflare.private.fed.server.server_engine import ServerEngine
 from tests.timing_utils import isolate_time
@@ -153,38 +151,14 @@ def test_server_side_pending_timeout_reports_finished_execution_exception(_mock_
     assert status == RunStatus.FINISHED_EXECUTION_EXCEPTION
 
 
-@patch("nvflare.app_opt.job_launcher.k8s_launcher.time.sleep")
-def test_client_side_pending_timeout_reports_finished_execution_exception(_mock_sleep):
-    """Client's CJ pod stuck pending → list_jobs shows FINISHED:EXECUTION_EXCEPTION.
+def test_client_side_pending_timeout_reports_finished_execution_exception():
+    """A client whose CJ pod was stuck pending → list_jobs shows FINISHED:EXECUTION_EXCEPTION.
 
-    Wires the real K8sJobHandle through the client's REPORTABLE_JOB_FAILURES
-    contract, the server's process_job_outcome dispatch, JobRunner.fail_run,
-    and finally JobRunner._get_finished_job_status. Asserts the finished
-    status value.
+    The client parent reports such a CJ with the code of an execution failure, which the server's
+    process_job_outcome dispatcher routes to JobRunner.fail_run (covered in fed_server_test.py). This test
+    takes it from there to JobRunner._get_finished_job_status and asserts the finished status value.
     """
-    # 1. K8s CJ pod stuck pending → poll() = EXCEPTION (101).
-    handle = _stuck_pending_handle(pending_timeout=0)
-    from nvflare.app_opt.job_launcher.k8s_launcher import JobState
-
-    handle.enter_states([JobState.RUNNING])
-    launcher_return_code = handle.poll()
-    assert launcher_return_code == JobReturnCode.EXCEPTION
-
-    # 2. Client recognizes this as a reportable failure and would send
-    #    REPORT_JOB_OUTCOME with that exact code.
-    assert launcher_return_code in REPORTABLE_JOB_FAILURES
-    failure_reason = REPORTABLE_JOB_FAILURES[launcher_return_code]
-    assert failure_reason  # non-empty
-
-    # 3. Server's process_job_outcome dispatcher routes EXCEPTION-class codes
-    #    to JobRunner.fail_run with ProcessExitCode.EXCEPTION. We assert the
-    #    routing rule directly here (covered fully in fed_server_test.py).
-    assert launcher_return_code in (
-        ProcessExitCode.CONFIG_ERROR,
-        ProcessExitCode.EXCEPTION,
-    )
-
-    # 4. JobRunner.fail_run records exception_run_processes and calls _stop_run
+    # 1. JobRunner.fail_run records exception_run_processes and calls _stop_run
     #    (which would tell the SJ to abort). We mock _stop_run to focus on the
     #    state recording.
     runner = JobRunner(workspace_root="/tmp")
@@ -208,7 +182,7 @@ def test_client_side_pending_timeout_reports_finished_execution_exception(_mock_
 
     assert engine.exception_run_processes["job-1"][RunProcessKey.PROCESS_RETURN_CODE] == ProcessExitCode.EXCEPTION
 
-    # 5. Simulate the SJ's graceful abort completing (UPDATE_RUN_STATUS with
+    # 2. Simulate the SJ's graceful abort completing (UPDATE_RUN_STATUS with
     #    execution_error=False sets PROCESS_FINISHED=True; PROCESS_EXE_ERROR
     #    stays False). The EXCEPTION rc must still take precedence — otherwise
     #    list_jobs would mistakenly show FINISHED:COMPLETED.

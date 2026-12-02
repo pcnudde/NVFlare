@@ -20,13 +20,68 @@ from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, ReturnCode
+from nvflare.fuel.f3.message import Message as CellMessage
+from nvflare.private.admin_defs import error_reply, ok_reply
+from nvflare.private.defs import JobStatusAck, JobStatusReplyKey, RequestHeader
 from nvflare.private.fed.app.client import worker_process
 from nvflare.private.fed.client.client_app_runner import ClientAppRunner
+
+JOB_CELL_FQCN = "site-1.job-1"
+PARENT_FQCN = "site-1"
+
+
+def status_reply(ack=JobStatusAck.ACCEPTED, detail="", return_code=ReturnCode.OK, error=None):
+    """What comes back for a status notification that a client job sent to its client parent.
+
+    Args:
+        ack, detail: the answer of the parent
+        return_code: how the request ended on the way; only ReturnCode.OK carries an answer
+        error: the text of an error reply, for a parent that refused or failed to process the notification
+    """
+    payload = None
+    if return_code == ReturnCode.OK:
+        if error is not None:
+            payload = error_reply(error)
+        else:
+            payload = ok_reply(body={JobStatusReplyKey.ACK: ack, JobStatusReplyKey.DETAIL: detail})
+    reply = CellMessage(payload=payload)
+    reply.set_header(MessageHeaderKey.RETURN_CODE, return_code)
+    return reply
+
+
+def fed_client_with_parent(answer=None):
+    """A fed client whose job cell is connected to a client parent.
+
+    Args:
+        answer: called with the keyword arguments of each request to the parent, returns the reply; without
+            it the parent accepts every status notification.
+    """
+    client = MagicMock()
+    client._get_project_name.return_value = "project"
+    client.cell.core_cell.get_fqcn.return_value = JOB_CELL_FQCN
+    client.cell.core_cell.is_cell_connected.return_value = True
+    client.cell.send_request.side_effect = answer if answer is not None else lambda **_request: status_reply()
+    return client
+
+
+def notifications(client):
+    """Every status notification the client job sent to its parent so far, in order."""
+    return [call.kwargs["request"].payload for call in client.cell.send_request.call_args_list]
+
+
+def notified_statuses(client):
+    """The status of every notification the client job sent to its parent so far, in order."""
+    return [message.get_header(RequestHeader.JOB_STATUS) for message in notifications(client)]
 
 
 @contextmanager
 def _worker_runtime(workspace_root, runner, mock_upload=True):
-    """Use the real worker/app runner with isolated startup and transport."""
+    """Use the real worker/app runner with isolated startup and transport.
+
+    The client parent accepts every status notification. A worker that loses its parent arms the timer that
+    ends an orphaned job process; what the timer calls is replaced, so that it cannot end the test process.
+    """
     args = SimpleNamespace(
         set=[],
         workspace=str(workspace_root),
@@ -38,7 +93,7 @@ def _worker_runtime(workspace_root, runner, mock_upload=True):
         sp_target="localhost:8002",
         sp_scheme="tcp",
     )
-    client = MagicMock()
+    client = fed_client_with_parent()
     config = MagicMock()
     config.base_deployer.create_fed_client.return_value = client
     workspace = MagicMock()
@@ -61,6 +116,7 @@ def _worker_runtime(workspace_root, runner, mock_upload=True):
             stack.enter_context(patch.object(worker_process, name))
         if mock_upload:
             stack.enter_context(patch.object(worker_process, "upload_results_on_shutdown"))
+        stack.enter_context(patch.object(worker_process, "_orphan_exit"))
         stack.enter_context(patch.object(worker_process, "Workspace", return_value=workspace))
         stack.enter_context(patch.object(worker_process, "FLClientStarterConfiger", return_value=config))
         stack.enter_context(patch.object(worker_process, "create_stats_pool_files_for_job", return_value=None))
@@ -71,5 +127,4 @@ def _worker_runtime(workspace_root, runner, mock_upload=True):
         stack.enter_context(patch.object(ClientAppRunner, "create_client_runner", return_value=runner))
         stack.enter_context(patch.object(ClientAppRunner, "start_command_agent"))
         stack.enter_context(patch.object(ClientAppRunner, "sync_up_parents_process"))
-        stack.enter_context(patch.object(ClientAppRunner, "notify_job_status"))
         yield args, client

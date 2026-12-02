@@ -22,24 +22,26 @@ import pytest
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import FLContextKey, SystemComponents
 from nvflare.apis.fl_context import FLContext
-from nvflare.apis.job_launcher_spec import JobReturnCode, publish_job_handle
+from nvflare.apis.job_launcher_spec import publish_job_handle
 from nvflare.apis.resource_manager_spec import ResourceManagerSpec
 from nvflare.apis.workspace import Workspace
-from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.defs import ReturnCode
 from nvflare.private.admin_defs import Message
-from nvflare.private.defs import ERROR_MSG_PREFIX, JobOutcomeMsgKey, RequestHeader, TrainingTopic
+from nvflare.private.defs import ERROR_MSG_PREFIX, ClientEndReason, JobOutcomeMsgKey, RequestHeader, TrainingTopic
 from nvflare.private.fed.client.client_engine import ClientEngine
 from nvflare.private.fed.client.client_engine_internal_spec import ClientEngineInternalSpec
 from nvflare.private.fed.client.client_executor import JobExecutor
 from nvflare.private.fed.client.client_status import ClientStatus
 from nvflare.private.fed.client.scheduler_cmds import CheckResourceProcessor, StartJobProcessor
+from nvflare.private.fed.utils.end_cause import EndOutcome
 from nvflare.private.fed.utils.job_cert_utils import find_job_cert, write_job_cert
 from nvflare.private.scheduler_constants import ShareableHeader
 from tests.client_executor_test_utils import (
     ControlledRuntime,
     is_monitor_thread,
     make_start_app_inputs,
+    notify_status,
+    outcome_messages,
     owned_monitors,
     register_run,
     retain_unresolved,
@@ -169,7 +171,8 @@ def test_repeat_start_rejects_registered_job_and_frees_only_retry_allocation(tmp
         token="old-token",
         resource_manager=resource_manager,
     )
-    executor.notify_job_status("job-1", status)
+    if status != ClientStatus.STARTING:
+        notify_status(executor, "job-1", status)
     if retained:
         retain_unresolved(executor, "job-1", retained)
     run_dir = tmp_path / "job-1"
@@ -249,8 +252,11 @@ class _Site:
 
     @property
     def outcomes(self):
-        """The payload of every outcome message sent to the server so far."""
-        return [call.kwargs["request"].payload for call in self.client.send_request_before_shutdown.call_args_list]
+        """(outcome, reason, final) of every outcome message sent to the server so far."""
+        return [
+            (message[JobOutcomeMsgKey.OUTCOME], message[JobOutcomeMsgKey.REASON], message[JobOutcomeMsgKey.FINAL])
+            for message in outcome_messages(self.client)
+        ]
 
     def assert_allocation_freed_once(self):
         self.resource_manager.free_resources.assert_called_once_with(resources=ALLOCATION, token="token-1", fl_ctx=ANY)
@@ -300,7 +306,7 @@ def test_start_job_replies_at_publication_while_launcher_blocks(site):
         startup_over.set()
         join_thread(run.monitor)
     assert site.executor.get_run_processes_keys() == []
-    assert [outcome[JobOutcomeMsgKey.CODE] for outcome in site.outcomes] == [JobReturnCode.ABORTED]
+    assert site.outcomes == [(EndOutcome.ABORTED, ClientEndReason.STOP_REQUESTED, True)]
     site.assert_allocation_freed_once()
 
 
@@ -361,7 +367,7 @@ def test_launcher_error_after_reply_window_is_reported(site):
         fail.set()
         join_thread(run.monitor)
     assert run.stop.text == "RuntimeError: image pull failed"
-    assert [outcome[JobOutcomeMsgKey.CODE] for outcome in site.outcomes] == [ProcessExitCode.INFRASTRUCTURE_ERROR]
+    assert site.outcomes == [(EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.LAUNCH_FAILED, True)]
     assert site.events == [EventType.JOB_COMPLETED]
     assert site.executor.get_run_processes_keys() == []
     site.assert_allocation_freed_once()

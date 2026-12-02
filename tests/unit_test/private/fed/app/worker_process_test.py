@@ -14,6 +14,7 @@
 
 import threading
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -21,13 +22,15 @@ import pytest
 from nvflare.apis.fl_constant import WorkspaceConstants
 from nvflare.fuel.common.excepts import ComponentNotAuthorized, ConfigError
 from nvflare.fuel.f3.mpm import MainProcessMonitor
-from nvflare.private.defs import ClientEndReason
+from nvflare.private.defs import ClientEndReason, RequestHeader
 from nvflare.private.fed.app.client import worker_process
 from nvflare.private.fed.app.utils import monitor_parent_process
+from nvflare.private.fed.client import client_app_runner
 from nvflare.private.fed.client.client_app_runner import ClientAppRunner
+from nvflare.private.fed.client.client_status import ClientStatus
 from nvflare.private.fed.utils.end_cause import EndOutcome, ProcessEndCause
 from tests.timing_utils import WAIT_TIMEOUT
-from tests.worker_process_utils import _worker_runtime
+from tests.worker_process_utils import _worker_runtime, notifications, notified_statuses, status_reply
 
 
 @pytest.fixture(autouse=True)
@@ -103,6 +106,105 @@ def _worker_with_end_cause(tmp_path, runner):
         patch.object(worker_process, "shutdown_job_process_runtime"),
     ):
         yield args, cause
+
+
+def _report(client):
+    """The terminal report the worker sent to its client parent: (status, outcome, reason, detail)."""
+    message = notifications(client)[-1]
+    body = message.body
+    return message.get_header(RequestHeader.JOB_STATUS), body["outcome"], body["reason"], body["detail"]
+
+
+@pytest.mark.parametrize(
+    "error, reason",
+    [
+        (ConfigError("bad job config"), ClientEndReason.CONFIG_ERROR),
+        (ComponentNotAuthorized("component not authorized"), ClientEndReason.UNSAFE_JOB),
+    ],
+    ids=["config_error", "unsafe_job"],
+)
+def test_job_config_failure_is_reported_to_the_parent_before_the_worker_ends(tmp_path, error, reason):
+    """A job config that cannot be used is told to the client parent: it does not have to guess from an exit code."""
+    steps = []
+
+    with (
+        _worker_runtime(tmp_path, MagicMock()) as (args, client),
+        patch.object(ClientAppRunner, "create_client_runner", side_effect=error),
+        patch.object(
+            worker_process, "upload_results_on_shutdown", side_effect=lambda *a, **kw: steps.append("archive")
+        ),
+        patch.object(worker_process, "shutdown_job_process_runtime"),
+    ):
+        client.cell.send_request.side_effect = lambda **_request: steps.append("report") or status_reply()
+        with pytest.raises(type(error)):
+            worker_process.main(args)
+        MainProcessMonitor._do_cleanup(threading.Event())
+
+    # No status preceded the failure: the report is the first and only thing the parent hears.
+    assert notified_statuses(client) == [ClientStatus.STOPPED]
+    assert _report(client) == (
+        ClientStatus.STOPPED,
+        EndOutcome.EXECUTION_EXCEPTION,
+        reason,
+        f"{type(error).__name__}: {error}",
+    )
+    assert steps == ["report", "archive"]
+
+
+def test_end_of_the_run_is_reported_before_the_results_are_archived(tmp_path):
+    steps = []
+    runner = MagicMock()
+
+    def run(*_args, on_ready, on_end):
+        on_ready()
+        cause.set(EndOutcome.COMPLETED, ClientEndReason.RUN_ENDED)
+        steps.append("run ended")
+
+    runner.run.side_effect = run
+    cause = ProcessEndCause()
+
+    def cleanup(before_streaming_shutdown=None, **_kwargs):
+        before_streaming_shutdown()
+
+    with (
+        _worker_runtime(tmp_path, runner) as (args, client),
+        patch.object(worker_process, "ProcessEndCause", return_value=cause),
+        patch.object(
+            worker_process, "upload_results_on_shutdown", side_effect=lambda *a, **kw: steps.append("archive")
+        ),
+        patch.object(worker_process, "shutdown_job_process_runtime", side_effect=cleanup),
+    ):
+        client.cell.send_request.side_effect = lambda **_request: steps.append("notified") or status_reply()
+        assert worker_process.main(args) is None
+
+    # The run did not report its end itself: the worker does, before anything that can take long or fail.
+    assert steps == ["notified", "notified", "run ended", "notified", "archive"]
+    assert notified_statuses(client) == [ClientStatus.STARTED, ClientStatus.READY, ClientStatus.STOPPED]
+    assert _report(client) == (ClientStatus.STOPPED, EndOutcome.COMPLETED, ClientEndReason.RUN_ENDED, "")
+
+
+def test_worker_notifies_its_parent_with_the_launch_id_it_was_started_with(tmp_path):
+    with (
+        _worker_runtime(tmp_path, MagicMock()) as (args, client),
+        patch.object(worker_process, "shutdown_job_process_runtime"),
+    ):
+        args.set = ["uid=site-1", f"{RequestHeader.CJ_LAUNCH_ID}=0042"]
+        worker_process.main(args)
+
+    # The id is taken as text: read as a number it would not be the id that the parent gave.
+    assert [message.get_header(RequestHeader.CJ_LAUNCH_ID) for message in notifications(client)] == ["0042", "0042"]
+
+
+def test_failure_to_report_the_end_does_not_keep_the_worker_from_its_cleanup(tmp_path):
+    with (
+        _worker_runtime(tmp_path, MagicMock()) as (args, client),
+        patch.object(ClientAppRunner, "report_end", side_effect=RuntimeError("job cell is closed")),
+        patch.object(worker_process, "shutdown_job_process_runtime") as cleanup,
+    ):
+        assert worker_process.main(args) is None
+
+    cleanup.assert_called_once()
+    client.terminate.assert_called_once()
 
 
 def _fail_job_config(error):
@@ -204,9 +306,15 @@ def test_normal_teardown_does_not_abort_runner(tmp_path):
     assert cause.reason != ClientEndReason.PARENT_LOST
 
 
-def test_parent_loss_is_recorded_and_stops_the_runner(tmp_path):
+def test_parent_loss_is_recorded_and_stops_the_runner(tmp_path, monkeypatch):
     runner = MagicMock()
     running, parent_lost = threading.Event(), threading.Event()
+    timers = []
+    # The app runner module gets its own timer class: no other thread of the test process must get it.
+    app_runner_threading = SimpleNamespace(
+        **{**vars(threading), "Timer": lambda *args, **kwargs: timers.append((args, kwargs)) or MagicMock()}
+    )
+    monkeypatch.setattr(client_app_runner, "threading", app_runner_threading)
 
     def monitor(parent_watch, _parent_pid, _stop_event):
         if running.wait(WAIT_TIMEOUT):
@@ -218,15 +326,26 @@ def test_parent_loss_is_recorded_and_stops_the_runner(tmp_path):
         assert parent_lost.wait(WAIT_TIMEOUT), "the parent monitor did not report the loss of the parent"
 
     runner.run.side_effect = run
+    cause = ProcessEndCause()
 
     with (
-        _worker_with_end_cause(tmp_path, runner) as (args, cause),
+        _worker_runtime(tmp_path, runner) as (args, client),
+        patch.object(worker_process, "ProcessEndCause", return_value=cause),
+        patch.object(worker_process, "shutdown_job_process_runtime"),
         patch.object(worker_process, "monitor_parent_process", monitor),
     ):
         worker_process.main(args)
+        orphan_exit = worker_process._orphan_exit
 
     assert (cause.outcome, cause.reason) == (EndOutcome.ABORTED, ClientEndReason.PARENT_LOST)
     runner.abort.assert_called_once_with()
+    # There is no parent to report to; the worker bounds the end of its run instead.
+    assert ClientStatus.STOPPED not in notified_statuses(client)
+    ((grace, exit_worker), exit_args) = (timers[0][0], timers[0][1])
+    assert len(timers) == 1
+    assert grace == worker_process.ORPHAN_END_GRACE
+    exit_worker(*exit_args["args"])
+    orphan_exit.assert_called_once_with("job-1", "client parent process is gone")
 
 
 def test_failed_worker_still_archives_after_command_close_failure(tmp_path, caplog):

@@ -393,8 +393,8 @@ class ClientEngine(ClientEngineInternalSpec, StreamableEngine):
 
         return "Start the client app..."
 
-    def notify_job_status(self, job_id: str, job_status, launch_id=None):
-        self.client_executor.notify_job_status(job_id, job_status, launch_id)
+    def notify_job_status(self, job_id: str, job_status, launch_id, version, body) -> dict:
+        return self.client_executor.notify_job_status(job_id, job_status, launch_id, version, body)
 
     def get_client_name(self):
         return self.client.client_name

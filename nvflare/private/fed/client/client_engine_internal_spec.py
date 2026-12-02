@@ -77,14 +77,19 @@ class ClientEngineInternalSpec(ClientEngineSpec, ABC):
         pass
 
     @abstractmethod
-    def notify_job_status(self, job_id: str, job_status, launch_id=None):
-        """Notify the engine what's the client job's new status.
+    def notify_job_status(self, job_id: str, job_status, launch_id, version, body) -> dict:
+        """Takes a status notification of a client job process.
 
         Args:
             job_id: job_id
-            job_status: Client job status
+            job_status: the ClientStatus that the job process announces: STARTED, READY, or STOPPED for the
+                terminal report of its run
+            launch_id: the id of the launch that the job process was started with
+            version: the version that the job process runs, None when it stated none
+            body: for STOPPED the cause that ended the run (outcome, reason, detail); else not used
 
-        Returns:
+        Returns: the answer to the job process: JobStatusReplyKey.ACK with a JobStatusAck, and
+            JobStatusReplyKey.DETAIL with the text that explains it
 
         """
         pass

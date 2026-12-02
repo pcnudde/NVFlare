@@ -15,6 +15,8 @@
 """Provides a command line interface for a federated client trainer."""
 
 import argparse
+import functools
+import logging
 import os
 import sys
 import threading
@@ -25,6 +27,7 @@ from nvflare.apis.job_launcher_spec import JobProcessEnv, pop_credential_env
 from nvflare.apis.workspace import Workspace
 from nvflare.app_opt.job_launcher.workspace_cell_transfer import download_workspace, upload_results_on_shutdown
 from nvflare.fuel.common.excepts import ComponentNotAuthorized, ConfigError
+from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.mpm import MainProcessMonitor as mpm
 from nvflare.fuel.utils.argument_utils import parse_vars
 from nvflare.fuel.utils.config_service import ConfigService
@@ -51,6 +54,18 @@ from nvflare.utils.job_launcher_utils import refresh_custom_dir_import_path
 
 # The parent monitor ends as soon as it is told to stop: the bound only guards against a monitor that hangs.
 PARENT_MONITOR_JOIN_TIMEOUT = 2.0
+
+# How long the end of the run may take once the client parent is gone or does not track this job process.
+# Nobody is left who could stop the process then, and the handlers and uploads of the end are not bounded.
+ORPHAN_END_GRACE = 10.0
+
+
+def _orphan_exit(job_id: str, why: str) -> None:
+    get_script_logger().error(
+        f"client job {job_id}: {why}; the end of the run is not finished after {ORPHAN_END_GRACE} seconds, exiting"
+    )
+    logging.shutdown()
+    os._exit(ProcessExitCode.EXCEPTION)
 
 
 def _failure_reason(error: BaseException, run_started: bool) -> str:
@@ -138,7 +153,12 @@ def main(args):
         federated_client.fl_ctx.set_prop(FLContextKey.CLIENT_NAME, args.client_name, private=False)
         federated_client.fl_ctx.set_prop(FLContextKey.WORKSPACE_ROOT, args.workspace, private=True)
 
-        client_app_runner = ClientAppRunner(end_cause=end_cause)
+        client_app_runner = ClientAppRunner(
+            end_cause=end_cause,
+            launch_id=launch_generation,
+            orphan_end_grace=ORPHAN_END_GRACE,
+            orphan_exit=functools.partial(_orphan_exit, args.job_id),
+        )
         parent_monitor = threading.Thread(
             target=monitor_parent_process,
             args=(SimpleNamespace(stop=client_app_runner.parent_lost), parent_pid, stop_event),
@@ -167,6 +187,15 @@ def main(args):
                 ClientEndReason.RUNNER_FAILED,
                 "the client job ended without a recorded cause",
             )
+        if client_app_runner:
+            # The parent learns how the run ended before the results are archived and uploaded: the last
+            # attempt when the report of the task loop was not acknowledged, the only one for a failed boot.
+            try:
+                client_app_runner.report_end()
+            except Exception as e:
+                if logger:
+                    logger.error(f"could not report the end of the run: {secure_format_exception(e)}")
+                    secure_log_traceback(logger)
 
         def _archive_results():
             if resource_collector:

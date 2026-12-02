@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import threading
 import time
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from nvflare.apis.event_type import EventType
 from nvflare.apis.filter import Filter
 from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
+    AdminCommandNames,
     ConfigVarName,
     FilterKey,
     FLContextKey,
@@ -44,9 +46,20 @@ from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey
 from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellReturnCode
 from nvflare.fuel.f3.message import Message as CellMessage
 from nvflare.fuel.utils import fobs
-from nvflare.private.defs import ClientEndReason, RequestHeader, SpecialTaskName, TaskConstant
+from nvflare.private.admin_defs import Message as AdminMessage
+from nvflare.private.defs import (
+    ClientEndReason,
+    JobOutcomeMsgKey,
+    RequestHeader,
+    SpecialTaskName,
+    TaskConstant,
+    TrainingTopic,
+)
+from nvflare.private.fed.client.admin_commands import AbortCommand
 from nvflare.private.fed.client.client_app_runner import ClientAppRunner
 from nvflare.private.fed.client.client_engine_executor_spec import TaskAssignment
+from nvflare.private.fed.client.client_engine_internal_spec import ClientEngineInternalSpec
+from nvflare.private.fed.client.client_executor import JobExecutor
 from nvflare.private.fed.client.client_runner import (
     _TASK_CHECK_RESULT_OK,
     _TASK_CHECK_RESULT_TASK_GONE,
@@ -56,10 +69,19 @@ from nvflare.private.fed.client.client_runner import (
     TaskRouter,
 )
 from nvflare.private.fed.client.client_status import ClientStatus
+from nvflare.private.fed.client.training_cmds import AbortAppProcessor, NotifyJobStatusProcessor
 from nvflare.private.fed.utils.end_cause import EndOutcome, ProcessEndCause
 from nvflare.private.json_configer import ConfigError
 from nvflare.widgets.info_collector import GroupInfoCollector, InfoCollector
-from tests.timing_utils import WAIT_TIMEOUT, ManualClock, ThreadGroup, isolate_time, join_thread
+from tests.client_executor_test_utils import (
+    ControlledRuntime,
+    outcome_messages,
+    owned_monitors,
+    register_run,
+    server_reply,
+)
+from tests.timing_utils import WAIT_TIMEOUT, ManualClock, ThreadGroup, isolate_time, join_thread, wait_for
+from tests.worker_process_utils import fed_client_with_parent, notifications, notified_statuses, status_reply
 
 # A runner that sleeps through a wait ends a whole interval after the stop; one that is interrupted
 # ends at once. Half an interval tells the two apart on a loaded machine.
@@ -189,11 +211,11 @@ def test_system_exit_in_task_loop_is_reported_and_returns():
     executor = MagicMock()
     executor.execute.side_effect = SystemExit(1)
     runner.task_router.add_executor(["train"], executor)
-    app = ClientAppRunner()
+    app = ClientAppRunner(end_cause=runner.end_cause)
     app.create_client_runner = MagicMock(return_value=runner)
     app.start_command_agent = MagicMock()
     app.sync_up_parents_process = MagicMock()
-    app.notify_job_status = MagicMock()
+    client = fed_client_with_parent()
 
     with (
         patch("nvflare.private.fed.client.client_runner.add_job_audit_event", return_value="audit-id"),
@@ -205,7 +227,7 @@ def test_system_exit_in_task_loop_is_reported_and_returns():
             "/app",
             SimpleNamespace(job_id="job-1", sp_target="server", sp_scheme="grpc"),
             "config",
-            MagicMock(),
+            client,
             True,
             [],
         )
@@ -215,8 +237,77 @@ def test_system_exit_in_task_loop_is_reported_and_returns():
     assert runner.run_abort_signal.triggered
     executor.execute.assert_called_once()
     runner.end_run_events_sequence.assert_called_once()
-    statuses = [call.args[2] for call in app.notify_job_status.call_args_list]
-    assert statuses == [ClientStatus.STARTED, ClientStatus.READY, ClientStatus.STOPPED]
+    assert notified_statuses(client) == [ClientStatus.STARTED, ClientStatus.READY, ClientStatus.STOPPED]
+    report = notifications(client)[-1].body
+    assert (report["outcome"], report["reason"]) == (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.RUNNER_FAILED)
+
+
+def _app_of_launch(end_cause, launch_id):
+    """The app runner of the client job process of one launch; the launch id is given where it is taken."""
+    takes_launch_id = "launch_id" in inspect.signature(ClientAppRunner.__init__).parameters
+    return ClientAppRunner(end_cause=end_cause, **({"launch_id": launch_id} if takes_launch_id else {}))
+
+
+def test_report_precedes_end_run_handlers(tmp_path, monkeypatch):
+    """The client parent and the server know how the run ended while an END_RUN handler still runs."""
+    in_end_sequence, leave_end_sequence = threading.Event(), threading.Event()
+
+    def end_sequence():
+        in_end_sequence.set()
+        leave_end_sequence.wait()  # Handlers of the end of the run are component code: they can take long.
+
+    runner = _started_runner()
+    runner._try_run = MagicMock(side_effect=OSError("connection to the server is closed"))
+    runner.end_run_events_sequence.side_effect = end_sequence
+
+    with owned_monitors(monkeypatch):
+        parent = MagicMock(client_name="site-1")
+        parent.send_request_before_shutdown.return_value = server_reply()
+        executor = JobExecutor(client=parent, startup="startup")
+        runtime = ControlledRuntime()
+        run = register_run(executor, "job-1", runtime, launch_id="launch-1", workspace=str(tmp_path))
+        run.start_monitor()
+        engine = MagicMock(spec=ClientEngineInternalSpec)
+        engine.notify_job_status.side_effect = executor.notify_job_status
+
+        def parent_answers(**request):
+            reply = CellMessage(payload=NotifyJobStatusProcessor().process(request["request"].payload, engine))
+            reply.set_header(MessageHeaderKey.RETURN_CODE, CellReturnCode.OK)
+            return reply
+
+        app = _app_of_launch(runner.end_cause, "launch-1")
+        app.create_client_runner = MagicMock(return_value=runner)
+        app.start_command_agent = MagicMock()
+        app.sync_up_parents_process = MagicMock()
+        job_args = SimpleNamespace(job_id="job-1", sp_target="server", sp_scheme="grpc")
+
+        def client_job():
+            with (
+                patch("nvflare.private.fed.client.client_runner.ReliableMessage.shutdown"),
+                patch("nvflare.private.fed.client.client_runner.DownloadService.shutdown"),
+            ):
+                app.start_run("/app", job_args, "config", fed_client_with_parent(parent_answers), True, [])
+
+        with ThreadGroup(leave_end_sequence, runtime.exited) as threads:
+            job = threads.start(client_job)
+            assert in_end_sequence.wait(WAIT_TIMEOUT)
+
+            assert run.checked_in
+            assert run.report is not None, "the client parent has no report while an END_RUN handler runs"
+            outcome, reason, detail = run.report
+            assert (outcome, reason) == (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.RUNNER_FAILED)
+            assert "connection to the server is closed" in detail
+            wait_for(lambda: run.early_outcome_sent)
+            (told,) = outcome_messages(parent)
+            assert (told[JobOutcomeMsgKey.OUTCOME], told[JobOutcomeMsgKey.REASON]) == (outcome, reason)
+            assert told[JobOutcomeMsgKey.FINAL] is False
+            assert job.is_alive()
+
+            leave_end_sequence.set()
+            join_thread(job)
+            runtime.exit(0)
+            join_thread(run.monitor)
+        assert [message[JobOutcomeMsgKey.FINAL] for message in outcome_messages(parent)] == [False, True]
 
 
 def test_failing_end_callback_does_not_skip_the_end_sequence():
@@ -311,6 +402,50 @@ def test_each_way_to_end_the_run_records_its_cause(end, expected_cause, expected
     runner.end_run_events_sequence.assert_called_once()
 
 
+def test_system_panic_in_cj_component_sets_failure_end_cause():
+    events = []
+    runner = _started_runner(events)
+    component = FLComponent()
+    engine = MagicMock()
+    engine.fire_event.side_effect = lambda event_type, ctx: fire_event_to_components(event_type, [runner], ctx)
+    fl_ctx = FLContext()
+    fl_ctx.set_prop(ReservedKey.ENGINE, engine, private=True, sticky=False)
+    runner._try_run = lambda: component.system_panic("no usable GPU on this site", fl_ctx)
+
+    _run(runner, on_end=lambda: events.append(runner.end_cause.to_dict()))
+
+    # What the client parent is told when the run ends, before any END_RUN handler: a failure, not a clean end.
+    report = events[0]
+    assert (report["outcome"], report["reason"]) == (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.FATAL_SYSTEM_ERROR)
+    assert report["detail"] == "no usable GPU on this site"
+    assert events[1:] == ["end sequence"]
+
+
+def test_abort_reason_header_reaches_the_cj():
+    """Why the server stops a job travels with the stop: to the client parent, the client job and its end cause."""
+    client = MagicMock()
+    client.cell.get_fqcn.return_value = "site-1"
+    executor = JobExecutor(client=client, startup="startup")
+    register_run(executor, "job-1", MagicMock(), status=ClientStatus.STARTED)
+    engine = MagicMock(spec=ClientEngineInternalSpec)
+    engine.stop_job.side_effect = executor.stop_job
+    request = AdminMessage(topic=TrainingTopic.ABORT, body="")
+    request.set_header(RequestHeader.JOB_ID, "job-1")
+    request.set_header(RequestHeader.REASON, "aborted by admin@example.org")
+
+    AbortAppProcessor().process(request, engine)
+
+    told = client.cell.fire_and_forget.call_args.kwargs
+    assert (told["targets"], told["topic"]) == ("site-1.job-1", AdminCommandNames.ABORT)
+    runner = _runner()
+    fl_ctx = FLContext()
+    fl_ctx.set_prop(FLContextKey.RUNNER, runner, private=True, sticky=False)
+    AbortCommand().process(told["message"].payload, fl_ctx)
+
+    assert _cause(runner) == (EndOutcome.ABORTED, ClientEndReason.STOP_REQUESTED)
+    assert runner.end_cause.detail == "aborted by admin@example.org"
+
+
 def test_first_end_cause_is_kept():
     runner = _runner()
 
@@ -381,14 +516,12 @@ def test_runner_notifies_readiness_only_after_successful_initialization(initiali
 def test_cj_status_notifications_preserve_startup_abort_and_retry_without_crashing(monkeypatch):
     app = ClientAppRunner()
     runner = MagicMock()
+    runner.run_abort_signal = _ScriptedStop()
     app.create_client_runner = MagicMock(return_value=runner)
     app.start_command_agent = MagicMock()
-    client = MagicMock()
-    client.cell.core_cell.get_fqcn.return_value = "site-1.job-1"
     clock = isolate_time(monkeypatch, "nvflare.private.fed.client.client_app_runner")
     now = [0]
-    clock.time = lambda: now[0]
-    clock.sleep = lambda _: None
+    clock.monotonic = lambda: now[0]
     statuses = []
 
     def send(**kwargs):
@@ -396,24 +529,34 @@ def test_cj_status_notifications_preserve_startup_abort_and_retry_without_crashi
         statuses.append(status)
         now[0] += 6
         # Lose every READY acknowledgement and the first STOPPED delivery.
-        rc = CellReturnCode.OK
         if status == ClientStatus.READY or (status == ClientStatus.STOPPED and statuses.count(status) == 1):
-            rc = CellReturnCode.TIMEOUT
-        return CellMessage({MessageHeaderKey.RETURN_CODE: rc})
+            return status_reply(return_code=CellReturnCode.TIMEOUT)
+        return status_reply()
 
     def run(*_, on_ready, on_end):
         assert statuses == [ClientStatus.STARTED]
         assert client.status == ClientStatus.STARTED  # Commands available during initialization.
         on_ready()
+        app.end_cause.set(EndOutcome.COMPLETED, ClientEndReason.RUN_ENDED)
+        on_end()
 
-    client.cell.send_request.side_effect = send
+    client = fed_client_with_parent(send)
     runner.run.side_effect = run
     app.start_run(
         "/app", SimpleNamespace(job_id="job-1", sp_target="server", sp_scheme="grpc"), "config", client, True, []
     )
-    assert statuses == [ClientStatus.STARTED] + [ClientStatus.READY] * 3 + [ClientStatus.STOPPED] * 2
+    # A status that the parent does not acknowledge within the retry time is given up; the run goes on. The
+    # report of the end is tried once when the run ends, so that the end of the run does not wait for it.
+    assert statuses == [ClientStatus.STARTED] + [ClientStatus.READY] * 3 + [ClientStatus.STOPPED]
     assert client.status == ClientStatus.STOPPED
-    client.stop_cell.assert_called_once()
+    runner.abort.assert_not_called()
+
+    app.report_end()  # The job process repeats the report before it exits.
+
+    assert statuses == [ClientStatus.STARTED] + [ClientStatus.READY] * 3 + [ClientStatus.STOPPED] * 2
+    app.report_end()
+    assert statuses.count(ClientStatus.STOPPED) == 2  # An acknowledged report is not sent again.
+    client.stop_cell.assert_not_called()  # The job cell lives until the process cleanup stops it.
 
 
 @pytest.mark.parametrize(
@@ -639,7 +782,7 @@ def _task(name="train", task_id="task-1", data=None):
 
 
 @pytest.mark.parametrize("failure", ["worker-lost", "application-error", "abort"])
-def test_worker_loss_exits_cj_without_reporting_a_failed_task_or_stopped_status(failure):
+def test_worker_loss_exits_cj_without_reporting_a_failed_task_and_reports_the_interruption(failure):
     runner = _runner()
     context, peer = FLContext(), FLContext()
     peer.set_prop(ReservedKey.RUN_NUM, "job-1", private=False, sticky=False)
@@ -659,11 +802,11 @@ def test_worker_loss_exits_cj_without_reporting_a_failed_task_or_stopped_status(
 
     executor = MagicMock(execute=MagicMock(side_effect=execute))
     runner.task_router.add_executor(["train"], executor)
-    app = ClientAppRunner()
+    app = ClientAppRunner(end_cause=runner.end_cause)
     app.create_client_runner = MagicMock(return_value=runner)
     app.start_command_agent = MagicMock()
     app.sync_up_parents_process = MagicMock()
-    app.notify_job_status = MagicMock()
+    client = fed_client_with_parent()
     with (
         patch("nvflare.private.fed.client.client_runner.add_job_audit_event"),
         patch("nvflare.private.fed.client.client_runner.ReliableMessage.shutdown"),
@@ -673,7 +816,7 @@ def test_worker_loss_exits_cj_without_reporting_a_failed_task_or_stopped_status(
             "/app",
             SimpleNamespace(job_id="job-1", sp_target="server", sp_scheme="grpc"),
             "config",
-            MagicMock(),
+            client,
             True,
             [],
         )
@@ -685,13 +828,13 @@ def test_worker_loss_exits_cj_without_reporting_a_failed_task_or_stopped_status(
             app.start_run(*args)
             expected = ReturnCode.TASK_ABORTED if failure == "abort" else ReturnCode.EXECUTION_EXCEPTION
             assert runner._send_task_result.call_args.args[0].get_return_code() == expected
-    statuses = [call.args[2] for call in app.notify_job_status.call_args_list]
-    assert statuses == [ClientStatus.STARTED, ClientStatus.READY] + (
-        [] if failure == "worker-lost" else [ClientStatus.STOPPED]
-    )
+    assert notified_statuses(client) == [ClientStatus.STARTED, ClientStatus.READY, ClientStatus.STOPPED]
+    report = notifications(client)[-1].body
     if failure == "worker-lost":
+        # The parent learns that the execution of a task was lost: a replacement can continue the job.
         assert _cause(runner) == (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.TASK_INTERRUPTED)
-        assert "worker timed out" in runner.end_cause.detail
+        assert (report["outcome"], report["reason"]) == _cause(runner)
+        assert "worker timed out" in report["detail"]
     runner.end_run_events_sequence.assert_called_once()
     runner.engine.shutdown_streamer.assert_called_once()
 

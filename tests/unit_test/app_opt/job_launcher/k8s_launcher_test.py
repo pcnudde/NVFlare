@@ -4308,25 +4308,47 @@ def _launcher_clock(on_sleep=None):
         yield clock
 
 
-def _monitor_cj(handle, tmp_path):
-    """Run CP's CJ monitor to completion; return the replacement launches and the reported outcome."""
+def _monitor_cj(handle, tmp_path, stopped=False):
+    """Run CP's CJ monitor to completion for a CJ that ended without saying how its run ended.
+
+    Args:
+        stopped: the server asked for the run to stop before the CJ ended.
+
+    Returns: the number of replacement launches, and the (outcome, reason) reported to the server. A
+        replacement runs the job to its end.
+    """
     from nvflare.apis.job_launcher_spec import JobHandleSpec
+    from nvflare.private.defs import JobOutcomeMsgKey
     from nvflare.private.fed.client.client_executor import JobExecutor
     from nvflare.private.fed.client.client_status import ClientStatus
-    from tests.client_executor_test_utils import register_run, registered_jobs, run_monitor, stub_launches
+    from tests.client_executor_test_utils import register_run, registered_jobs, report_end, run_monitor, stub_launches
 
     client, ctx = MagicMock(), _make_launch_fl_ctx()
     executor = JobExecutor(client, "startup")
     executor.max_cj_restart_failures = 3
-    register_run(executor, "job-1", handle, status=ClientStatus.STARTED, launcher=Mock())
+    register_run(executor, "job-1", handle, status=ClientStatus.STARTED, launcher=Mock(), stop_requested=stopped)
     replacement = MagicMock(spec=JobHandleSpec)
     replacement.poll.return_value = JobReturnCode.SUCCESS
+    replacement.wait.side_effect = lambda: report_end(executor, "job-1")
 
     launches = stub_launches(executor, lambda _fl_ctx: replacement)
     # An abrupt CJ exit leaves no process.rc in CP's separate private workspace.
     run_monitor(executor, "job-1", client=client, workspace=str(tmp_path / "cp"), fl_ctx=ctx)
     assert not registered_jobs(executor)
-    return launches.call_count, client.send_request_before_shutdown.call_args.kwargs["request"].payload
+    outcome = client.send_request_before_shutdown.call_args.kwargs["request"].payload
+    return launches.call_count, (outcome[JobOutcomeMsgKey.OUTCOME], outcome[JobOutcomeMsgKey.REASON])
+
+
+_COMPLETED_BY_REPLACEMENT = ("completed", "run_ended")
+_STOPPED_BY_SERVER = ("aborted", "stop_requested")
+# How CP classes a CJ that ended without a report and was not replaced, by the code of its handle.
+_ENDED_WITHOUT_REPORT = {
+    0: ("execution_exception", "crashed"),
+    9: ("execution_exception", "infra_lost"),
+    102: ("execution_exception", "unsafe_job"),
+    103: ("execution_exception", "config_error"),
+    104: ("execution_exception", "infra_lost"),
+}
 
 
 @pytest.fixture
@@ -4351,8 +4373,6 @@ def recoverable_cj(tmp_path):
     ],
 )
 def test_cp_monitor_recovers_confirmed_cj_failures(tmp_path, task_mode, exit_code, cancelled, restart_expected):
-    from nvflare.private.defs import JobOutcomeMsgKey
-
     handle = _initialized_cj(tmp_path)
     handle.api_instance.read_namespaced_pod.return_value = _exited_cj(handle, exit_code=exit_code)
     if task_mode:
@@ -4362,9 +4382,14 @@ def test_cp_monitor_recovers_confirmed_cj_failures(tmp_path, task_mode, exit_cod
     if cancelled:
         handle.terminate()
 
-    launches, outcome = _monitor_cj(handle, tmp_path)
+    launches, ended = _monitor_cj(handle, tmp_path, stopped=cancelled)
     assert launches == int(restart_expected)
-    assert outcome[JobOutcomeMsgKey.CODE] == (9 if cancelled else 0 if restart_expected else exit_code)
+    if cancelled:
+        assert ended == _STOPPED_BY_SERVER
+    elif restart_expected:
+        assert ended == _COMPLETED_BY_REPLACEMENT
+    else:
+        assert ended == _ENDED_WITHOUT_REPORT[exit_code]
 
 
 @pytest.mark.parametrize("task_mode", [False, True], ids=["resident", "task"])
@@ -4372,9 +4397,6 @@ def test_cp_monitor_recovers_confirmed_cj_failures(tmp_path, task_mode, exit_cod
 def test_cp_monitor_replaces_a_removed_cj_only_after_observing_its_shutdown(tmp_path, task_mode, shutdown_observed):
     # A Pod removed outside FLARE is never an abort. It is replaced only when CP
     # observed the kubelet's shutdown evidence before the Pod object disappeared.
-    from nvflare.private.defs import JobOutcomeMsgKey
-    from nvflare.private.fed.client.client_executor import REPORTABLE_JOB_FAILURES
-
     handle = _initialized_cj(tmp_path)
     observed = [_exited_cj(handle)] if shutdown_observed else []
     handle.api_instance.read_namespaced_pod.side_effect = _removed_after(*observed)
@@ -4383,13 +4405,11 @@ def test_cp_monitor_replaces_a_removed_cj_only_after_observing_its_shutdown(tmp_
         handle.task_owner.backend.cleanup_timeout = 1
         handle.task_owner.thread.is_alive.return_value = False
 
-    launches, outcome = _monitor_cj(handle, tmp_path)
+    launches, ended = _monitor_cj(handle, tmp_path)
     assert launches == int(shutdown_observed)
-    if shutdown_observed:
-        assert outcome[JobOutcomeMsgKey.CODE] == JobReturnCode.SUCCESS
-    else:
-        assert outcome[JobOutcomeMsgKey.CODE] == ProcessExitCode.INFRASTRUCTURE_ERROR
-        assert outcome[JobOutcomeMsgKey.REASON] == REPORTABLE_JOB_FAILURES[ProcessExitCode.INFRASTRUCTURE_ERROR]
+    assert ended == (
+        _COMPLETED_BY_REPLACEMENT if shutdown_observed else _ENDED_WITHOUT_REPORT[ProcessExitCode.INFRASTRUCTURE_ERROR]
+    )
     handle.api_instance.delete_namespaced_pod.assert_not_called()
 
 
@@ -4410,7 +4430,6 @@ def test_cp_monitor_treats_an_evicted_cj_as_lost_infrastructure(tmp_path, recove
     from itertools import chain, repeat
 
     from nvflare.app_opt.job_launcher.workspace_cell_transfer import WORKSPACE_READY_FILE
-    from nvflare.private.defs import JobOutcomeMsgKey
 
     handle = _initialized_cj(tmp_path)
     first = _evicted_cj(handle, sandbox_down=False, exit_code=first_exit)
@@ -4419,30 +4438,31 @@ def test_cp_monitor_treats_an_evicted_cj_as_lost_infrastructure(tmp_path, recove
     if not recoverable:
         (tmp_path / WORKSPACE_READY_FILE).unlink()
 
-    launches, outcome = _monitor_cj(handle, tmp_path)
+    launches, ended = _monitor_cj(handle, tmp_path)
     assert launches == int(recoverable)
-    assert outcome[JobOutcomeMsgKey.CODE] == (
-        JobReturnCode.SUCCESS if recoverable else ProcessExitCode.INFRASTRUCTURE_ERROR
+    assert ended == (
+        _COMPLETED_BY_REPLACEMENT if recoverable else _ENDED_WITHOUT_REPORT[ProcessExitCode.INFRASTRUCTURE_ERROR]
     )
     handle.api_instance.delete_namespaced_pod.assert_not_called()
 
 
 @pytest.mark.parametrize(
     "exit_code, cancelled, expected",
-    [(ProcessExitCode.CONFIG_ERROR, False, ProcessExitCode.CONFIG_ERROR), (137, True, JobReturnCode.ABORTED)],
+    [
+        (ProcessExitCode.CONFIG_ERROR, False, _ENDED_WITHOUT_REPORT[ProcessExitCode.CONFIG_ERROR]),
+        (137, True, _STOPPED_BY_SERVER),
+    ],
     ids=["flare-exit-code", "flare-stop"],
 )
 def test_cp_monitor_keeps_what_flare_knows_about_an_evicted_cj(tmp_path, exit_code, cancelled, expected):
-    from nvflare.private.defs import JobOutcomeMsgKey
-
     handle = _initialized_cj(tmp_path)
     handle.api_instance.read_namespaced_pod.return_value = _evicted_cj(handle, exit_code=exit_code)
     if cancelled:
         handle.terminate()
 
-    launches, outcome = _monitor_cj(handle, tmp_path)
+    launches, ended = _monitor_cj(handle, tmp_path, stopped=cancelled)
     assert launches == 0
-    assert outcome[JobOutcomeMsgKey.CODE] == expected
+    assert ended == expected
 
 
 @pytest.mark.parametrize("fault", ["ephemeral", "uninitialized", "node-lost", "different-uid", "cancelled"])

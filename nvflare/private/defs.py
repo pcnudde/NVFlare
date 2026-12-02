@@ -170,13 +170,35 @@ class ClientType:
 AUTH_CLIENT_NAME_FOR_SJ = "server_job"
 
 
+class JobStatusAck:
+    """How a client parent answers a status notification of a client job process (wire values)."""
+
+    ACCEPTED = "accepted"  # also the answer to a repeated notification
+    NOT_TRACKED = "not_tracked"  # no run of this job is registered, or the sender is not its current job process
+    REJECTED = "rejected"  # the job process runs an incompatible version, or the status is unknown
+
+
+class JobStatusReplyKey:
+    """Body keys of the reply to a status notification of a client job process."""
+
+    ACK = "ack"  # a JobStatusAck
+    DETAIL = "detail"  # text that explains the answer
+
+
 class JobOutcomeMsgKey:
-    """Payload keys for a client job process's terminal outcome, including success."""
+    """Payload keys of the message that tells the server how the run of a job ended on a client.
+
+    Every such message says that the client job has ended its run and that no replacement will be started.
+    """
 
     JOB_ID = "job_id"
+    OUTCOME = "outcome"  # an EndOutcome
+    REASON = "reason"  # a ClientEndReason
+    DETAIL = "detail"
+    # False: the job process still exists and another message follows. True or absent: the job process is gone.
+    FINAL = "final"
     CODE = "code"
-    REASON = "reason"
-    RESOURCE_REPORT = "resource_report"
+    RESOURCE_REPORT = "resource_report"  # only in the final message
     PARTICIPANT_SUMMARY = "participant_summary"
     RESOURCE_REPORT_STATUS = "resource_report_status"
 

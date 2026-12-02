@@ -66,8 +66,8 @@ class _StubEngine(ClientEngineInternalSpec):
     def start_app(self, job_id, job_meta, allocated_resource=None, token=None, resource_manager=None) -> str:
         return ""
 
-    def notify_job_status(self, job_id, job_status):
-        pass
+    def notify_job_status(self, job_id, job_status, launch_id, version, body) -> dict:
+        return {}
 
     def stop_job(self, job_id: str, reason: str) -> str:
         return ""

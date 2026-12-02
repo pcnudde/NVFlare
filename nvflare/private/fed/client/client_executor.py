@@ -22,8 +22,9 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Tuple
 
+import nvflare
 from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import (
@@ -41,7 +42,7 @@ from nvflare.apis.job_def import JobMetaKey
 from nvflare.apis.job_launcher_spec import JobHandleSpec, JobLauncherSpec, JobProcessArgs, JobReturnCode
 from nvflare.apis.resource_manager_spec import ResourceManagerSpec
 from nvflare.apis.workspace import Workspace
-from nvflare.fuel.common.exit_codes import PROCESS_EXIT_REASON, ProcessExitCode
+from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.core_cell import FQCN
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, ReturnCode
 from nvflare.fuel.f3.message import Message as CellMessage
@@ -49,7 +50,16 @@ from nvflare.fuel.utils.config_service import ConfigService
 from nvflare.fuel.utils.log_utils import get_obj_logger
 from nvflare.job_config.defs import ExecutionLifetime
 from nvflare.job_config.task_execution import get_client_execution_lifetime
-from nvflare.private.defs import CellChannel, CellChannelTopic, JobOutcomeMsgKey, RequestHeader, new_cell_message
+from nvflare.private.defs import (
+    CellChannel,
+    CellChannelTopic,
+    ClientEndReason,
+    JobOutcomeMsgKey,
+    JobStatusAck,
+    JobStatusReplyKey,
+    RequestHeader,
+    new_cell_message,
+)
 from nvflare.private.fed.client.task_runtime import JOB_PARENT_ENVIRONMENT, launch_task_job
 from nvflare.private.fed.resource_stats.collector import assemble_participant_summary
 from nvflare.private.fed.resource_stats.handoff import (
@@ -59,33 +69,29 @@ from nvflare.private.fed.resource_stats.handoff import (
 )
 from nvflare.private.fed.resource_stats.measurements import ordered_issues
 from nvflare.private.fed.resource_stats.message_traffic import retire_job_traffic
-from nvflare.private.fed.utils.fed_utils import get_job_launcher, get_return_code
+from nvflare.private.fed.utils.end_cause import EndOutcome, ProcessEndCause
+from nvflare.private.fed.utils.fed_utils import get_job_launcher, get_return_code, job_process_version_error
 from nvflare.private.fed.utils.job_cert_utils import remove_job_cert
 from nvflare.security.logging import secure_format_exception, secure_log_traceback
 from nvflare.utils.job_launcher_utils import has_cj_resource_spec, validate_cj_execution_lifetime
 
 from .client_status import ClientStatus, get_status_message
 
-REPORTABLE_JOB_FAILURES = {
-    ProcessExitCode.EXCEPTION: PROCESS_EXIT_REASON[ProcessExitCode.EXCEPTION],
-    ProcessExitCode.UNSAFE_COMPONENT: PROCESS_EXIT_REASON[ProcessExitCode.UNSAFE_COMPONENT],
-    ProcessExitCode.CONFIG_ERROR: PROCESS_EXIT_REASON[ProcessExitCode.CONFIG_ERROR],
-    ProcessExitCode.INFRASTRUCTURE_ERROR: PROCESS_EXIT_REASON[ProcessExitCode.INFRASTRUCTURE_ERROR],
-    JobReturnCode.ABORTED: "aborted",
-}
-
 _CPU_ATTEMPT_DIR = ".resource_stats_cpu_attempts"
 _CLEANUP_REMINDER_INTERVAL = 300.0
+# A client job that ended with one of these codes without saying how its run ended may be replaced.
 _RESTARTABLE_CODES = (
     JobReturnCode.EXECUTION_ERROR,
     ProcessExitCode.EXCEPTION,
     ProcessExitCode.INFRASTRUCTURE_ERROR,
 )
-
-
-class _StopReason:
-    STOP_REQUESTED = "stop_requested"  # the server asked: train.abort or heartbeat ABORT_JOBS
-    LAUNCH_FAILED = "launch_failed"  # the client parent itself: a launch failed after the start was answered
+_END_OUTCOMES = (EndOutcome.COMPLETED, EndOutcome.ABORTED, EndOutcome.EXECUTION_EXCEPTION)
+# Waits between the attempts to send the final outcome of a run to the server.
+_FINAL_OUTCOME_RETRY_WAITS = (2.0, 4.0)
+# The server did not get the outcome message: another attempt can help.
+_OUTCOME_NOT_DELIVERED = (ReturnCode.TIMEOUT, ReturnCode.COMM_ERROR, ReturnCode.TARGET_UNREACHABLE)
+# The resource report of the run is settled on the server: its attempt marker is not needed any more.
+_RESOURCE_REPORT_SETTLED = ("accepted", "duplicate", "too_late", "not_expected")
 
 
 @dataclass(frozen=True)
@@ -93,6 +99,8 @@ class _Stop:
     """Why a run has to end. Set once per run; only the kill time may move, and only earlier."""
 
     text: str  # sent to the client job; the detail of the outcome when the client job did not report
+    # ClientEndReason.STOP_REQUESTED: the server asked, by train.abort or heartbeat ABORT_JOBS. Any other
+    # reason is the client parent's own: LAUNCH_FAILED, VERSION_MISMATCH.
     reason: str
     kill_at: float  # time.monotonic()
 
@@ -155,6 +163,9 @@ class _Execution:
     report_at: float = 0.0  # time.monotonic() when the report was accepted
     observe: Optional[_Call] = None  # handle.wait(); None = start one
     cancel: Optional[_Call] = None  # handle.terminate(); None = none wanted yet, or a retry is due
+    # The server answered the early outcome message. Written by the monitor thread only, like the next field.
+    early_sent: bool = False
+    early_retry_at: float = 0.0  # time.monotonic() of the next attempt to send the early outcome message
 
 
 @dataclass(eq=False)
@@ -666,7 +677,7 @@ class JobExecutor(ClientExecutor):
             return self._not_created(run, ex, error, cp_failure=True)
         # A runtime exists: it is killed now, observed until it is gone, and released like any other.
         self.logger.error(f"job {job_id}: launch failed: {error}")
-        self._record_cp_stop(run, _StopReason.LAUNCH_FAILED, error)
+        self._record_cp_stop(run, ClientEndReason.LAUNCH_FAILED, error)
         return True
 
     def _attach(self, run: _Run, ex: _Execution, handle: JobHandleSpec) -> None:
@@ -697,28 +708,65 @@ class JobExecutor(ClientExecutor):
         if not in_reply:
             self.logger.error(f"job {run.job_id}: no client job was launched: {text}")
             if cp_failure:
-                self._record_cp_stop(run, _StopReason.LAUNCH_FAILED, text)
+                self._record_cp_stop(run, ClientEndReason.LAUNCH_FAILED, text)
             self._release(run, ex, None, "")
         return False
 
-    def notify_job_status(self, job_id, job_status, launch_id=None):
+    def notify_job_status(self, job_id, job_status, launch_id, version, body) -> dict:
+        """Takes a status notification of a client job process and answers it.
+
+        STARTED and READY check the job process in. STOPPED is its terminal report: how its run ended, kept
+        once per job process. A repeated notification gets the same answer.
+
+        Args:
+            job_id: the job_id
+            job_status: ClientStatus.STARTED, READY or STOPPED
+            launch_id: the id of the launch that the job process was started with
+            version: the version that the job process runs, None when it stated none
+            body: for STOPPED the cause that ended the run (outcome, reason, detail)
+
+        Returns: the answer: JobStatusReplyKey.ACK with a JobStatusAck, and JobStatusReplyKey.DETAIL
+        """
+
+        def answer(ack: str, detail: str = "") -> dict:
+            return {JobStatusReplyKey.ACK: ack, JobStatusReplyKey.DETAIL: detail}
+
         with self.lock:
             run = self.runs.get(job_id)
             if run is None:
-                return
+                return answer(JobStatusAck.NOT_TRACKED, "no run registered for this job")
             ex = run.execution
-            # Older CJs and custom launchers may omit the launch ID.
-            if launch_id is not None and launch_id != ex.launch_id:
-                return  # delayed notification from an earlier physical execution
-            if job_status == ClientStatus.STOPPED:
-                if ex.report is None:
-                    ex.report = CJReport("", "", "")
-                    ex.report_at = time.monotonic()
-                    run.wake.set()
+            if launch_id != ex.launch_id:
+                # A job process of an earlier launch, or one that was started without its launch id.
+                return answer(JobStatusAck.NOT_TRACKED, "not the current execution")
+            version_error = job_process_version_error(nvflare.__version__, version)
+            if version_error:
+                first = run.stop is None
+                self._stop_by_client_parent(run, ClientEndReason.VERSION_MISMATCH, version_error)
             elif job_status in (ClientStatus.STARTED, ClientStatus.READY):
                 ex.checked_in = True
                 if job_status == ClientStatus.READY:
                     run.restart_attempts = 0
+            elif job_status == ClientStatus.STOPPED:
+                if ex.report is None:
+                    ex.report = self._read_report(body)
+                    ex.report_at = time.monotonic()
+                    run.wake.set()
+            else:
+                return answer(JobStatusAck.REJECTED, "unknown status")
+        if version_error:
+            if first:
+                self.logger.error(f"job {job_id}: client job rejected: {version_error}")
+            return answer(JobStatusAck.REJECTED, version_error)
+        return answer(JobStatusAck.ACCEPTED)
+
+    @staticmethod
+    def _read_report(body) -> CJReport:
+        if isinstance(body, dict):
+            outcome, reason, detail = body.get("outcome"), body.get("reason"), body.get("detail") or ""
+            if outcome in _END_OUTCOMES and isinstance(reason, str) and reason and isinstance(detail, str):
+                return CJReport(outcome, reason, detail[: ProcessEndCause.MAX_DETAIL])
+        return CJReport(EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.RUNNER_FAILED, "invalid report")
 
     def _job_fqcn(self, job_id: str):
         return FQCN.join([self.client.cell.get_fqcn(), job_id])
@@ -889,7 +937,7 @@ class JobExecutor(ClientExecutor):
             ex, now = run.execution, time.monotonic()
             first = run.stop is None
             if first:
-                run.stop = _Stop(reason, _StopReason.STOP_REQUESTED, self._kill_time(ex, now))
+                run.stop = _Stop(reason, ClientEndReason.STOP_REQUESTED, self._kill_time(ex, now))
             if ex.cancel is not None and ex.cancel.done.is_set():
                 ex.cancel = None
             if ex.observe is not None and ex.observe.failed:
@@ -906,7 +954,7 @@ class JobExecutor(ClientExecutor):
                     targets=self._job_fqcn(job_id),
                     channel=CellChannel.CLIENT_COMMAND,
                     topic=AdminCommandNames.ABORT,
-                    message=new_cell_message({}, {}),
+                    message=new_cell_message({}, {RequestHeader.REASON: text}),
                     optional=True,
                 )
             except Exception as e:
@@ -915,11 +963,12 @@ class JobExecutor(ClientExecutor):
 
     def _kill_time(self, ex: _Execution, now: float) -> float:
         """When a stop that the server requested may kill the client job."""
+        if ex.report is not None:
+            # It ended by itself and is in its end sequence (handlers, log and result upload). That also
+            # holds for a client job that failed to boot: it reports without having checked in.
+            return max(now + self.stop_grace, ex.report_at + self.end_grace)
         if not ex.checked_in:
             return now  # nobody to tell
-        if ex.report is not None:
-            # It ended by itself and is in its end sequence (handlers, log and result upload).
-            return max(now + self.stop_grace, ex.report_at + self.end_grace)
         return now + self.stop_grace
 
     def _start_cancel_if_due(self, run: _Run, now: float) -> None:
@@ -934,13 +983,17 @@ class JobExecutor(ClientExecutor):
     def _record_cp_stop(self, run: _Run, reason: str, text: str) -> None:
         """A stop that the client parent itself decided: the client job is killed now."""
         with self.lock:
-            now = time.monotonic()
-            if run.stop is None:
-                run.stop = _Stop(text, reason, now)
-            else:
-                run.stop = replace(run.stop, kill_at=min(run.stop.kill_at, now))
-            self._start_cancel_if_due(run, now)
-            run.wake.set()
+            self._stop_by_client_parent(run, reason, text)
+
+    def _stop_by_client_parent(self, run: _Run, reason: str, text: str) -> None:
+        """Records a stop of the client parent's own. The first reason of a run is kept; the lock is held."""
+        now = time.monotonic()
+        if run.stop is None:
+            run.stop = _Stop(text, reason, now)
+        else:
+            run.stop = replace(run.stop, kill_at=min(run.stop.kill_at, now))
+        self._start_cancel_if_due(run, now)
+        run.wake.set()
 
     def send_to_job(
         self,
@@ -1006,7 +1059,8 @@ class JobExecutor(ClientExecutor):
         """Wait for one execution to end. Returns its code once the exit is confirmed and no kill is running.
 
         An event loop on run.wake: a pass that changes nothing sleeps until an event (a launcher call
-        finished, a stop, a report) or a deadline that is still ahead.
+        finished, a stop, a report) or a deadline that is still ahead. A failure that is already final while
+        the exit of the client job is not confirmed is sent to the server from here.
         """
         job_id = run.job_id
         interval = self._retry_interval(ex)
@@ -1036,6 +1090,7 @@ class JobExecutor(ClientExecutor):
                     ex.cancel = None  # it did not end the runtime: call it again
                 self._start_cancel_if_due(run, now)
                 observe, cancel, stop = ex.observe, ex.cancel, run.stop
+                early = self._early_outcome_due(run, ex, now)
             cancelling = cancel is not None and not cancel.done.is_set()
             if exited and not cancelling and now >= poll_retry_at:
                 try:
@@ -1044,8 +1099,13 @@ class JobExecutor(ClientExecutor):
                     poll_retry_at = now + interval
                     log_once("cannot query CJ result", e)
                 else:
+                    # A confirmed exit is followed by the final message: nothing is told early any more.
                     self._resolved(run)
                     return code
+            if early is not None:
+                # One attempt; the pass starts again with the time that it took.
+                self._send_early_outcome(run, ex, early, interval)
+                continue
 
             wake_at, unresolved = [], False
             if observe.failed:
@@ -1069,6 +1129,8 @@ class JobExecutor(ClientExecutor):
                     wake_at.append(cancel.done_at + interval)
             elif stop is not None and not exited:
                 wake_at.append(stop.kill_at)
+            if not ex.early_sent and ex.early_retry_at > now:
+                wake_at.append(ex.early_retry_at)
             if unresolved:
                 self._mark_unresolved(run)
             run.wake.wait(min(wake_at) - now if wake_at else None)
@@ -1140,9 +1202,9 @@ class JobExecutor(ClientExecutor):
             stop, report, attempts = run.stop, ex.report, run.restart_attempts
         if stop is not None:
             return "stop requested"
-        if report is not None:
-            return "the client job reported its end"
-        if code not in _RESTARTABLE_CODES:
+        if not self._may_be_replaced(report, code):
+            if report is not None:
+                return f"the client job reported the end of its run ({report.reason})"
             return f"exit code {code} is not restartable"
         if attempts >= self.max_cj_restart_failures:
             self.logger.error(f"job {run.job_id}: exhausted {attempts} consecutive failed CJ restarts")
@@ -1151,19 +1213,136 @@ class JobExecutor(ClientExecutor):
             return "the launcher did not confirm that the previous runtime is gone"
         return None
 
-    def _legacy_outcome(self, run: _Run, ex: _Execution, code):
-        """Code and reason of the outcome message, in the form the server reads."""
-        stop = run.stop
-        server_stop = stop is not None and stop.reason == _StopReason.STOP_REQUESTED
-        if stop is not None and not server_stop:
-            code = ProcessExitCode.INFRASTRUCTURE_ERROR
-        elif code is None:
-            code = JobReturnCode.ABORTED
-        elif code == JobReturnCode.EXECUTION_ERROR and not server_stop and ex.report is None:
-            # A generic RC 1 is actionable only while a checked-in worker is still active. Before check-in
-            # it is an infrastructure failure; teardown noise after the worker stopped is left as it is.
-            code = ProcessExitCode.EXCEPTION if ex.checked_in else ProcessExitCode.INFRASTRUCTURE_ERROR
-        return code, REPORTABLE_JOB_FAILURES.get(code)
+    @staticmethod
+    def _may_be_replaced(report: Optional[CJReport], code) -> bool:
+        """Whether a replacement may continue the job of a client job that ended this way.
+
+        What the client job said about its end decides. Its exit code counts only when it said nothing.
+        """
+        if report is not None:
+            return report.reason in ClientEndReason.RECOVERABLE
+        return code in _RESTARTABLE_CODES
+
+    def _final_outcome(
+        self, report: Optional[CJReport], stop: Optional[_Stop], code, checked_in: bool, why_not: str
+    ) -> Tuple[str, str, str]:
+        """How the run ended on this site: (EndOutcome, ClientEndReason, detail).
+
+        The report of the client job, else the stop, else the class of the code its handle ended with.
+        """
+        if report is not None:
+            outcome, reason, detail = report.outcome, report.reason, report.detail
+        elif stop is not None:
+            requested = stop.reason == ClientEndReason.STOP_REQUESTED
+            outcome = EndOutcome.ABORTED if requested else EndOutcome.EXECUTION_EXCEPTION
+            reason, detail = stop.reason, stop.text
+        else:
+            outcome = EndOutcome.EXECUTION_EXCEPTION
+            reason = {
+                ProcessExitCode.INFRASTRUCTURE_ERROR: ClientEndReason.INFRA_LOST,
+                JobReturnCode.ABORTED: ClientEndReason.INFRA_LOST,
+                ProcessExitCode.UNSAFE_COMPONENT: ClientEndReason.UNSAFE_JOB,
+                ProcessExitCode.CONFIG_ERROR: ClientEndReason.CONFIG_ERROR,
+            }.get(code, ClientEndReason.CRASHED)
+            if code == JobReturnCode.SUCCESS:
+                detail = "client job exited without reporting its outcome"
+            else:
+                detail = f"client job ended without a report (code {code})"
+            if not checked_in:
+                detail += " before check-in"
+        if why_not and stop is None and self._may_be_replaced(report, code):
+            detail = f"{detail}; not replaced: {why_not}" if detail else f"not replaced: {why_not}"
+        return outcome, reason, detail[: ProcessEndCause.MAX_DETAIL]
+
+    @staticmethod
+    def _outcome_code(outcome: str, reason: str) -> int:
+        """The code that stands for an outcome in the outcome message."""
+        if outcome == EndOutcome.COMPLETED:
+            return JobReturnCode.SUCCESS
+        if outcome == EndOutcome.ABORTED:
+            return JobReturnCode.ABORTED
+        return {
+            ClientEndReason.UNSAFE_JOB: ProcessExitCode.UNSAFE_COMPONENT,
+            ClientEndReason.CONFIG_ERROR: ProcessExitCode.CONFIG_ERROR,
+            ClientEndReason.INFRA_LOST: ProcessExitCode.INFRASTRUCTURE_ERROR,
+            ClientEndReason.LAUNCH_FAILED: ProcessExitCode.INFRASTRUCTURE_ERROR,
+        }.get(reason, ProcessExitCode.EXCEPTION)
+
+    def _outcome_message(self, job_id: str, outcome: Tuple[str, str, str], final: bool) -> dict:
+        result, reason, detail = outcome
+        return {
+            JobOutcomeMsgKey.JOB_ID: job_id,
+            JobOutcomeMsgKey.OUTCOME: result,
+            JobOutcomeMsgKey.REASON: reason,
+            JobOutcomeMsgKey.DETAIL: detail,
+            JobOutcomeMsgKey.FINAL: final,
+            JobOutcomeMsgKey.CODE: self._outcome_code(result, reason),
+        }
+
+    def _send_outcome(self, job_id: str, payload: dict) -> Tuple[bool, Optional[dict]]:
+        """Makes one attempt to send an outcome message to the server.
+
+        Returns: (settled, reply). settled: the server answered or refused the message, or it cannot be asked
+            any more, so that another attempt cannot help. reply: the payload of the server's answer, else None.
+        """
+        try:
+            reply = self.client.send_request_before_shutdown(
+                target=FQCN.ROOT_SERVER,
+                channel=CellChannel.SERVER_MAIN,
+                topic=CellChannelTopic.REPORT_JOB_OUTCOME,
+                request=new_cell_message(headers={}, payload=payload),
+                timeout=self.job_query_timeout,
+                optional=True,
+            )
+        except Exception as e:
+            self.logger.error(f"could not report outcome of job {job_id}: {secure_format_exception(e)}")
+            return True, None
+        if reply is None:
+            # Shutdown invalidates the site token. The server's client-quit/dead-client
+            # path resolves any outcome still pending after communication stops.
+            self.logger.info(f"not reporting outcome of job {job_id}: client communication has stopped")
+            return True, None
+        return_code = reply.get_header(MessageHeaderKey.RETURN_CODE)
+        if return_code == ReturnCode.OK:
+            return True, reply.payload if isinstance(reply.payload, dict) else {}
+        self.logger.error(f"could not report outcome of job {job_id}: {return_code}")
+        return return_code not in _OUTCOME_NOT_DELIVERED, None
+
+    def _early_outcome_due(self, run: _Run, ex: _Execution, now: float) -> Optional[Tuple[str, str, str]]:
+        """The outcome to tell the server while the client job still exists, when it is time to; the lock is held.
+
+        A failure is told early once it is final: the client job reported a failure that no replacement can
+        continue, or the client parent itself stopped the run.
+        """
+        if ex.early_sent or now < ex.early_retry_at:
+            return None
+        report, stop = ex.report, run.stop
+        if report is not None:
+            final = report.outcome == EndOutcome.EXECUTION_EXCEPTION and not self._may_be_replaced(report, None)
+        else:
+            final = stop is not None and stop.reason != ClientEndReason.STOP_REQUESTED
+        return self._final_outcome(report, stop, None, ex.checked_in, "") if final else None
+
+    def _send_early_outcome(self, run: _Run, ex: _Execution, outcome: Tuple[str, str, str], retry_after: float):
+        """Makes one attempt to tell the server an outcome that is final before the client job is gone."""
+        job_id = run.job_id
+        settled, _ = self._send_outcome(job_id, self._outcome_message(job_id, outcome, final=False))
+        if settled:
+            ex.early_sent = True
+            self.logger.info(f"job {job_id}: reported that the client job ended its run: {outcome[1]}")
+        else:
+            ex.early_retry_at = time.monotonic() + retry_after
+
+    def _send_final_outcome(self, run: _Run, payload: dict) -> Optional[dict]:
+        """Sends the last outcome message of a run. Returns the payload of the server's answer, else None."""
+        for wait in (*_FINAL_OUTCOME_RETRY_WAITS, None):
+            settled, reply = self._send_outcome(run.job_id, payload)
+            if settled:
+                return reply
+            if wait is not None:
+                run.wake.wait(wait)
+                run.wake.clear()
+        return None
 
     def _release(self, run: _Run, ex: _Execution, code, why_not: str) -> None:
         """Give up what the run holds and tell the server how it ended."""
@@ -1176,6 +1355,7 @@ class JobExecutor(ClientExecutor):
             self._finalizing_runs.add(job_id)
             # Fence the directory until credentials and outcome handling finish.
             self._deleting_runs.add(job_id)
+            report, stop, checked_in = ex.report, run.stop, ex.checked_in
         try:
             if run.allocated_resource:
                 try:
@@ -1195,21 +1375,25 @@ class JobExecutor(ClientExecutor):
                     f"{secure_format_exception(e)}"
                 )
             try:
-                return_code, failure_reason = self._legacy_outcome(run, ex, code)
+                outcome = self._final_outcome(report, stop, code, checked_in, why_not)
             except Exception as e:
                 self.logger.error(f"job {job_id}: outcome could not be determined: {secure_format_exception(e)}")
-                return_code = ProcessExitCode.EXCEPTION
-                failure_reason = REPORTABLE_JOB_FAILURES[return_code]
+                outcome = (
+                    EndOutcome.EXECUTION_EXCEPTION,
+                    ClientEndReason.CRASHED,
+                    "outcome could not be determined",
+                )
 
             not_replaced = f"; not replaced: {why_not}" if why_not else ""
-            self.logger.info(f"run ({job_id}): child worker process finished with RC {return_code}{not_replaced}")
+            self.logger.info(
+                f"run ({job_id}): child worker process finished with RC {code}: "
+                f"{outcome[0]} / {outcome[1]}{not_replaced}"
+            )
+            if report is not None and code not in (None, JobReturnCode.SUCCESS):
+                self.logger.warning(f"job {job_id}: client job exited with code {code} after reporting {outcome[1]}")
 
-            # Every terminal result resolves the server's pending client outcome, including success.
-            payload = {
-                JobOutcomeMsgKey.JOB_ID: job_id,
-                JobOutcomeMsgKey.CODE: return_code,
-                JobOutcomeMsgKey.REASON: failure_reason,
-            }
+            # Every run tells the server how it ended, success included.
+            payload = self._outcome_message(job_id, outcome, final=True)
             participant_summary = None
             try:
                 participant_summary = _build_participant_resource_report(
@@ -1229,37 +1413,18 @@ class JobExecutor(ClientExecutor):
                 payload[JobOutcomeMsgKey.RESOURCE_REPORT] = {
                     JobOutcomeMsgKey.PARTICIPANT_SUMMARY: participant_summary,
                 }
-            try:
-                request = new_cell_message(headers={}, payload=payload)
-                reply = self.client.send_request_before_shutdown(
-                    target=FQCN.ROOT_SERVER,
-                    channel=CellChannel.SERVER_MAIN,
-                    topic=CellChannelTopic.REPORT_JOB_OUTCOME,
-                    request=request,
-                    timeout=self.job_query_timeout,
-                    optional=True,
-                )
-                if reply is None:
-                    # Shutdown invalidates the site token. The server's client-quit/dead-client
-                    # path resolves any outcome still pending after communication stops.
-                    self.logger.info(
-                        f"not reporting terminal outcome of job {job_id}: client communication has stopped"
+            reply = self._send_final_outcome(run, payload)
+            if reply is not None:
+                report_status = reply.get(JobOutcomeMsgKey.RESOURCE_REPORT_STATUS)
+                if report_status in _RESOURCE_REPORT_SETTLED:
+                    if _remove_cpu_attempt_marker(run.workspace, job_id):
+                        with self.lock:
+                            self._cpu_seen_job_launches.discard(job_id)
+                elif report_status:
+                    _log_resource_warning(
+                        self.logger,
+                        f"resource statistics for job {job_id} were not accepted: {report_status}",
                     )
-                elif reply.get_header(MessageHeaderKey.RETURN_CODE) != ReturnCode.OK:
-                    self.logger.error(f"could not report terminal outcome of job {job_id}")
-                elif isinstance(reply.payload, dict):
-                    report_status = reply.payload.get(JobOutcomeMsgKey.RESOURCE_REPORT_STATUS)
-                    if report_status in ("accepted", "duplicate"):
-                        if _remove_cpu_attempt_marker(run.workspace, job_id):
-                            with self.lock:
-                                self._cpu_seen_job_launches.discard(job_id)
-                    elif report_status:
-                        _log_resource_warning(
-                            self.logger,
-                            f"resource statistics for job {job_id} were not accepted: {report_status}",
-                        )
-            except Exception as e:
-                self.logger.error(f"could not report terminal outcome of job {job_id}: {secure_format_exception(e)}")
 
             self.logger.debug(f"run ({job_id}): child worker resources freed.")
             engine = fl_ctx.get_engine()

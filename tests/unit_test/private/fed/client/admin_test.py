@@ -21,9 +21,21 @@ from nvflare.fuel.f3.cellnet.core_cell import CoreCell, TargetMessage
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, MessagePropKey
 from nvflare.fuel.f3.endpoint import Endpoint
 from nvflare.fuel.sec.audit import Auditor, AuditService
-from nvflare.private.admin_defs import Message, ok_reply
-from nvflare.private.defs import CellChannel, RequestHeader, SysCommandTopic, TrainingTopic, new_cell_message
+from nvflare.private.admin_defs import Message, MsgHeader, ReturnCode, ok_reply
+from nvflare.private.defs import (
+    CellChannel,
+    CellMessageHeaderKeys,
+    JobStatusAck,
+    JobStatusReplyKey,
+    RequestHeader,
+    SysCommandTopic,
+    TrainingTopic,
+    new_cell_message,
+)
 from nvflare.private.fed.client.admin import FedAdminAgent, RequestProcessor
+from nvflare.private.fed.client.client_engine_internal_spec import ClientEngineInternalSpec
+from nvflare.private.fed.client.client_status import ClientStatus
+from nvflare.private.fed.client.training_cmds import NotifyJobStatusProcessor
 
 
 @pytest.fixture
@@ -95,3 +107,39 @@ def test_bulk_admin_headers_cannot_supply_trusted_endpoint(agent, origin, wire_e
     assert reply.payload.body == "request must originate from server"
     processor.process.assert_not_called()
     agent.app_ctx.new_context.assert_not_called()
+
+
+@pytest.mark.parametrize("reported_job, allowed", [("job-1", True), ("job-2", False)], ids=["own-job", "other-job"])
+def test_cj_terminal_report_passes_cp_admin_gate(monkeypatch, reported_job, allowed):
+    """The report of a client job on how its run ended reaches its own client parent, and the answer gets back."""
+    monkeypatch.setattr(AuditService, "get_auditor", lambda: Mock(spec=Auditor))
+    engine = MagicMock(spec=ClientEngineInternalSpec)
+    engine.new_context.return_value.__enter__.return_value = FLContext()
+    answer = {JobStatusReplyKey.ACK: JobStatusAck.ACCEPTED, JobStatusReplyKey.DETAIL: ""}
+    engine.notify_job_status.return_value = answer
+    cell = Mock()
+    cell.get_fqcn.return_value = "site-1"
+    agent = FedAdminAgent("site-1", cell, engine)
+    agent.register_processor(NotifyJobStatusProcessor())
+    report = {"outcome": "execution_exception", "reason": "runner_failed", "detail": "task loop failed", "time": 1.0}
+    message = Message(TrainingTopic.NOTIFY_JOB_STATUS, report)
+    message.set_header(RequestHeader.JOB_ID, reported_job)
+    message.set_header(RequestHeader.JOB_STATUS, ClientStatus.STOPPED)
+    message.set_header(RequestHeader.CJ_LAUNCH_ID, "launch-1")
+    message.set_header(CellMessageHeaderKeys.NVFLARE_VERSION, "2.10.0")
+    request = new_cell_message({MessageHeaderKey.ORIGIN: "site-1.job-1"}, message)
+    request.set_prop(MessagePropKey.ENDPOINT, Endpoint("site-1.job-1"))
+
+    reply = agent._dispatch_request(request).payload
+
+    if allowed:
+        assert reply.get_header(MsgHeader.RETURN_CODE) == ReturnCode.OK
+        assert reply.body == answer
+        engine.notify_job_status.assert_called_once_with(
+            job_id="job-1", job_status=ClientStatus.STOPPED, launch_id="launch-1", version="2.10.0", body=report
+        )
+    else:
+        # An error reply: the client job does not take it for an acknowledgement.
+        assert reply.get_header(MsgHeader.RETURN_CODE) == ReturnCode.ERROR
+        assert reply.body == "request must originate from server"
+        engine.notify_job_status.assert_not_called()

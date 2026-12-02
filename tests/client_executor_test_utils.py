@@ -25,13 +25,18 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+import nvflare
 from nvflare.apis.fl_constant import FLContextKey, JobConstants
 from nvflare.apis.fl_context import FLContextManager
 from nvflare.apis.job_launcher_spec import JobHandleSpec, JobProcessArgs, JobReturnCode
 from nvflare.apis.workspace import Workspace
+from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, ReturnCode
+from nvflare.fuel.f3.message import Message as CellMessage
+from nvflare.private.defs import ClientEndReason, JobOutcomeMsgKey, JobStatusReplyKey
 from nvflare.private.fed.client import client_executor as subject
-from nvflare.private.fed.client.client_executor import CJReport, JobExecutor, _Execution, _Stop, _StopReason
+from nvflare.private.fed.client.client_executor import CJReport, JobExecutor, _Execution, _Stop
 from nvflare.private.fed.client.client_status import ClientStatus
+from nvflare.private.fed.utils.end_cause import EndOutcome
 from tests.timing_utils import WAIT_TIMEOUT, join_thread, wait_for
 
 _start_thread = threading.Thread.start
@@ -94,10 +99,21 @@ class RunRecord:
         return self._run.execution.checked_in
 
     @property
+    def report(self):
+        """(outcome, reason, detail) the client job reported for the end of its run; None when it did not report."""
+        report = self._run.execution.report
+        return None if report is None else (report.outcome, report.reason, report.detail)
+
+    @property
     def report_at(self):
         """Monotonic time at which the client job reported its end; None when it did not report."""
         execution = self._run.execution
         return execution.report_at if execution.report is not None else None
+
+    @property
+    def early_outcome_sent(self):
+        """The server answered the outcome message that the executor sends while the client job still exists."""
+        return self._run.execution.early_sent
 
     @property
     def prior_attempt_incomplete(self):
@@ -224,7 +240,8 @@ def register_run(
 
     Args:
         handle: the handle the launcher published; None for a launch that has not published one.
-        status: the ClientStatus the client job last reported; None when it reported nothing.
+        status: the ClientStatus the client job last reported; None when it reported nothing. A client job
+            that reported STOPPED said that the server ended its run.
         stop_requested: the server already asked for the run to stop.
         launch_id, launcher: launch identity and launcher of the run.
         workspace, fl_ctx, client, allocated_resource, token, resource_manager: what the run's monitor works
@@ -237,7 +254,7 @@ def register_run(
     if status in (ClientStatus.STARTED, ClientStatus.READY, ClientStatus.STOPPED):
         execution.checked_in = True
     if status == ClientStatus.STOPPED:
-        execution.report = CJReport("", "", "")
+        execution.report = CJReport(EndOutcome.COMPLETED, ClientEndReason.RUN_ENDED, "")
         execution.report_at = subject.time.monotonic()
     run = subject._Run(
         job_id=job_id,
@@ -261,7 +278,7 @@ def register_run(
     with executor.lock:
         if stop_requested:
             now = subject.time.monotonic()
-            run.stop = _Stop("stop requested", _StopReason.STOP_REQUESTED, executor._kill_time(execution, now))
+            run.stop = _Stop("stop requested", ClientEndReason.STOP_REQUESTED, executor._kill_time(execution, now))
         executor.runs[job_id] = run
     return RunRecord(executor, run)
 
@@ -285,6 +302,47 @@ def unregister_run(executor, job_id):
     """Drop a registration behind the executor's back, as an operator reconciliation would."""
     with executor.lock:
         executor.runs.pop(job_id)
+
+
+def notify_status(executor, job_id, status, launch_id=None, version=nvflare.__version__, body=None):
+    """Deliver a status notification of the client job to the executor. Returns the executor's answer (ack, detail).
+
+    Args:
+        launch_id: the launch the notifying client job was started with; None for the current launch of the run.
+        body: for ClientStatus.STOPPED the cause that ended the run; None for a run that the server ended.
+    """
+    if launch_id is None:
+        run = executor.runs.get(job_id)
+        launch_id = run.execution.launch_id if run is not None else ""
+    if body is None:
+        body = end_report() if status == ClientStatus.STOPPED else {}
+    answer = executor.notify_job_status(job_id, status, launch_id, version, body)
+    return answer[JobStatusReplyKey.ACK], answer[JobStatusReplyKey.DETAIL]
+
+
+def end_report(outcome=EndOutcome.COMPLETED, reason=ClientEndReason.RUN_ENDED, detail=""):
+    """The body of the terminal report of a client job: by default that of a run the server ended."""
+    return {"outcome": outcome, "reason": reason, "detail": detail, "time": 0.0}
+
+
+def report_end(executor, job_id, outcome=EndOutcome.COMPLETED, reason=ClientEndReason.RUN_ENDED, detail=""):
+    """Deliver the terminal report of the current client job of a run. Returns the executor's answer (ack, detail)."""
+    return notify_status(executor, job_id, ClientStatus.STOPPED, body=end_report(outcome, reason, detail))
+
+
+def server_reply(return_code=ReturnCode.OK, resource_report_status=None):
+    """The server's reply to an outcome message."""
+    payload = None
+    if return_code == ReturnCode.OK:
+        payload = {JobOutcomeMsgKey.RESOURCE_REPORT_STATUS: resource_report_status or "not_provided"}
+    reply = CellMessage(payload=payload)
+    reply.set_header(MessageHeaderKey.RETURN_CODE, return_code)
+    return reply
+
+
+def outcome_messages(client):
+    """The payload of every outcome message the executor sent to the server so far, in order."""
+    return [call.kwargs["request"].payload for call in client.send_request_before_shutdown.call_args_list]
 
 
 def reported_status(executor, job_id):
@@ -311,7 +369,7 @@ def retain_unresolved(executor, job_id, operation="cleanup"):
     if operation == "cleanup":
         with executor.lock:
             if run.stop is None:
-                run.stop = _Stop("stop requested", _StopReason.STOP_REQUESTED, subject.time.monotonic())
+                run.stop = _Stop("stop requested", ClientEndReason.STOP_REQUESTED, subject.time.monotonic())
     executor._mark_unresolved(run)
 
 
