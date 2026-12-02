@@ -1755,7 +1755,7 @@ def _server_with_request_contexts():
     return server
 
 
-def _heartbeat_request(site, token, site_config=None):
+def _heartbeat_request(site, token, site_config=None, job_ids=()):
     """A client parent's heartbeat as the server receives it."""
     peer_ctx = FLContext()
     peer_ctx.set_prop(ReservedKey.FQSN, site, private=False, sticky=False)
@@ -1771,10 +1771,56 @@ def _heartbeat_request(site, token, site_config=None):
             CellMessageHeaderKeys.SSID: "ssid",
             CellMessageHeaderKeys.CLIENT_NAME: site,
             CellMessageHeaderKeys.PROJECT_NAME: "project",
-            CellMessageHeaderKeys.JOB_IDS: [],
+            CellMessageHeaderKeys.JOB_IDS: list(job_ids),
         },
         payload,
     )
+
+
+def _register(server, site):
+    """The site registers with the client manager; a session it held before is superseded."""
+    request = new_cell_message(
+        {
+            MessageHeaderKey.ORIGIN: site,
+            CellMessageHeaderKeys.CLIENT_NAME: site,
+            CellMessageHeaderKeys.PROJECT_NAME: "project",
+            CellMessageHeaderKeys.CLIENT_TYPE: ClientType.REGULAR,
+            CellMessageHeaderKeys.CLIENT_IP: "127.0.0.1",
+        },
+        Shareable(),
+    )
+    return server.client_manager.authenticate(request, FLContext())
+
+
+def test_superseded_token_heartbeat_changes_no_roster():
+    server = _server_with_request_contexts()
+    superseded = _register(server, "site-a")
+    current = _register(server, "site-a")
+    server.set_admin_server(MagicMock())
+
+    reply = server.client_heartbeat(_heartbeat_request("site-a", superseded.token, job_ids=["job-of-no-server"]))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.COMM_ERROR
+    server.admin_server.client_heartbeat.assert_not_called()
+    assert server.client_manager.clients == {current.token: current}
+    assert reply.get_header(CellMessageHeaderKeys.ABORT_JOBS) == ["job-of-no-server"]
+
+
+def test_heartbeat_name_must_match_token():
+    server = _server_with_request_contexts()
+    sender = _client("site-a", silent_for=60.0)
+    named = _client("site-b", silent_for=60.0)
+    with server.client_manager.lock:
+        _add_sessions(server.client_manager, sender, named)
+    last_heard = (sender.last_connect_time, named.last_connect_time)
+    server.set_admin_server(MagicMock())
+
+    reply = server.client_heartbeat(_heartbeat_request("site-b", sender.token))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.COMM_ERROR
+    assert reply.get_header(MessageHeaderKey.ERROR) == "token is not registered to client site-b"
+    server.admin_server.client_heartbeat.assert_not_called()
+    assert (sender.last_connect_time, named.last_connect_time) == last_heard
 
 
 def test_reactivation_restores_site_config():

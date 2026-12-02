@@ -1006,7 +1006,8 @@ class FederatedServer(BaseServer):
             unauthenticated = fl_ctx.get_prop(FLContextKey.UNAUTHENTICATED, None)
             if isinstance(unauthenticated, str) and unauthenticated:
                 return make_cellnet_reply(rc=F3ReturnCode.UNAUTHENTICATED, error=str(unauthenticated))
-            if self.admin_server:
+            current = not fl_ctx.get_prop(FLContextKey.COMMUNICATION_ERROR)
+            if current and self.admin_server:
                 self.admin_server.client_heartbeat(token, client_name, client_fqcn)
 
             abort_runs = self._sync_client_jobs(request, token)

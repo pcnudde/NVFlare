@@ -422,6 +422,16 @@ class ClientManager:
 
             client = self.clients.get(token)
             if client:
+                if client.name != client_name:
+                    fl_ctx.set_prop(
+                        FLContextKey.COMMUNICATION_ERROR,
+                        f"token is not registered to client {client_name}",
+                        sticky=False,
+                    )
+                    self.logger.warning(
+                        f"Reject heartbeat of client {client_name}: its token is registered to client {client.name}"
+                    )
+                    return False
                 client.last_connect_time = time.time()
                 self.logger.debug(f"Receive heartbeat from Client:{client_name}")
                 return False

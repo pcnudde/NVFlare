@@ -332,6 +332,28 @@ def test_heartbeat_of_a_live_session_keeps_its_site_config():
     assert manager.get_client_from_name("site-a").get_site_config() == site_config
 
 
+@pytest.mark.parametrize("claimed_name", ["site-b", "site-without-a-session"])
+def test_heartbeat_name_must_match_token(claimed_name):
+    last_heard = 1000.0
+    manager = ClientManager(project_name="project")
+    token_owner = Client("site-a", "token-a")
+    other = Client("site-b", "token-b")
+    sessions = {token_owner.token: token_owner, other.token: other}
+    for client in sessions.values():
+        client.last_connect_time = last_heard
+        manager.clients[client.token] = client
+        manager.name_to_clients[client.name] = client
+    fl_ctx = FLContext()
+
+    reactivated = manager.heartbeat(token_owner.token, claimed_name, claimed_name, fl_ctx)
+
+    assert reactivated is False
+    assert fl_ctx.get_prop(FLContextKey.COMMUNICATION_ERROR) == f"token is not registered to client {claimed_name}"
+    assert manager.clients == sessions
+    assert manager.name_to_clients == {"site-a": token_owner, "site-b": other}
+    assert [client.last_connect_time for client in sessions.values()] == [last_heard, last_heard]
+
+
 MTLS_PARAMS = {DriverParams.SCHEME.value: "grpcs"}
 
 
