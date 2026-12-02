@@ -13,11 +13,13 @@
 # limitations under the License.
 
 import json
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from nvflare.fuel.flare_api.api_spec import MonitorReturnCode
+from nvflare.fuel.flare_api.flare_api import Session
+from nvflare.fuel.hci.client.api_status import APIStatus
 from nvflare.fuel.utils.secret_utils import PotentialSecretWarning
 from nvflare.job_config.api import FedJob
 from nvflare.recipe.session_mgr import SessionManager, _job_monitor_callback
@@ -331,8 +333,68 @@ def test_error_log_retrieval_failure_preserves_result_and_closes_session(tmp_pat
 
 
 @pytest.mark.parametrize(
+    "abort_result,status,job_status,verdict,message",
+    [
+        ("aborted", "ok", "FINISHED:ABORTED", "FINISHED:ABORTED", "Job job-id was aborted before it started."),
+        ("abort_requested", "ok", "RUNNING", "FINISHED:ABORTED", "Abort of job job-id has been requested."),
+        (
+            "job_finishing",
+            "job_finishing",
+            "RUNNING",
+            "FINISHED:COMPLETED",
+            "Job job-id is already ending with outcome FINISHED:COMPLETED; the outcome is unchanged.",
+        ),
+        (
+            "already_finished",
+            "ok",
+            "FINISHED:COMPLETED",
+            "FINISHED:COMPLETED",
+            "Job job-id already finished with status FINISHED:COMPLETED.",
+        ),
+    ],
+    ids=["aborted", "abort_requested", "job_finishing", "already_finished"],
+)
+def test_abort_prints_the_server_message(capsys, abort_result, status, job_status, verdict, message):
+    # Real Session reply handling over a fake transport. What is printed is what the server said it did: an
+    # abort that left the outcome of the job unchanged must not be announced as a successful abort.
+    session = Session.__new__(Session)
+    session.api = Mock(closed=False)
+    session.api.do_command.return_value = {
+        "status": APIStatus.SUCCESS,
+        "meta": {
+            "status": status,
+            "info": message,
+            "job_id": "job-id",
+            "abort_result": abort_result,
+            "job_status": job_status,
+            "job_verdict": verdict,
+        },
+    }
+    manager = SessionManager({})
+    manager._get_session = MagicMock(return_value=session)
+
+    assert manager.abort_job("job-id") is None
+
+    assert capsys.readouterr().out == f"{message}\n"
+    session.api.do_command.assert_called_once_with("abort_job job-id", props=None)
+    session.api.logout.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
     "operation,return_value",
-    [("get_job_status", "RUNNING"), ("abort_job", "aborted")],
+    [
+        ("get_job_status", "RUNNING"),
+        (
+            "abort_job",
+            {
+                "job_id": "job-id",
+                "result": "abort_requested",
+                "job_status": "RUNNING",
+                "verdict": "FINISHED:ABORTED",
+                "message": "Abort of job job-id has been requested.",
+            },
+        ),
+    ],
 )
 def test_admin_session_closes_after_status_or_abort(operation, return_value):
     session = MagicMock()

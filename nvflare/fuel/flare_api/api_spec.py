@@ -294,17 +294,21 @@ class SessionSpec(ABC):
         pass
 
     @abstractmethod
-    def abort_job(self, job_id: str):
+    def abort_job(self, job_id: str) -> dict:
         """Abort the specified job
 
         Args:
             job_id: job to be aborted
 
-        Returns: None
+        Returns: a dict that says what the server did, with the keys ``job_id`` (as the server resolved it),
+            ``result`` (a value of ``nvflare.fuel.hci.proto.AbortJobResult``, or None when the server did not
+            report one), ``job_status`` (the stored status of the job when the server replied), ``verdict`` (the
+            status the job has or will get) and ``message`` (the message from the server)
 
         If the job is already done, no effect;
         If job is not started yet, it will be cancelled and won't be scheduled.
-        If the job is being executed, it will be aborted
+        If the job is being executed, its abort is requested.
+        If the job is already ending, it keeps its outcome
 
         """
         pass

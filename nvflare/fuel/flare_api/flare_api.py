@@ -83,6 +83,7 @@ _CONNECTION_RETRY_ATTEMPTS = 3
 _CONNECTION_RETRY_BACKOFF = 0.5
 _ABORT_STARTING_RETRY_SECS = 30.0
 _ABORT_STARTING_RETRY_DELAY = 0.5
+_OK_CLASS_STATUSES = (MetaStatusValue.OK, MetaStatusValue.JOB_FINISHING)
 
 
 def _command_name(command: str) -> str:
@@ -298,7 +299,7 @@ class Session(SessionSpec):
                     raise InvalidTarget(info)
             elif cmd_status == MetaStatusValue.NO_REPLY:
                 raise NoReply(info)
-            elif cmd_status != MetaStatusValue.OK:
+            elif cmd_status not in _OK_CLASS_STATUSES:
                 raise InternalError(f"{cmd_status}: {info}")
 
         # Then check API Status. There are cases that a command does not return meta or ran into errors before
@@ -626,18 +627,26 @@ class Session(SessionSpec):
         location = meta.get(MetaKey.LOCATION)
         return location
 
-    def abort_job(self, job_id: str):
+    def abort_job(self, job_id: str) -> dict:
         """Abort the specified job.
 
         Args:
             job_id (str): job to be aborted
 
         Returns:
-            str: the message from the server
+            dict: what the server did, with these keys:
 
-        If the job is already done, no effect;
-        If job is not started yet, it will be cancelled and won't be scheduled.
-        If the job is being executed, it will be aborted.
+            - ``job_id``: the job id as the server resolved it
+            - ``result``: a value of :class:`nvflare.fuel.hci.proto.AbortJobResult`, or None when the server did
+              not report one
+            - ``job_status``: the stored status of the job when the server replied
+            - ``verdict``: the status the job has or will get
+            - ``message``: the message from the server
+
+        If the job is not started yet, it is cancelled and won't be scheduled (``aborted``).
+        If the job is being executed, its abort is requested (``abort_requested``).
+        If the job is already ending, it keeps its outcome (``job_finishing``).
+        If the job is already done, no effect (``already_finished``).
         If the job is still starting, the server asks the caller to retry; this method retries for up to
         30 seconds before raising the server's response.
 
@@ -655,11 +664,13 @@ class Session(SessionSpec):
                     raise
                 time.sleep(min(_ABORT_STARTING_RETRY_DELAY, remaining))
         meta = result[ResultKey.META]
-        status = meta.get(MetaKey.STATUS)
-        info = meta.get(MetaKey.INFO)
-        if status != MetaStatusValue.OK:
-            raise InternalError(f"failed to abort job {job_id}: {status}, {info}")
-        return info
+        return {
+            "job_id": meta.get(MetaKey.JOB_ID, job_id),
+            "result": meta.get(MetaKey.ABORT_RESULT),
+            "job_status": meta.get(MetaKey.JOB_STATUS),
+            "verdict": meta.get(MetaKey.JOB_VERDICT),
+            "message": meta.get(MetaKey.INFO, ""),
+        }
 
     def delete_job(self, job_id: str):
         """Delete the specified job completely from the system.

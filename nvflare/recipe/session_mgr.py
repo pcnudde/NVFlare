@@ -183,11 +183,10 @@ class SessionManager:
             sess.close()
 
     def abort_job(self, job_id: str) -> None:
-        """Abort the running job."""
+        """Ask the server to abort the job and print what the server did."""
         sess = self._get_session()
         try:
-            msg = sess.abort_job(job_id)
-            _print_output(f"Job {job_id} aborted successfully with message: {msg}")
+            _print_output(sess.abort_job(job_id)["message"])
         finally:
             sess.close()
 

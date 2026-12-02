@@ -18,11 +18,14 @@ import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
+from nvflare.fuel.flare_api.flare_api import Session
+from nvflare.fuel.hci.client.api_status import APIStatus
 from nvflare.recipe.poc_env import PocEnv
+from nvflare.tool.api_utils import shutdown_system_by_session
 from nvflare.tool.poc.service_constants import FlareServiceConstants as SC
 from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup
 
@@ -1333,3 +1336,63 @@ def test_poc_env_session_manager_passes_study(mock_get_workspace, mock_get_prod_
 
         session_params = mock_session_manager.call_args[0][0]
         assert session_params["study"] == "cancer-research"
+
+
+@pytest.mark.parametrize("abort_answer", ["finishing", "real_error"])
+def test_stop_succeeds_when_abort_answers_job_finishing(tmp_path, monkeypatch, abort_answer):
+    # The coordinated shutdown aborts the active job first. A job that is already ending answers the abort with
+    # the job_finishing status: that is a successful answer, so the shutdown goes on and the workspace is cleaned.
+    # A failed abort stops the shutdown, and the workspace of the still running system is kept.
+    import nvflare.recipe.poc_env as poc_env_module
+
+    job_id = "12345678-1234-5678-1234-567812345678"
+    abort_meta = {
+        "finishing": {
+            "status": "job_finishing",
+            "info": f"Job {job_id} is already ending with outcome FINISHED:COMPLETED; the outcome is unchanged.",
+            "job_id": job_id,
+            "abort_result": "job_finishing",
+            "job_status": "RUNNING",
+            "job_verdict": "FINISHED:COMPLETED",
+        },
+        "real_error": {"status": "internal_error", "info": "abort failed"},
+    }[abort_answer]
+    monkeypatch.setattr(poc_env_module, "get_poc_workspace", lambda: str(tmp_path / "poc"))
+    env = PocEnv()
+    Path(env.poc_workspace).mkdir(parents=True)
+    env._services_may_have_started = True
+    running = ["server"]
+    commands = []
+
+    def do_command(command, props=None):
+        commands.append(command)
+        meta = {"status": "ok", "info": ""}
+        if command == "list_jobs":
+            meta["jobs"] = [{"job_id": job_id, "status": "RUNNING"}]
+        elif command == f"abort_job {job_id}":
+            meta = abort_meta
+        elif command == "shutdown all":
+            running.clear()
+        return {"status": APIStatus.SUCCESS, "meta": meta}
+
+    # Real Session reply handling and the real shutdown helper; only the admin transport is fake.
+    session = Session.__new__(Session)
+    session.api = Mock(closed=False)
+    session.api.do_command.side_effect = do_command
+    monkeypatch.setattr(poc_env_module, "setup_service_config", lambda _workspace: (PROJECT_CONFIG, SERVICE_CONFIG))
+    monkeypatch.setattr(poc_env_module, "is_poc_running", lambda *_args: True)
+    monkeypatch.setattr(PocEnv, "_running_services", staticmethod(lambda *_args: list(running)))
+    monkeypatch.setattr(
+        poc_env_module, "_stop_poc", lambda **_kwargs: shutdown_system_by_session(session, wait=False, verbose=False)
+    )
+
+    env.stop(clean_up=True)
+
+    if abort_answer == "finishing":
+        assert commands == ["list_jobs", f"abort_job {job_id}", "shutdown all"]
+        assert not Path(env.poc_workspace).exists()
+        assert env._services_may_have_started is False
+    else:
+        assert commands == ["list_jobs", f"abort_job {job_id}"]
+        assert Path(env.poc_workspace).is_dir()
+        assert env._services_may_have_started is True

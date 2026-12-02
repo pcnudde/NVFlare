@@ -21,7 +21,7 @@ import pytest
 from nvflare.fuel.flare_api.api_spec import AuthorizationError, InternalError
 from nvflare.fuel.flare_api.flare_api import Session
 from nvflare.fuel.hci.client.api_status import APIStatus
-from nvflare.fuel.hci.proto import MetaStatusValue, ReplyKeyword
+from nvflare.fuel.hci.proto import AbortJobResult, MetaStatusValue, ReplyKeyword
 from tests.timing_utils import isolate_time
 
 pytestmark = pytest.mark.timeout(5)
@@ -30,8 +30,8 @@ JOB_ID = "12345678-1234-5678-1234-567812345678"
 STARTING = f"Job {JOB_ID} {ReplyKeyword.JOB_STARTING_RETRY_ABORT}"
 
 
-def _reply(status, info):
-    return {"status": APIStatus.SUCCESS, "meta": {"status": status, "info": info}}
+def _reply(status, info, **meta):
+    return {"status": APIStatus.SUCCESS, "meta": {"status": status, "info": info, **meta}}
 
 
 @pytest.fixture
@@ -56,9 +56,68 @@ def test_abort_job_without_retry(abort_session):
     session, clock, sleep = abort_session
     session.api.do_command.return_value = _reply(MetaStatusValue.OK, "Abort signal has been sent.")
 
-    assert session.abort_job(JOB_ID) == "Abort signal has been sent."
+    # A reply that carries only status and info still yields the full result, with the unknown fields empty.
+    assert session.abort_job(JOB_ID) == {
+        "job_id": JOB_ID,
+        "result": None,
+        "job_status": None,
+        "verdict": None,
+        "message": "Abort signal has been sent.",
+    }
 
     session.api.do_command.assert_called_once_with(f"abort_job {JOB_ID}", props=None)
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status,abort_result,expected_result,job_status,verdict",
+    [
+        pytest.param("ok", "aborted", AbortJobResult.ABORTED, "FINISHED:ABORTED", "FINISHED:ABORTED", id="aborted"),
+        pytest.param(
+            "ok", "abort_requested", AbortJobResult.ABORT_REQUESTED, "RUNNING", "FINISHED:ABORTED", id="abort_requested"
+        ),
+        pytest.param(
+            "job_finishing",
+            "job_finishing",
+            AbortJobResult.JOB_FINISHING,
+            "RUNNING",
+            "FINISHED:COMPLETED",
+            id="job_finishing",
+        ),
+        pytest.param(
+            "ok",
+            "already_finished",
+            AbortJobResult.ALREADY_FINISHED,
+            "FINISHED:COMPLETED",
+            "FINISHED:COMPLETED",
+            id="already_finished",
+        ),
+    ],
+)
+def test_abort_job_returns_the_result_the_server_reported(
+    abort_session, status, abort_result, expected_result, job_status, verdict
+):
+    session, clock, sleep = abort_session
+    # The reply is spelled out as it is on the wire.
+    session.api.do_command.return_value = _reply(
+        status,
+        "what the server did",
+        abort_result=abort_result,
+        job_status=job_status,
+        job_verdict=verdict,
+        job_id=JOB_ID,
+    )
+
+    # The job_finishing status is a successful answer, and the job id is the one the server resolved.
+    assert session.abort_job(JOB_ID.upper()) == {
+        "job_id": JOB_ID,
+        "result": expected_result,
+        "job_status": job_status,
+        "verdict": verdict,
+        "message": "what the server did",
+    }
+
+    session.api.do_command.assert_called_once_with(f"abort_job {JOB_ID.upper()}", props=None)
     sleep.assert_not_called()
 
 
@@ -67,7 +126,7 @@ def test_abort_job_retries_while_the_job_is_starting(abort_session, message):
     session, clock, sleep = abort_session
     session.api.do_command.side_effect = [_reply(MetaStatusValue.ERROR, STARTING), _reply(MetaStatusValue.OK, message)]
 
-    assert session.abort_job(JOB_ID) == message
+    assert session.abort_job(JOB_ID)["message"] == message
 
     assert session.api.do_command.call_args_list == [call(f"abort_job {JOB_ID}", props=None)] * 2
     sleep.assert_called_once_with(0.5)

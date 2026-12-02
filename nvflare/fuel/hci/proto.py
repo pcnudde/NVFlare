@@ -84,11 +84,16 @@ class MetaKey(object):
     OUTPUTS_ONLY = "outputs_only"
     UNZIP_INTO = "unzip_into"  # folder download: downloaded zip file name -> folder to unzip it into
     SOURCE_FQCN = "source_fqcn"
+    ABORT_RESULT = "abort_result"  # abort_job: what the server did, a value of AbortJobResult
+    JOB_STATUS = "job_status"  # abort_job: stored status of the job when the server replied
+    JOB_VERDICT = "job_verdict"  # abort_job: status the job has or will get
 
 
 class MetaStatusValue(object):
 
     OK = "ok"
+    # Success, like OK: the job is already ending and the command did not change its outcome.
+    JOB_FINISHING = "job_finishing"
     SYNTAX_ERROR = "syntax_error"
     NOT_AUTHORIZED = "not_authorized"
     NOT_AUTHENTICATED = "not_authenticated"
@@ -104,6 +109,15 @@ class MetaStatusValue(object):
     NO_JOB_COMPONENTS = "no_job_components"
     NO_REPLY = "no_reply"
     NO_CLIENTS = "no_clients"
+
+
+class AbortJobResult:
+    """What the server did with an abort_job command (reply meta ``MetaKey.ABORT_RESULT``)."""
+
+    ABORTED = "aborted"  # the job had not started: it is finished as aborted
+    ABORT_REQUESTED = "abort_requested"  # the job is deploying, starting or running: its abort is under way
+    JOB_FINISHING = "job_finishing"  # the job is already ending: its outcome is unchanged
+    ALREADY_FINISHED = "already_finished"  # the job had finished: nothing was done
 
 
 class ReplyKeyword:
