@@ -32,7 +32,6 @@ from typing import Dict, List, Optional, Tuple
 
 from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.client import Client
-from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
     AdminCommandNames,
     ConnPropKey,
@@ -42,7 +41,6 @@ from nvflare.apis.fl_constant import (
     ServerCommandKey,
     ServerCommandNames,
     SiteType,
-    SnapshotKey,
     WorkspaceConstants,
 )
 from nvflare.apis.fl_context import FLContext
@@ -204,9 +202,7 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
     def validate_targets(self, client_names: List[str]) -> Tuple[List[Client], List[str]]:
         return self.client_manager.get_all_clients_from_inputs(client_names)
 
-    def start_app_on_server(
-        self, fl_ctx: FLContext, job: Job = None, job_clients=None, snapshot=None, restored_attempt: bool = False
-    ) -> str:
+    def start_app_on_server(self, fl_ctx: FLContext, job: Job = None, job_clients=None) -> str:
         if not isinstance(job, Job):
             return "Must provide a job object to start the server app."
 
@@ -220,7 +216,7 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
 
             self.engine_info.status = MachineStatus.STARTING
 
-            self._start_runner_process(job, job_clients, snapshot, fl_ctx, restored_attempt=restored_attempt)
+            self._start_runner_process(job, job_clients, fl_ctx)
 
             self.engine_info.status = MachineStatus.STARTED
             return ""
@@ -268,7 +264,7 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
                 self.run_processes.pop(job_id, None)
         self.engine_info.status = MachineStatus.STOPPED
 
-    def _start_runner_process(self, job, job_clients, snapshot, fl_ctx: FLContext, restored_attempt: bool = False):
+    def _start_runner_process(self, job, job_clients, fl_ctx: FLContext):
         workspace_obj: Workspace = fl_ctx.get_prop(FLContextKey.WORKSPACE_OBJECT)
         job_id = job.job_id
         meta_file = workspace_obj.get_job_meta_path(job_id)
@@ -287,10 +283,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             job_meta.pop(AppValidationKey.BYOC, None)
 
         job_launcher: JobLauncherSpec = get_job_launcher(job_meta, fl_ctx)
-        if snapshot:
-            restore_snapshot = True
-        else:
-            restore_snapshot = False
 
         # Job process args are the same for all job launchers! Letting each job launcher compute the job
         # args would be error-prone and would require access to internal server components (
@@ -312,11 +304,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
         app_root = workspace_obj.get_app_dir(job_id)
         cell = server.cell
         args.set.append("print_conf=True")
-        args.set.append(f"restore_snapshot={restore_snapshot}")
-        if restored_attempt:
-            # Restoring a job does not always include a component snapshot. The
-            # resource reporter still needs to know that an earlier process ran.
-            args.set.append("resource_prior_attempt_incomplete=True")
         command_options = shlex.join(args.set)
 
         # create token and signature for SJ
@@ -1025,11 +1012,8 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
         return
 
     def restore_components(self, snapshot: RunSnapshot, fl_ctx: FLContext):
-        for component_id, component in self.run_manager.components.items():
-            if isinstance(component, FLComponent):
-                component.restore(snapshot.get_component_snapshot(component_id=component_id), fl_ctx)
-
-        fl_ctx.props.update(snapshot.get_component_snapshot(component_id=SnapshotKey.FL_CONTEXT))
+        # A job is never resumed from a component snapshot; the engine spec requires the method.
+        return
 
     def dispatch(self, topic: str, request: Shareable, fl_ctx: FLContext) -> Shareable:
         if self.run_manager and self.run_manager.aux_runner:

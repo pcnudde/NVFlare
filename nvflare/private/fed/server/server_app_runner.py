@@ -50,9 +50,7 @@ class ServerAppRunner(Runner):
         super().__init__()
         self.server = server
 
-    def start_server_app(
-        self, workspace: Workspace, args, app_root, job_id, snapshot, logger, kv_list=None, event_handlers=None
-    ):
+    def start_server_app(self, workspace: Workspace, args, app_root, job_id, logger, kv_list=None, event_handlers=None):
         try:
             server_config_file_name = os.path.join(app_root, args.server_config)
 
@@ -80,7 +78,7 @@ class ServerAppRunner(Runner):
                 raise TypeError(f"server.engine must be ServerEngine. Got type:{type(self.server.engine).__name__}")
             self.sync_up_parents_process(args)
 
-            self.server.start_run(job_id, app_root, conf, args, snapshot)
+            self.server.start_run(job_id, app_root, conf, args)
         except Exception as e:
             with self.server.engine.new_context() as fl_ctx:
                 fl_ctx.set_prop(key=FLContextKey.FATAL_SYSTEM_ERROR, value=True, private=True, sticky=True)

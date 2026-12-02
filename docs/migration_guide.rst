@@ -130,6 +130,7 @@ Constants removed from ``nvflare.apis.fl_constant``:
   ``AUX_REPLY``, ``COLLECTOR`` and ``TURN_TO_COLD``.
 - ``ReservedTopic`` loses ``ABORT_ASK``.
 - ``RunProcessKey`` loses ``LISTEN_PORT`` and ``CONNECTION``.
+- ``FLContextKey`` loses ``SNAPSHOT``.
 
 ``RunStatus`` (``nvflare.apis.job_def``) loses ``APPROVED``. No FLARE code
 set or read this status.
@@ -144,6 +145,11 @@ custom job launcher that builds the server job command from its own list of
 or ``--port`` to the server job. A launcher that uses ``get_server_job_args()``
 or ``generate_server_command()`` from ``nvflare.utils.job_launcher_utils`` is
 not affected.
+
+``JobProcessArgs`` also loses ``RESTORE_SNAPSHOT``; no job launcher received an
+argument of that name. The server never starts a server job from a component
+snapshot, so the ``--set`` options of the server job no longer include
+``restore_snapshot`` and ``resource_prior_attempt_incomplete``.
 
 The server code that restored and paused running jobs for a server
 switch-over had no caller left and is removed:
@@ -176,6 +182,12 @@ could reach:
 - ``JobRunner`` loses ``restore_running_job``, ``update_abnormal_finished_jobs``,
   ``update_unfinished_jobs`` and ``remove_running_job``. ``ServerEngine`` loses
   ``pause_server_jobs``.
+- ``ServerEngine.start_app_on_server`` loses the ``snapshot`` and
+  ``restored_attempt`` arguments. ``ServerAppRunner.start_server_app`` and
+  ``FederatedServer.start_run`` lose the ``snapshot`` argument; a caller that
+  passes arguments by position must drop it.
+- ``ServerEngine.restore_components`` does nothing. The abstract
+  ``ServerEngineSpec.restore_components`` is unchanged.
 - ``ClientExecutor.abort_task``, ``ClientEngineInternalSpec.abort_task`` and
   ``AdminCommands.register_command`` are removed. A subclass that still defines
   ``abort_task`` keeps working; nothing calls it.

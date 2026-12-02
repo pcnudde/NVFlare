@@ -1200,7 +1200,7 @@ class FederatedServer(BaseServer):
             if participating_clients and client.token in participating_clients:
                 self._notify_dead_job(client, job_id, "client dead")
 
-    def start_run(self, job_id, run_root, conf, args, snapshot):
+    def start_run(self, job_id, run_root, conf, args):
         # Create the FL Engine
         workspace = Workspace(args.workspace, SiteType.SERVER, args.config_folder)
         self.run_manager = self.create_run_manager(workspace, job_id)
@@ -1217,10 +1217,6 @@ class FederatedServer(BaseServer):
             self.run_manager.add_component("_Server_Runner", self.server_runner)
 
             with self.engine.new_context() as fl_ctx:
-
-                if snapshot:
-                    self.engine.restore_components(snapshot=snapshot, fl_ctx=FLContext())
-
                 fl_ctx.set_prop(FLContextKey.APP_ROOT, run_root, sticky=True)
                 fl_ctx.set_prop(FLContextKey.CURRENT_RUN, job_id, private=False, sticky=True)
                 fl_ctx.set_prop(FLContextKey.WORKSPACE_ROOT, args.workspace, private=True, sticky=True)

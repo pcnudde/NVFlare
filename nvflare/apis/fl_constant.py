@@ -181,7 +181,6 @@ class FLContextKey:
     JOB_LAUNCHER = "_job_launcher"
     JOB_HANDLE_CALLBACK = "_job_handle_callback"
     JOB_RESTART_HANDLE = "_job_restart_handle"  # Confirmed previous execution, only during replacement launch.
-    SNAPSHOT = "job_snapshot"
 
     CLIENT_REGISTER_DATA = "_client_register_data"
     SECURITY_ITEMS = "_security_items"

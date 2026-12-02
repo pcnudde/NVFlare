@@ -35,29 +35,21 @@ class _StartupObserved(Exception):
     pass
 
 
-@pytest.mark.parametrize(
-    "module,options,failed",
-    [
-        (worker_process, {}, False),
-        (worker_process, {}, True),
-        (runner_process, {}, False),
-        (runner_process, {}, True),
-        (runner_process, {"restore_snapshot": "snapshot-id"}, False),
-        (runner_process, {"resource_prior_attempt_incomplete": True}, False),
-    ],
-)
-def test_collection_keeps_existing_workspace_and_import_order(module, options, failed, tmp_path, monkeypatch):
+@pytest.mark.parametrize("module", [worker_process, runner_process])
+@pytest.mark.parametrize("failed", [False, True])
+def test_collection_keeps_existing_workspace_and_import_order(module, failed, tmp_path, monkeypatch):
     events = []
     args = SimpleNamespace(set=[], workspace=str(tmp_path), client_name="site-1", job_id="job-1")
     monkeypatch.setenv("PYTHONPATH", "existing-custom-import-path")
     original_path = sys.path[:]
-    monkeypatch.setattr(module, "parse_vars", lambda _: options)
+    monkeypatch.setattr(module, "parse_vars", lambda _: {})
     monkeypatch.setattr(module, "Workspace", MagicMock())
+
+    collector_options = []
 
     def collect(**kwargs):
         events.append("capacity")
-        if module is runner_process:
-            assert kwargs == {"prior_observation_incomplete": bool(options)}
+        collector_options.append(kwargs)
         if failed:
             raise OSError("optional observation unavailable")
 
@@ -74,14 +66,14 @@ def test_collection_keeps_existing_workspace_and_import_order(module, options, f
         module.main(args)
 
     assert events == ["download", "refresh", "capacity", "configuration"]
+    assert collector_options == [{}]
     assert sys.path == original_path
     assert os.environ["PYTHONPATH"] == "existing-custom-import-path"
 
 
 @pytest.mark.parametrize("module", [worker_process, runner_process])
 @pytest.mark.parametrize("callbacks_drained", [False, True])
-@pytest.mark.parametrize("restored", [False, True])
-def test_job_samples_actual_cell_before_existing_archive(module, callbacks_drained, restored, tmp_path, monkeypatch):
+def test_job_samples_actual_cell_before_existing_archive(module, callbacks_drained, tmp_path, monkeypatch):
     events = []
     generation_option = RequestHeader.CJ_LAUNCH_ID if module is worker_process else LAUNCH_GENERATION_OPTION
     args = SimpleNamespace(
@@ -103,7 +95,7 @@ def test_job_samples_actual_cell_before_existing_archive(module, callbacks_drain
 
     def parse_options(options):
         options.clear()  # Configurers may later replace the mutable option list.
-        return {"secure_train": False, "restore_snapshot": restored}
+        return {"secure_train": False}
 
     monkeypatch.setattr(module, "parse_vars", parse_options)
     monkeypatch.setattr(module, "Workspace", lambda *_, **__: workspace)
@@ -130,7 +122,7 @@ def test_job_samples_actual_cell_before_existing_archive(module, callbacks_drain
 
     def snapshot(cell, *, incomplete):
         assert cell is (client.cell if module is worker_process else server.cell)
-        assert incomplete is (not callbacks_drained or (restored and module is runner_process))
+        assert incomplete is (not callbacks_drained)
         events.append("snapshot")
         return {"sent_bytes": 7, "received_bytes": 11}
 

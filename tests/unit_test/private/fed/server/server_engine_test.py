@@ -38,6 +38,7 @@ from nvflare.apis.workspace import Workspace
 from nvflare.app_common.utils.tensor_disk_offload_context import setup_tensor_disk_offload
 from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellReturnCode
+from nvflare.fuel.utils.argument_utils import parse_vars
 from nvflare.private.admin_defs import Message, MsgHeader
 from nvflare.private.admin_defs import ReturnCode as AdminReturnCode
 from nvflare.private.aux_runner import AuxMsgTarget
@@ -91,10 +92,9 @@ def _make_server_job_launch(tmp_path, job_meta=None, deployed_job_meta=None, opt
     ("stored_byoc", "deployed_byoc", "expected_byoc"),
     [(None, True, True), (True, False, False)],
 )
-@pytest.mark.parametrize("restored_attempt", [False, True])
 @pytest.mark.parametrize("launch_failure", [None, "error", "stale-error", "no-handle"])
 def test_start_runner_process_uses_deployed_byoc_decision(
-    tmp_path, stored_byoc, deployed_byoc, expected_byoc, restored_attempt, launch_failure
+    tmp_path, stored_byoc, deployed_byoc, expected_byoc, launch_failure
 ):
     job_meta = {"launcher_spec": {"default": {"docker": {"entrypoint": "/bin/sh"}}}}
     if stored_byoc is not None:
@@ -140,9 +140,9 @@ def test_start_runner_process_uses_deployed_byoc_decision(
         if launch_failure:
             message = "no job handle" if launch_failure == "no-handle" else "launch failed"
             with pytest.raises(RuntimeError, match=message):
-                engine._start_runner_process(job, {}, None, fl_ctx, restored_attempt=restored_attempt)
+                engine._start_runner_process(job, {}, fl_ctx)
         else:
-            engine._start_runner_process(job, {}, None, fl_ctx, restored_attempt=restored_attempt)
+            engine._start_runner_process(job, {}, fl_ctx)
 
     assert context_manager.new_context().get_prop(FLContextKey.ARGS) is args
     assert fl_ctx.get_prop(FLContextKey.ARGS) is args
@@ -165,7 +165,7 @@ def test_start_runner_process_uses_deployed_byoc_decision(
     job_args = fl_ctx.get_prop(FLContextKey.JOB_PROCESS_ARGS)
     options = job_args[JobProcessArgs.OPTIONS][1]
     assert shlex.split(options, comments=False)[:3] == original_options[1:]
-    assert ("resource_prior_attempt_incomplete=True" in options) is restored_attempt
+    assert "resource_prior_attempt_incomplete" not in options
     bound_job, generation = engine.job_runner.bind_server_resource_generation.call_args.args
     assert bound_job == job_id
     assert f"resource_launch_generation={generation}" in options
@@ -179,7 +179,7 @@ def test_server_job_args_have_no_service_host_or_port(tmp_path, monkeypatch):
         patch("nvflare.private.fed.server.server_engine.get_job_launcher", return_value=MagicMock()),
         patch("nvflare.private.fed.server.server_engine.threading.Thread"),
     ):
-        launch.engine._start_runner_process(launch.job, {}, None, launch.fl_ctx)
+        launch.engine._start_runner_process(launch.job, {}, launch.fl_ctx)
 
     job_args = launch.fl_ctx.get_prop(FLContextKey.JOB_PROCESS_ARGS)
     assert "service_host" not in job_args
@@ -197,6 +197,22 @@ def test_server_job_args_have_no_service_host_or_port(tmp_path, monkeypatch):
     assert (parsed.job_id, parsed.ssid, parsed.token_signature) == ("job-1", "ssid", "signature")
 
 
+def test_start_runner_process_emits_no_snapshot_options(tmp_path):
+    launch = _make_server_job_launch(tmp_path, options=["data_dir=/data"])
+
+    with (
+        patch("nvflare.private.fed.server.server_engine.get_job_launcher", return_value=MagicMock()),
+        patch("nvflare.private.fed.server.server_engine.threading.Thread"),
+    ):
+        launch.engine._start_runner_process(launch.job, {}, launch.fl_ctx)
+
+    job_args = launch.fl_ctx.get_prop(FLContextKey.JOB_PROCESS_ARGS)
+    options = parse_vars(shlex.split(job_args[JobProcessArgs.OPTIONS][1]))
+    assert options["data_dir"] == "/data"
+    assert "restore_snapshot" not in options
+    assert "resource_prior_attempt_incomplete" not in options
+
+
 def test_start_runner_process_requires_deployed_job_metadata(tmp_path):
     tmp_path.joinpath("startup").mkdir()
     tmp_path.joinpath("local").mkdir()
@@ -207,7 +223,7 @@ def test_start_runner_process_requires_deployed_job_metadata(tmp_path):
 
     engine = ServerEngine.__new__(ServerEngine)
     with pytest.raises(RuntimeError, match="missing deployed job metadata file for server job 'job-1'"):
-        engine._start_runner_process(job, {}, None, fl_ctx)
+        engine._start_runner_process(job, {}, fl_ctx)
 
 
 def _make_cancel_resource_reply(reply=None):

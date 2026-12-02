@@ -37,7 +37,6 @@ class JobProcessArgs:
     TARGET = "target"
     SCHEME = "scheme"
     STARTUP_CONFIG_FILE = "startup_config_file"
-    RESTORE_SNAPSHOT = "restore_snapshot"
     OPTIONS = "options"
 
 

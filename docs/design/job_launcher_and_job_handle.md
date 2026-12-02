@@ -185,7 +185,7 @@ Slurm flags remain site/study-owned.
 Location: `nvflare/private/fed/server/server_engine.py`
 
 ```
-_start_runner_process(job, job_clients, snapshot, fl_ctx)
+_start_runner_process(job, job_clients, fl_ctx)
 │
 ├─ 1. job_launcher = get_job_launcher(job.meta, fl_ctx)
 │     (fires BEFORE_JOB_LAUNCH; JOB_PROCESS_ARGS not yet set)

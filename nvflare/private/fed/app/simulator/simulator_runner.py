@@ -643,11 +643,8 @@ class SimulatorRunner(FLComponent):
         )
         self.server.engine.set_cell(self.server.job_cell)
         server_app_runner = SimulatorServerAppRunner(self.server)
-        snapshot = None
         kv_list = [f"secure_train={self.server.secure_train}"]
-        server_app_runner.start_server_app(
-            workspace, args, app_server_root, args.job_id, snapshot, self.logger, kv_list=kv_list
-        )
+        server_app_runner.start_server_app(workspace, args, app_server_root, args.job_id, self.logger, kv_list=kv_list)
 
         # start = time.time()
         # while self.services.engine.client_manager.clients:

@@ -62,7 +62,6 @@ def main(args):
     args.env = os.path.join("config", AppFolderConstants.CONFIG_ENV)
     args.config_folder = config_folder
     args.log_config = None
-    args.snapshot = kv_list.get("restore_snapshot")
 
     # get parent process id
     parent_pid = os.getppid()
@@ -75,10 +74,7 @@ def main(args):
     try:
         # Observe capacity within the existing job startup lifecycle. Keep
         # normal Python imports and dependency paths available throughout.
-        resource_collector = JobResourceCollector(
-            prior_observation_incomplete=bool(args.snapshot)
-            or kv_list.get("resource_prior_attempt_incomplete") is True,
-        )
+        resource_collector = JobResourceCollector()
     except Exception:
         # Resource reporting is observational and must never change the job outcome.
         pass
@@ -86,7 +82,7 @@ def main(args):
 
     server = None
     logger = None
-    message_traffic_incomplete = bool(args.snapshot) or kv_list.get("resource_prior_attempt_incomplete") is True
+    message_traffic_incomplete = False
     try:
         os.chdir(args.workspace)
         fobs_initialize(workspace=workspace, job_id=args.job_id)
@@ -132,17 +128,13 @@ def main(args):
 
             server.ssid = args.ssid
 
-            snapshot = None
-            if args.snapshot:
-                snapshot = server.snapshot_persistor.retrieve_run(args.job_id)
-
             server_app_runner = ServerAppRunner(server)
             # start parent process checking thread
             thread = threading.Thread(target=monitor_parent_process, args=(server_app_runner, parent_pid, stop_event))
             thread.start()
 
             server_app_runner.start_server_app(
-                workspace, args, args.app_root, args.job_id, snapshot, logger, args.set, event_handlers=event_handlers
+                workspace, args, args.app_root, args.job_id, logger, args.set, event_handlers=event_handlers
             )
         finally:
             command_agent = getattr(server, "command_agent", None)
