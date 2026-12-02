@@ -160,6 +160,12 @@ implements it. No FLARE code called it. Identify a client by its name: call
 ``get_clients()`` and match on ``Client.name``. An engine class that still
 defines the method keeps working.
 
+``CellChannelTopic`` (``nvflare.fuel.f3.cellnet.defs``) loses
+``REPORT_JOB_FAILURE``, the 2.9 name of the topic on which a client site
+reports the outcome of its job process to the server. Use
+``CellChannelTopic.REPORT_JOB_OUTCOME``. The topic value on the wire,
+``report_job_failure``, is unchanged.
+
 ``JobProcessArgs`` (``nvflare.apis.job_launcher_spec``) loses ``SERVICE_HOST``
 and ``SERVICE_PORT``, and the server job entry point
 ``nvflare.private.fed.app.server.runner_process`` no longer accepts ``--host``
@@ -254,6 +260,13 @@ could reach:
 - ``nvflare.private.defs`` loses ``TrainingTopic.START``, ``ABORT_TASK``,
   ``SET_JOB_ID`` and ``ALLOCATE_RESOURCE``, ``RequestHeader.CONTROL_COMMAND``,
   ``ControlCommandTopic`` and ``ControlCommandName``.
+- ``nvflare.private.defs`` loses ``JobFailureMsgKey``, the 2.9 name of
+  ``JobOutcomeMsgKey``. Use ``JobOutcomeMsgKey``; its ``JOB_ID``, ``CODE`` and
+  ``REASON`` keys have the same values.
+- ``FederatedServer.process_job_failure``, the 2.9 name of the handler for a
+  client's job outcome report, is removed. The server calls
+  ``FederatedServer.process_job_outcome``; a subclass that overrides
+  ``process_job_failure`` must override ``process_job_outcome`` instead.
 - ``nvflare.private.fed.server.message_send.send_requests`` loses its ``job_id``
   argument.
 

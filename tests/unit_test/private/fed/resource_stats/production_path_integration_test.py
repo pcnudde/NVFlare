@@ -33,7 +33,7 @@ from nvflare.apis.job_def import JobMetaKey, RunStatus
 from nvflare.apis.job_def_manager_spec import JobDefManagerSpec
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey
 from nvflare.fuel.f3.traffic_stats import PeerTrafficCounters
-from nvflare.private.defs import CellMessageHeaderKeys, JobFailureMsgKey, new_cell_message
+from nvflare.private.defs import CellMessageHeaderKeys, JobOutcomeMsgKey, new_cell_message
 from nvflare.private.fed.resource_stats.collector import JobResourceCollector, assemble_participant_summary
 from nvflare.private.fed.resource_stats.coordinator import ResourceStatsCoordinator
 from nvflare.private.fed.resource_stats.handoff import read_terminal_handoff, write_terminal_handoff
@@ -153,18 +153,18 @@ def test_authenticated_report_to_workspace_query_and_human_output(tmp_path):
             MessageHeaderKey.ORIGIN: "spoofed-participant",
         },
         {
-            JobFailureMsgKey.JOB_ID: job_id,
-            JobFailureMsgKey.CODE: 0,
-            JobFailureMsgKey.REASON: "",
-            JobFailureMsgKey.RESOURCE_REPORT: {
-                JobFailureMsgKey.PARTICIPANT_SUMMARY: participant_bytes,
+            JobOutcomeMsgKey.JOB_ID: job_id,
+            JobOutcomeMsgKey.CODE: 0,
+            JobOutcomeMsgKey.REASON: "",
+            JobOutcomeMsgKey.RESOURCE_REPORT: {
+                JobOutcomeMsgKey.PARTICIPANT_SUMMARY: participant_bytes,
             },
         },
     )
 
-    reply = FederatedServer.process_job_failure(server, request)
+    reply = FederatedServer.process_job_outcome(server, request)
 
-    assert reply.payload == {JobFailureMsgKey.RESOURCE_REPORT_STATUS: "accepted"}
+    assert reply.payload == {JobOutcomeMsgKey.RESOURCE_REPORT_STATUS: "accepted"}
     assert not job_runner.is_client_outcome_pending(job_id, participant_name)
 
     # Exercise the real server-parent handoff assembly path for the second

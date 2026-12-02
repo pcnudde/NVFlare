@@ -235,8 +235,8 @@ The client parent sends every terminal result, including success, to the root se
 `CellChannelTopic.REPORT_JOB_OUTCOME`. The payload uses `JobOutcomeMsgKey` for the job ID, return code,
 and optional failure reason. `FederatedServer.process_job_outcome()` applies any actionable failure
 and resolves that client's pending outcome before the server finalizes the job. The topic retains
-the wire value `report_job_failure` for existing clients and servers; the old Python names remain
-compatibility aliases. This request reports one client's terminal result, not whole-job completion.
+the wire value `report_job_failure` for existing clients and servers. This request reports one
+client's terminal result, not whole-job completion.
 
 ---
 

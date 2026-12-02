@@ -467,8 +467,7 @@ class FederatedServer(BaseServer):
         self.cell.register_request_cb(
             channel=CellChannel.SERVER_MAIN,
             topic=CellChannelTopic.REPORT_JOB_OUTCOME,
-            # Preserve existing overrides through the legacy forwarding method.
-            cb=self.process_job_failure,
+            cb=self.process_job_outcome,
         )
 
         self.cell.register_request_cb(
@@ -1040,10 +1039,6 @@ class FederatedServer(BaseServer):
                 job_runner.stop_run(job_id, fl_ctx)
         job_runner.resolve_client_outcome(job_id, client_name)
         return make_cellnet_reply(F3ReturnCode.OK, "", reply_payload)
-
-    def process_job_failure(self, request: Message):
-        """Compatibility entry point; use process_job_outcome for all terminal results."""
-        return self.process_job_outcome(request)
 
     def client_heartbeat(self, request: Message) -> Message:
 

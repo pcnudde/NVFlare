@@ -170,10 +170,6 @@ class JobOutcomeMsgKey:
     RESOURCE_REPORT_STATUS = "resource_report_status"
 
 
-# Compatibility name for callers using the original failure-only terminology.
-JobFailureMsgKey = JobOutcomeMsgKey
-
-
 class InternalFLContextKey:
 
     CLIENT_REG_SESSION = "client_reg_session"

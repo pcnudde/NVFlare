@@ -1276,27 +1276,16 @@ class TestFederatedServer:
             client = server.client_manager.clients["token-from-before-restart"]
             assert client.get_prop(ClientPropKey.ORG) == "org_a"
 
-    def test_process_job_failure_compatibility_entry_point(self):
-        server = object.__new__(FederatedServer)
-        server.process_job_outcome = MagicMock()
-        request = new_cell_message({}, {})
-
-        reply = server.process_job_failure(request)
-
-        server.process_job_outcome.assert_called_once_with(request)
-        assert reply is server.process_job_outcome.return_value
-
-    @pytest.mark.parametrize("handler_name", ["process_job_failure", "process_job_outcome"])
-    def test_registered_job_outcome_callback_preserves_handler_override(self, handler_name):
+    def test_registered_job_outcome_callback_preserves_handler_override(self):
         calls = []
         expected_reply = new_cell_message({}, {})
 
-        def handle_report(server, request):
-            calls.append((server, request))
-            return expected_reply
+        class CustomServer(FederatedServer):
+            def process_job_outcome(self, request):
+                calls.append((self, request))
+                return expected_reply
 
-        custom_server_class = type("CustomServer", (FederatedServer,), {handler_name: handle_report})
-        server = object.__new__(custom_server_class)
+        server = object.__new__(CustomServer)
         server.cell = MagicMock()
         server.logger = MagicMock()
         with patch("nvflare.private.fed.server.fed_server.threading.Thread"):
@@ -1313,15 +1302,8 @@ class TestFederatedServer:
         assert calls == [(server, request)]
         assert reply is expected_reply
 
-    def test_registered_legacy_override_can_delegate_to_authenticated_outcome_handler(self):
-        calls = []
-
-        class CustomServer(FederatedServer):
-            def process_job_failure(self, request):
-                calls.append(request)
-                return super().process_job_failure(request)
-
-        server = object.__new__(CustomServer)
+    def test_registered_job_outcome_callback_rejects_unauthorized_token(self):
+        server = object.__new__(FederatedServer)
         server.cell = MagicMock()
         server.logger = MagicMock()
         server.client_manager = MagicMock()
@@ -1341,7 +1323,6 @@ class TestFederatedServer:
 
         reply = outcome_cb(request)
 
-        assert calls == [request]
         assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.UNAUTHENTICATED
         server.client_manager.is_from_authorized_client.assert_called_once_with("unauthorized-token")
         server.engine.job_runner.resolve_client_outcome.assert_not_called()
@@ -1472,18 +1453,15 @@ class TestFederatedServer:
                 },
             )
 
-            # Existing clients use the original topic and payload keys. Exercise dispatch
-            # through the registered callback so both wire and Python compatibility are covered.
-            from nvflare.private.defs import CellChannelTopic, JobFailureMsgKey
-
-            assert JobFailureMsgKey is JobOutcomeMsgKey
+            # Clients send the report on the wire topic "report_job_failure". Exercise dispatch
+            # through the registered callback so the wire contract is covered.
             server.cell = MagicMock()
             with patch("nvflare.private.fed.server.fed_server.threading.Thread"):
                 server._register_cellnet_cbs()
             server.cell.register_request_cb.assert_any_call(
                 channel=CellChannel.SERVER_MAIN,
-                topic=CellChannelTopic.REPORT_JOB_FAILURE,
-                cb=server.process_job_failure,
+                topic=CellChannelTopic.REPORT_JOB_OUTCOME,
+                cb=server.process_job_outcome,
             )
             outcome_cb = next(
                 call.kwargs["cb"]
