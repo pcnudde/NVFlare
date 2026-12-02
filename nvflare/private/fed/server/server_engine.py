@@ -114,7 +114,7 @@ def _record_admin_control(action, *, reason):
 
 
 class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
-    def __init__(self, server, args, client_manager: ClientManager, snapshot_persistor, workers=3):
+    def __init__(self, server, args, client_manager: ClientManager, workers=3):
         """Server engine.
 
         Args:
@@ -149,7 +149,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
         self.logger = get_obj_logger(self)
 
         self.asked_to_stop = False
-        self.snapshot_persistor = snapshot_persistor
         self.job_runner = None
         self.job_def_manager = None
 

@@ -51,12 +51,7 @@ from nvflare.private.fed.server.server_runner import ServerRunner
 
 def _make_engine():
     args = SimpleNamespace(set=[])
-    engine = ServerEngine(
-        server=MagicMock(),
-        args=args,
-        client_manager=MagicMock(),
-        snapshot_persistor=MagicMock(),
-    )
+    engine = ServerEngine(server=MagicMock(), args=args, client_manager=MagicMock())
     engine.logger = MagicMock()
     return engine
 

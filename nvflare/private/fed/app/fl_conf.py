@@ -95,7 +95,6 @@ class FLServerStarterConfiger(JsonConfigurator):
 
         self.deployer = None
         self.app_validator = None
-        self.snapshot_persistor = None
         self.site_org = ""
 
     def start_config(self, config_ctx: ConfigContext):
@@ -153,7 +152,7 @@ class FLServerStarterConfiger(JsonConfigurator):
             return
 
         if path == "snapshot_persistor":
-            self.snapshot_persistor = self.build_component(element)
+            # Provisioned server kits carry this entry. The server takes no component snapshots, so it is not built.
             return
 
         if path == "overseer_agent":
@@ -195,7 +194,6 @@ class FLServerStarterConfiger(JsonConfigurator):
             "server_config": self.config_data["servers"],
             "server_host": self.cmd_vars.get("host", None),
             "site_org": self.cmd_vars.get("org", ""),
-            "snapshot_persistor": self.snapshot_persistor,
             "server_components": self.components,
             "server_handlers": self.handlers,
         }

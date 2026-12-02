@@ -855,8 +855,7 @@ class DockerJobLauncher(JobLauncherSpec):
             merged_container_kwargs["mem_limit"] = portable_memory_to_bytes(portable_spec["memory"])
 
         # Give the job an isolated workspace view. The root tmpfs must be writable by the non-root
-        # container user because server job startup may create ephemeral storage dirs such as
-        # snapshot-storage and jobs-storage.
+        # container user because server job startup may create ephemeral storage dirs such as jobs-storage.
         # startup/local are read-only, and only this job's workspace is read-write and persistent on the host.
         job_workspace_name = WorkspaceConstants.WORKSPACE_PREFIX + str(job_id)
         host_job_workspace = _safe_workspace_child_path(workspace, job_workspace_name)

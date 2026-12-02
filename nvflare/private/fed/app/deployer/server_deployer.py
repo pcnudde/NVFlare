@@ -40,7 +40,6 @@ class ServerDeployer:
         self.secure_train = None
         self.app_validator = None
         self.host = None
-        self.snapshot_persistor = None
         self.components = None
         self.handlers = None
 
@@ -55,7 +54,6 @@ class ServerDeployer:
         self.secure_train = build_ctx["secure_train"]
         self.app_validator = build_ctx["app_validator"]
         self.host = build_ctx["server_host"]
-        self.snapshot_persistor = build_ctx["snapshot_persistor"]
         self.components = build_ctx["server_components"]
         self.handlers = build_ctx["server_handlers"]
 
@@ -86,7 +84,6 @@ class ServerDeployer:
             heart_beat_timeout=heart_beat_timeout,
             args=args,
             secure_train=secure_train,
-            snapshot_persistor=self.snapshot_persistor,
             shutdown_period=first_server.get("shutdown_period", 30.0),
             check_engine_frequency=first_server.get("check_engine_frequency", 3.0),
         )

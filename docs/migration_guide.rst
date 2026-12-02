@@ -158,6 +158,15 @@ does nothing. A job that sets the argument needs no change. The server runner
 and these three workflows no longer call ``persist_components``; the method
 stays, so a custom workflow that calls it keeps working.
 
+A ``snapshot_persistor`` entry in the server configuration (``fed_server.json``
+or ``resources.json``) is still accepted, but the server no longer builds the
+component, because nothing saved or loaded a snapshot through it. A server kit
+that has the entry needs no change. The server and its job processes no longer
+create the snapshot storage folder when they start, and a wrong class path or
+argument in the entry is no longer reported. The entry in provisioned server
+kits, its relocation by ``nvflare deploy prepare`` and the snapshot storage
+check of ``nvflare preflight-check`` are unchanged.
+
 The server code that restored and paused running jobs for a server
 switch-over had no caller left and is removed:
 
@@ -195,6 +204,15 @@ could reach:
   passes arguments by position must drop it.
 - ``ServerEngine.restore_components`` does nothing. The abstract
   ``ServerEngineSpec.restore_components`` is unchanged.
+- ``FederatedServer.__init__``, ``SimulatorServer.__init__`` and
+  ``ServerEngine.__init__`` lose the ``snapshot_persistor`` argument, and
+  ``FederatedServer._create_server_engine`` takes only ``args``. A caller that
+  passes ``shutdown_period`` or ``check_engine_frequency`` to
+  ``FederatedServer``, or ``workers`` to ``ServerEngine``, by position must
+  drop the argument before it. The ``snapshot_persistor`` attribute of
+  ``FederatedServer``, ``ServerEngine``, ``ServerDeployer`` and
+  ``FLServerStarterConfiger`` is gone, and ``ServerDeployer.build`` no longer
+  reads a ``snapshot_persistor`` key from its build context.
 - ``ClientExecutor.abort_task``, ``ClientEngineInternalSpec.abort_task`` and
   ``AdminCommands.register_command`` are removed. A subclass that still defines
   ``abort_task`` keeps working; nothing calls it.

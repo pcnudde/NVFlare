@@ -26,6 +26,7 @@ from nvflare.apis.workspace import Workspace
 from nvflare.fuel.data_event.data_bus import DataBus
 from nvflare.fuel.data_event.utils import get_scope_property
 from nvflare.fuel.f3.cellnet.fqcn import FQCN
+from nvflare.fuel.utils.config_service import ConfigService
 from nvflare.lighter.constants import CtxKey
 from nvflare.lighter.impl.static_file import StaticFileBuilder
 from nvflare.lighter.impl.workspace import WorkspaceBuilder
@@ -115,6 +116,38 @@ def test_server_configer_points_job_process_at_job_credential(tmp_path, job_id, 
     else:
         assert server[SecureTrainConst.SSL_CERT] == os.path.join(startup, "server.crt")
         assert server[SecureTrainConst.PRIVATE_KEY] == os.path.join(startup, "server.key")
+
+
+def test_snapshot_persistor_config_is_accepted_and_not_built(tmp_path):
+    workspace = _workspace_with_kit(tmp_path, SiteType.SERVER)
+    snapshot_persistor = {
+        "path": "no_such_package.NoSuchStatePersistor",
+        "args": {
+            "storage": {"path": "no_such_package.NoSuchStorage", "args": {"root_dir": str(tmp_path / "snapshots")}}
+        },
+    }
+    component = {"id": "probe", "path": "nvflare.apis.fl_component.FLComponent"}
+    (tmp_path / "startup" / "fed_server.json").write_text(json.dumps({"servers": [{"name": "project"}]}))
+    (tmp_path / "local" / "resources.json").write_text(
+        json.dumps({"snapshot_persistor": snapshot_persistor, "components": [component]})
+    )
+    configer = FLServerStarterConfiger(workspace=workspace, args=SimpleNamespace(job_id=None, workspace=str(tmp_path)))
+    built = []
+    build_component = FLServerStarterConfiger.build_component
+
+    def record_build(self, config_dict):
+        built.append(config_dict)
+        return build_component(self, config_dict)
+
+    with (
+        patch.object(FLServerStarterConfiger, "build_component", record_build),
+        patch.object(ConfigService, "initialize"),
+    ):
+        configer.configure()
+
+    # The entry names classes that cannot be loaded, so any attempt to build it fails the configuration.
+    assert built == [component]
+    assert list(configer.components) == ["probe"]
 
 
 @pytest.mark.parametrize(

@@ -369,7 +369,6 @@ class FederatedServer(BaseServer):
         handlers: Optional[List[FLComponent]] = None,
         args=None,
         secure_train=False,
-        snapshot_persistor=None,
         shutdown_period=30.0,
         check_engine_frequency=3.0,
     ):
@@ -406,7 +405,7 @@ class FederatedServer(BaseServer):
 
         self.builder = None
 
-        self.engine = self._create_server_engine(args, snapshot_persistor)
+        self.engine = self._create_server_engine(args)
         self.run_manager = None
         self.server_runner = None
         self.command_agent = None
@@ -421,7 +420,6 @@ class FederatedServer(BaseServer):
             self.client_manager.set_disabled_clients_file(os.path.join(self.workspace, "disabled_clients.json"))
         self.snapshot_location = None
         self.ssid: str = DEFAULT_SERVICE_SESSION_ID
-        self.snapshot_persistor = snapshot_persistor
 
         self.reg_lock = threading.Lock()
         self.name_to_reg = {}
@@ -700,10 +698,8 @@ class FederatedServer(BaseServer):
                 if error:
                     self.logger.warning(error)
 
-    def _create_server_engine(self, args, snapshot_persistor):
-        return ServerEngine(
-            server=self, args=args, client_manager=self.client_manager, snapshot_persistor=snapshot_persistor
-        )
+    def _create_server_engine(self, args):
+        return ServerEngine(server=self, args=args, client_manager=self.client_manager)
 
     def create_job_cell(self, job_id, root_url, parent_url, secure_train, server_config) -> Cell:
         server_config = server_config or {}

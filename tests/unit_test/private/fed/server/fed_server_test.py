@@ -947,7 +947,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
 
         assert server.ssid == DEFAULT_SERVICE_SESSION_ID
@@ -963,7 +962,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
 
             request = new_cell_message(
@@ -1004,7 +1002,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
             server.engine.run_processes = run_processes
             server.engine.exception_run_processes = exception_run_processes
@@ -1054,7 +1051,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
 
             token = "token-1"
@@ -1081,7 +1077,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
 
             token = "token-1"
@@ -1116,7 +1111,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
 
             token = "token-1"
@@ -1145,7 +1139,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
 
             token = "token-1"
@@ -1181,7 +1174,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
 
             token = "token-1"
@@ -1227,7 +1219,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=args,
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
             server.client_manager.disable_client("client_name")
 
@@ -1258,7 +1249,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
             private_key, public_key = generate_keys()
             cert = generate_cert(Identity("site-a", org="org_a"), Identity("root"), private_key, public_key)
@@ -1368,7 +1358,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
 
             server.client_manager.is_from_authorized_client = MagicMock(return_value=True)
@@ -1417,7 +1406,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
 
             server.client_manager.is_from_authorized_client = MagicMock(return_value=True)
@@ -1463,7 +1451,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
 
             server.client_manager.is_from_authorized_client = MagicMock(return_value=True)
@@ -1523,7 +1510,6 @@ class TestFederatedServer:
                 heart_beat_timeout=600,
                 args=MagicMock(),
                 secure_train=False,
-                snapshot_persistor=MagicMock(),
             )
             server.client_manager.is_from_authorized_client = MagicMock(return_value=True)
             client = MagicMock()

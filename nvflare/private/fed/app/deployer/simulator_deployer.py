@@ -49,7 +49,6 @@ class SimulatorDeployer(ServerDeployer):
             cmd_modules=self.cmd_modules,
             args=args,
             secure_train=secure_train,
-            snapshot_persistor=self.snapshot_persistor,
             heart_beat_timeout=heart_beat_timeout,
         )
         services.deploy(args, grpc_args=simulator_server)

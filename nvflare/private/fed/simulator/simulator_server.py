@@ -116,7 +116,6 @@ class SimulatorServer(FederatedServer):
         args=None,
         secure_train=False,
         enable_byoc=False,
-        snapshot_persistor=None,
     ):
         super().__init__(
             project_name,
@@ -128,7 +127,6 @@ class SimulatorServer(FederatedServer):
             args,
             secure_train,
             # enable_byoc,
-            snapshot_persistor,
         )
 
         self.job_cell = None
@@ -162,10 +160,8 @@ class SimulatorServer(FederatedServer):
 
         return reply
 
-    def _create_server_engine(self, args, snapshot_persistor):
-        return SimulatorServerEngine(
-            server=self, args=args, client_manager=self.client_manager, snapshot_persistor=snapshot_persistor
-        )
+    def _create_server_engine(self, args):
+        return SimulatorServerEngine(server=self, args=args, client_manager=self.client_manager)
 
     def _get_id_asserter(self):
         return SimulatorIdentityAsserter("private_key_file", "cert_file")
