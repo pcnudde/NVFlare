@@ -36,6 +36,7 @@ class FedEventRunner(Widget):
         The FedEventRunner handles posting and receiving of fed events.
         The system will do its best to fire off all events in the queue before shutdown
         using the ABOUT_TO_END_RUN event and a grace period during END_RUN.
+        Once the run is aborted, queued events are dropped and incoming events are rejected.
 
         Args:
             topic: the fed event topic to be handled. Defaults to 'fed.event'
@@ -61,21 +62,13 @@ class FedEventRunner(Widget):
             self.abort_signal = fl_ctx.get_run_abort_signal()
             self.asked_to_stop = False
         elif event_type == EventType.END_RUN:
-            self.asked_to_stop = True
-            if self.poster is not None and self.poster.is_alive():
-                self.poster.join()
-        elif event_type == EventType.CHECK_END_RUN_READINESS:
-            # Are we ready to end the run?
-            ready_to_end = True
             with self.in_lock:
-                if len(self.in_events) > 0:
-                    # we still have unprocessed incoming events.
-                    ready_to_end = False
-                elif time.time() - self.last_queue_empty_time < self.queue_empty_period:
-                    # there are no pending incoming events, but we want to wait for self.queue_empty_period in case
-                    # some clients still send us events.
-                    ready_to_end = False
-            if not ready_to_end:
+                self.asked_to_stop = True
+                poster = self.poster
+            if poster is not None and poster.is_alive():
+                poster.join()
+        elif event_type == EventType.CHECK_END_RUN_READINESS:
+            if not self._ready_to_end_run():
                 # tell the controller that we are not ready to end the run!
                 fl_ctx.set_prop(FLContextKey.NOT_READY_TO_END_RUN, value=True, private=True, sticky=False)
         else:
@@ -105,6 +98,32 @@ class FedEventRunner(Widget):
     def fire_and_forget_request(self, request: Shareable, fl_ctx: FLContext, targets=None, secure=False):
         pass
 
+    def _aborted(self) -> bool:
+        return self.abort_signal is not None and self.abort_signal.triggered
+
+    def _ready_to_end_run(self) -> bool:
+        if self._aborted():
+            # queued events are dropped, not posted
+            return True
+
+        with self.in_lock:
+            if len(self.in_events) > 0:
+                # we still have unprocessed incoming events.
+                return False
+
+            # there are no pending incoming events, but we want to wait for self.queue_empty_period in case
+            # some clients still send us events.
+            return time.time() - self.last_queue_empty_time >= self.queue_empty_period
+
+    def _can_post_incoming_events(self) -> bool:
+        """Whether an event queued now will be posted. The caller must hold in_lock."""
+        if self._aborted():
+            return False
+        if self.asked_to_stop:
+            # the poster that END_RUN waits for is the last one
+            return self.poster is not None and self.poster.is_alive()
+        return True
+
     def _receive(self, topic: str, request: Shareable, fl_ctx: FLContext) -> Shareable:
         peer_name = request.get_peer_prop(ReservedKey.IDENTITY_NAME, None)
         if not peer_name:
@@ -127,6 +146,9 @@ class FedEventRunner(Widget):
             return make_reply(ReturnCode.BAD_REQUEST_DATA)
 
         with self.in_lock:
+            if not self._can_post_incoming_events():
+                return make_reply(ReturnCode.SERVICE_UNAVAILABLE)
+
             if self.poster is None:
                 # create the poster thread now
                 self.poster = threading.Thread(target=self._post, name="fed_event_poster")
@@ -169,11 +191,14 @@ class FedEventRunner(Widget):
         However, since the system does not guarantee the receiving side of _post is still
         alive, we catch the exception and show warning messages to users if events can not
         be handled by receiving side.
+
+        When the run is aborted, the events still in in_events are dropped.
         """
         sleep_time = self.regular_interval
         while True:
             time.sleep(sleep_time)
-            if self.abort_signal.triggered:
+            if self._aborted():
+                self._drop_queued_events()
                 break
             n = len(self.in_events)
             if n > 0:
@@ -206,6 +231,13 @@ class FedEventRunner(Widget):
                         self.log_warning(fl_ctx, f"event {event_to_post} fired unsuccessfully during END_RUN")
                     else:
                         raise e
+
+    def _drop_queued_events(self):
+        with self.in_lock:
+            num_dropped = len(self.in_events)
+            self.in_events.clear()
+        if num_dropped > 0:
+            self.logger.info(f"run aborted: dropped {num_dropped} fed events that were not posted")
 
 
 class ServerFedEventRunner(FedEventRunner):
