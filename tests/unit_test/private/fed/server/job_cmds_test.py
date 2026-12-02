@@ -38,7 +38,14 @@ from nvflare.apis.fl_constant import (
 )
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.impl.job_def_manager import SimpleJobDefManager
-from nvflare.apis.job_def import JobMetaKey, RunStatus, SubmitRecordKey, SubmitRecordState
+from nvflare.apis.job_def import (
+    USER_SETTABLE_JOB_META_KEYS,
+    JobMetaKey,
+    RunStatus,
+    SubmitRecordKey,
+    SubmitRecordState,
+    is_valid_job_id,
+)
 from nvflare.apis.shareable import Shareable
 from nvflare.apis.storage import StorageException
 from nvflare.apis.streaming import StreamContextKey
@@ -48,11 +55,13 @@ from nvflare.app_common.logging.job_log_receiver import JobLogReceiver
 from nvflare.app_common.logging.log_staging import ClientLogStaging
 from nvflare.app_common.storages.filesystem_storage import FilesystemStorage
 from nvflare.app_common.streamers.log_streamer import KEY_FILE_NAME
+from nvflare.app_opt.flower.defs import Constant as FlowerConstant
 from nvflare.fuel.hci.proto import MetaKey, MetaStatusValue
 from nvflare.fuel.hci.server.authz import PreAuthzReturnCode
 from nvflare.fuel.hci.server.constants import ConnProps
 from nvflare.fuel.sec.admin_audit import AdminContext, audit_context
 from nvflare.fuel.sec.audit import Auditor, AuditService
+from nvflare.job_config.api import FedJob
 from nvflare.lighter.tool_consts import NVFLARE_SUBMITTER_CRT_FILE
 from nvflare.private.admin_defs import MsgHeader, error_reply, ok_reply
 from nvflare.private.fed.resource_stats.measurements import SCHEMA_VERSION, canonical_json_bytes
@@ -65,6 +74,8 @@ from nvflare.private.fed.server.job_cmds import (
 )
 from nvflare.private.fed.server.job_outputs import link_job_outputs
 from nvflare.private.fed.server.message_send import ClientReply
+from nvflare.recipe.spec import Recipe
+from nvflare.recipe.utils import set_recipe_meta
 from tests.resource_stats_report_test_utils import _participant_summary, _resource_summary
 from tests.timing_utils import ObservedLock, ThreadGroup
 
@@ -183,23 +194,12 @@ class _FakeJobMetaValidatorFolderOnly:
 class _FakeJobDefManager:
     def __init__(self):
         self.created_meta = None
-        self.cloned_meta = None
-        self.content = None
 
     def create(self, meta, uploaded_content, fl_ctx):
         self.created_meta = dict(meta)
         result = dict(meta)
         result[JobMetaKey.JOB_ID.value] = "new-job-id"
         return result
-
-    def clone(self, from_jid, meta, fl_ctx):
-        self.cloned_meta = dict(meta)
-        result = dict(meta)
-        result[JobMetaKey.JOB_ID.value] = "cloned-job-id"
-        return result
-
-    def get_content(self, meta, fl_ctx):
-        return self.content
 
 
 class _FakeSubmitTokenJobDefManager:
@@ -536,6 +536,283 @@ def _submitted_job_id(conn):
     assert conn.errors == []
     assert conn.successes
     return conn.successes[-1][1][MetaKey.JOB_ID]
+
+
+_JOB_FOLDER = "job_folder"
+_SUBMITTED_META = {"name": "submitted_job", "deploy_map": {"app": ["server", "site-1", "site-2"]}, "min_clients": 1}
+_FLOWER_SERVER_CONFIG = {
+    "format_version": 2,
+    "workflows": [
+        {
+            "id": "controller",
+            "path": "nvflare.app_opt.flower.controller.FlowerController",
+            "args": {"flower_app_path": "local/custom/approved_app"},
+        }
+    ],
+}
+_TASK_LIFETIME_CLIENT_CONFIG = {"format_version": 3, "execution_lifetime": "task", "executors": []}
+_SET_BY_SUBMITTER = "set-by-submitter"
+# The JobMetaKey members whose submitted value is stored; the server writes every other member itself.
+_SUBMITTABLE_JOB_META_KEYS = {
+    "name",
+    "deploy_map",
+    "min_clients",
+    "mandatory_clients",
+    "resource_spec",
+    "cj_resource_spec",
+    "launcher_spec",
+    "scope",
+    "custom_props",
+    "stats_pool_config",
+    "edge_method",
+}
+_SERVER_OWNED_JOB_META_KEYS = sorted(
+    ({key.value for key in JobMetaKey} - _SUBMITTABLE_JOB_META_KEYS - {JobMetaKey.JOB_FOLDER_NAME.value})
+    | {SubmitRecordKey.SUBMIT_TOKEN.value}
+)
+
+
+def _job_zip(meta, server_config=None, client_config=None, custom_code=False):
+    files = {
+        f"{_JOB_FOLDER}/meta.json": json.dumps(meta),
+        f"{_JOB_FOLDER}/app/config/": "",
+        f"{_JOB_FOLDER}/app/config/config_fed_server.json": json.dumps(
+            server_config or {"format_version": 2, "workflows": []}
+        ),
+        f"{_JOB_FOLDER}/app/config/config_fed_client.json": json.dumps(
+            client_config or {"format_version": 2, "executors": []}
+        ),
+    }
+    if custom_code:
+        files[f"{_JOB_FOLDER}/app/custom/"] = ""
+        files[f"{_JOB_FOLDER}/app/custom/code.py"] = "VALUE = 1\n"
+    return _zip_bytes(files)
+
+
+class _JobStoreEngine:
+    """An engine whose job manager is the real one on a file store, to read back what a command stored."""
+
+    def __init__(self, manager):
+        self.job_def_manager = manager
+        self.submit_event_metas = []
+        self.block_reason = None
+
+    def new_context(self):
+        return FLContext()
+
+    def fire_event(self, event_type, fl_ctx):
+        assert event_type == EventType.SUBMIT_JOB
+        self.submit_event_metas.append(json.loads(json.dumps(fl_ctx.get_prop(FLContextKey.JOB_META))))
+        if self.block_reason:
+            fl_ctx.set_prop(FLContextKey.JOB_BLOCK_REASON, self.block_reason, private=True, sticky=False)
+
+
+@pytest.fixture
+def job_store_engine(tmp_path, monkeypatch):
+    monkeypatch.delenv("NVFL_JOB_STORE_ROOT", raising=False)
+    monkeypatch.setattr(job_cmds_module, "ServerEngine", _JobStoreEngine)
+    manager = SimpleJobDefManager(uri_root=str(tmp_path / "jobs"))
+    storage = FilesystemStorage()
+    monkeypatch.setattr(manager, "_get_job_store", lambda fl_ctx: storage)
+    return _JobStoreEngine(manager)
+
+
+def _submit(engine, meta, study="default", submit_token=None, **job_content):
+    conn = _submit_conn(engine, _job_zip(meta, **job_content), study=study)
+    token_args = ["--submit-token", submit_token] if submit_token else []
+    JobCommandModule().submit_job(conn, ["submit_job", _JOB_FOLDER, *token_args])
+    return conn
+
+
+def _clone(engine, source_job_id, study="default"):
+    conn = _MockConnection(
+        app_ctx=engine,
+        props={
+            JobCommandModule.JOB: engine.job_def_manager.get_job(source_job_id, FLContext()),
+            JobCommandModule.JOB_ID: source_job_id,
+            ConnProps.ACTIVE_STUDY: study,
+            ConnProps.USER_NAME: "cloner",
+            ConnProps.USER_ORG: "cloner-org",
+            ConnProps.USER_ROLE: "cloner-role",
+        },
+    )
+    JobCommandModule().clone_job(conn, ["clone_job", source_job_id])
+    return conn
+
+
+def _stored_job_meta(engine, job_id):
+    return engine.job_def_manager.get_job(job_id, FLContext()).meta
+
+
+def _stored_job_ids(engine):
+    return sorted(job.job_id for job in engine.job_def_manager.get_all_jobs(FLContext()))
+
+
+@pytest.mark.parametrize("submit_token", [None, "retry-1"], ids=["no_token", "token"])
+@pytest.mark.parametrize(
+    "submitted_id", [_SET_BY_SUBMITTER, "7c9e6679-7425-40de-944b-e07fc1f90ae7"], ids=["name", "uuid"]
+)
+def test_submit_generates_job_id(job_store_engine, submitted_id, submit_token):
+    submitted = {**_SUBMITTED_META, JobMetaKey.JOB_ID.value: submitted_id}
+
+    conn = _submit(job_store_engine, submitted, submit_token=submit_token)
+
+    job_id = _submitted_job_id(conn)
+    assert is_valid_job_id(job_id)
+    assert job_id != submitted_id
+    assert _stored_job_ids(job_store_engine) == [job_id]
+    assert _stored_job_meta(job_store_engine, job_id)[JobMetaKey.JOB_ID.value] == job_id
+
+
+@pytest.mark.parametrize("key", _SERVER_OWNED_JOB_META_KEYS)
+def test_submit_ignores_server_owned_meta_keys(job_store_engine, key):
+    conn = _submit(job_store_engine, {**_SUBMITTED_META, key: _SET_BY_SUBMITTER})
+
+    stored = _stored_job_meta(job_store_engine, _submitted_job_id(conn))
+    [event_meta] = job_store_engine.submit_event_metas
+    assert stored.get(key) != _SET_BY_SUBMITTER
+    assert event_meta.get(key) != _SET_BY_SUBMITTER
+
+
+def test_submit_keeps_submitter_and_application_keys(job_store_engine):
+    submitted = {
+        "name": "submitted_job",
+        "deploy_map": {"app": ["server", "site-1", "site-2"]},
+        "min_clients": 2,
+        "mandatory_clients": ["site-1"],
+        "resource_spec": {"site-1": {"num_of_gpus": 1}},
+        "cj_resource_spec": {"site-1": {"num_of_cpus": 1}, "site-2": {}},
+        "launcher_spec": {"site-1": {"docker": {"shm_size": "8g"}}},
+        "scope": "private",
+        "custom_props": {"team": "research"},
+        "stats_pool_config": {"save_pools": ["request_processing"]},
+        "edge_method": "cnn",
+        "agent_id": "agent-1",
+        "owner": {"team": "research"},
+    }
+    assert _SUBMITTABLE_JOB_META_KEYS < set(submitted)
+
+    conn = _submit(
+        job_store_engine,
+        {**submitted, JobMetaKey.JOB_FOLDER_NAME.value: "another_folder"},
+        client_config=_TASK_LIFETIME_CLIENT_CONFIG,
+    )
+
+    stored = _stored_job_meta(job_store_engine, _submitted_job_id(conn))
+    [event_meta] = job_store_engine.submit_event_metas
+    assert {key: stored[key] for key in submitted} == submitted
+    assert {key: event_meta[key] for key in submitted} == submitted
+    assert stored[JobMetaKey.JOB_FOLDER_NAME.value] == _JOB_FOLDER
+
+
+def test_recipe_settable_keys_survive_submit(job_store_engine):
+    recipe = Recipe(FedJob(name=_JOB_FOLDER, min_clients=1))
+    settable = {
+        JobMetaKey.RESOURCE_SPEC: {"site-1": {"num_of_gpus": 1}},
+        JobMetaKey.CJ_RESOURCE_SPEC: {"site-1": {"num_of_cpus": 1}, "site-2": {}},
+        JobMetaKey.JOB_LAUNCHER_SPEC: {"site-1": {"docker": {"shm_size": "8g"}}},
+        JobMetaKey.SCOPE: "private",
+        JobMetaKey.CUSTOM_PROPS: {"team": "research"},
+    }
+    assert set(settable) == USER_SETTABLE_JOB_META_KEYS
+    for key, value in settable.items():
+        set_recipe_meta(recipe, key, value)
+    recipe_meta = recipe._job.job.meta_props
+
+    conn = _submit(job_store_engine, {**_SUBMITTED_META, **recipe_meta}, client_config=_TASK_LIFETIME_CLIENT_CONFIG)
+
+    stored = _stored_job_meta(job_store_engine, _submitted_job_id(conn))
+    assert {key: stored[key] for key in recipe_meta} == {key.value: value for key, value in settable.items()}
+
+
+def test_clone_revalidates_derived_meta(job_store_engine):
+    conn = _submit(job_store_engine, _SUBMITTED_META, server_config=_FLOWER_SERVER_CONFIG, custom_code=True)
+    source_id = _submitted_job_id(conn)
+    derived = {AppValidationKey.BYOC: True, FlowerConstant.FLOWER_PREDEPLOYED: True}
+    source = _stored_job_meta(job_store_engine, source_id)
+    assert {key: source[key] for key in derived} == derived
+    job_store_engine.job_def_manager.update_meta(source_id, {key: False for key in derived}, FLContext())
+
+    cloned = _clone(job_store_engine, source_id)
+
+    clone = _stored_job_meta(job_store_engine, _submitted_job_id(cloned))
+    assert {key: clone.get(key) for key in derived} == derived
+
+
+def test_clone_keeps_submitter_keys(job_store_engine):
+    submitted = {
+        "name": "submitted_job",
+        "deploy_map": {"app": ["server", "site-1", "site-2"]},
+        "min_clients": 2,
+        "mandatory_clients": ["site-1"],
+        "resource_spec": {"site-1": {"num_of_gpus": 1}},
+        "launcher_spec": {"site-1": {"docker": {"shm_size": "8g"}}},
+        "scope": "private",
+        "custom_props": {"team": "research"},
+        "stats_pool_config": {"save_pools": ["request_processing"]},
+        "edge_method": "cnn",
+        "agent_id": "agent-1",
+    }
+    manager = job_store_engine.job_def_manager
+    source_id = _submitted_job_id(_submit(job_store_engine, submitted, study="cancer-research"))
+    run_state = {JobMetaKey.SCHEDULE_COUNT.value: 3, JobMetaKey.JOB_DEPLOY_DETAIL.value: ["server: OK"]}
+    manager.update_meta(source_id, run_state, FLContext())
+    source = _stored_job_meta(job_store_engine, source_id)
+
+    clone_id = _submitted_job_id(_clone(job_store_engine, source_id, study="cancer-research"))
+
+    clone = _stored_job_meta(job_store_engine, clone_id)
+    assert is_valid_job_id(clone_id)
+    assert _stored_job_ids(job_store_engine) == sorted([source_id, clone_id])
+    assert {key: clone.get(key) for key in submitted} == submitted
+    assert not set(run_state) & set(clone)
+    assert clone[JobMetaKey.JOB_ID.value] == clone_id
+    assert clone[JobMetaKey.CLONED_FROM.value] == source_id
+    assert clone[JobMetaKey.STATUS.value] == RunStatus.SUBMITTED.value
+    assert clone[JobMetaKey.STUDY.value] == "cancer-research"
+    assert clone[JobMetaKey.JOB_FOLDER_NAME.value] == _JOB_FOLDER
+    assert clone[JobMetaKey.DATA_STORAGE_FORMAT.value] == source[JobMetaKey.DATA_STORAGE_FORMAT.value]
+    assert clone[JobMetaKey.SUBMITTER_NAME.value] == "cloner"
+    assert clone[JobMetaKey.SUBMITTER_ORG.value] == "cloner-org"
+    assert clone[JobMetaKey.SUBMITTER_ROLE.value] == "cloner-role"
+    assert manager.get_content(clone, FLContext()) == manager.get_content(source, FLContext())
+
+
+def test_clone_fires_submit_gate(job_store_engine):
+    source_id = _submitted_job_id(_submit(job_store_engine, _SUBMITTED_META, study="cancer-research"))
+    [submit_event_meta] = job_store_engine.submit_event_metas
+    job_store_engine.submit_event_metas.clear()
+
+    clone_id = _submitted_job_id(_clone(job_store_engine, source_id))
+
+    assert job_store_engine.submit_event_metas == [submit_event_meta]
+    assert submit_event_meta == {**_SUBMITTED_META, JobMetaKey.STUDY.value: "cancer-research"}
+
+    job_store_engine.block_reason = "this site does not run the job"
+    refused = _clone(job_store_engine, source_id)
+
+    assert refused.errors == [
+        (
+            "this site does not run the job",
+            {MetaKey.STATUS: MetaStatusValue.INVALID_JOB_DEFINITION, MetaKey.INFO: "this site does not run the job"},
+        )
+    ]
+    assert refused.successes == []
+    assert _stored_job_ids(job_store_engine) == sorted([source_id, clone_id])
+
+
+def test_clone_refuses_stored_content_that_is_not_a_valid_job(job_store_engine):
+    manager = job_store_engine.job_def_manager
+    source_id = manager.create(
+        {JobMetaKey.JOB_FOLDER_NAME.value: _JOB_FOLDER}, _job_zip({"name": "no deploy map"}), FLContext()
+    )[JobMetaKey.JOB_ID.value]
+
+    refused = _clone(job_store_engine, source_id)
+
+    assert [meta[MetaKey.STATUS] for _, meta in refused.errors] == [MetaStatusValue.INVALID_JOB_DEFINITION]
+    assert refused.successes == []
+    assert job_store_engine.submit_event_metas == []
+    assert _stored_job_ids(job_store_engine) == [source_id]
 
 
 def test_submit_job_exposes_study_in_submit_event(monkeypatch):
@@ -1112,34 +1389,12 @@ def test_list_job_components_returns_empty_list_for_system_components(monkeypatc
     assert engine.job_def_manager.jid == "job-1"
 
 
-def test_clone_job_preserves_source_study(monkeypatch):
-    monkeypatch.setattr(job_cmds_module, "ServerEngine", object)
-    monkeypatch.setattr(job_cmds_module, "JobDefManagerSpec", object)
+def test_clone_job_preserves_source_study(job_store_engine):
+    source_id = _submitted_job_id(_submit(job_store_engine, _SUBMITTED_META, study="cancer-research"))
 
-    source_job = _FakeListedJob(
-        {
-            JobMetaKey.JOB_ID.value: "source-job",
-            JobMetaKey.JOB_NAME.value: "source",
-            JobMetaKey.STUDY.value: "cancer-research",
-        }
-    )
-    engine = _FakeEngine()
-    conn = _MockConnection(
-        app_ctx=engine,
-        props={
-            JobCommandModule.JOB: source_job,
-            JobCommandModule.JOB_ID: "source-job",
-            ConnProps.ACTIVE_STUDY: "multiple-sclerosis",
-            ConnProps.USER_NAME: "submitter",
-            ConnProps.USER_ORG: "org",
-            ConnProps.USER_ROLE: "role",
-        },
-    )
+    cloned = _clone(job_store_engine, source_id, study="multiple-sclerosis")
 
-    JobCommandModule().clone_job(conn, ["clone_job", "source-job"])
-
-    assert conn.errors == []
-    assert engine.job_def_manager.cloned_meta[JobMetaKey.STUDY.value] == "cancer-research"
+    assert _stored_job_meta(job_store_engine, _submitted_job_id(cloned))[JobMetaKey.STUDY.value] == "cancer-research"
 
 
 def test_clone_job_command_help_is_deprecated():
@@ -1149,33 +1404,14 @@ def test_clone_job_command_help_is_deprecated():
     assert "nvflare job submit -j JOB_FOLDER" in clone_spec.description
 
 
-def test_clone_job_preserves_byoc_flag(monkeypatch):
-    monkeypatch.setattr(job_cmds_module, "ServerEngine", object)
-    monkeypatch.setattr(job_cmds_module, "JobDefManagerSpec", object)
+@pytest.mark.parametrize("custom_code", [True, False])
+def test_clone_job_preserves_byoc_flag(job_store_engine, custom_code):
+    source_id = _submitted_job_id(_submit(job_store_engine, _SUBMITTED_META, custom_code=custom_code))
 
-    source_job = _FakeListedJob(
-        {
-            JobMetaKey.JOB_ID.value: "source-job",
-            JobMetaKey.JOB_NAME.value: "source",
-            AppValidationKey.BYOC: True,
-        }
-    )
-    engine = _FakeEngine()
-    conn = _MockConnection(
-        app_ctx=engine,
-        props={
-            JobCommandModule.JOB: source_job,
-            JobCommandModule.JOB_ID: "source-job",
-            ConnProps.USER_NAME: "submitter",
-            ConnProps.USER_ORG: "org",
-            ConnProps.USER_ROLE: "role",
-        },
-    )
+    cloned = _clone(job_store_engine, source_id)
 
-    JobCommandModule().clone_job(conn, ["clone_job", "source-job"])
-
-    assert conn.errors == []
-    assert engine.job_def_manager.cloned_meta[AppValidationKey.BYOC] is True
+    clone = _stored_job_meta(job_store_engine, _submitted_job_id(cloned))
+    assert clone.get(AppValidationKey.BYOC, False) is custom_code
 
 
 def test_list_jobs_filters_legacy_jobs_into_default_study(monkeypatch):
@@ -2629,30 +2865,6 @@ def test_full_download_sends_both_archives_into_the_workspace_folder(monkeypatch
     # both stored archives are linked, with no work before the reply
     assert prepared["outputs.zip"].resolve() == (store / "outputs").resolve()
     assert reply_meta == {MetaKey.UNZIP_INTO: {"outputs.zip": "workspace"}}
-
-
-def test_submit_job_drops_a_submitted_outputs_stored_record(monkeypatch):
-    monkeypatch.setattr(job_cmds_module, "JobDefManagerSpec", object)
-    monkeypatch.setattr(
-        job_cmds_module,
-        "JobMetaValidator",
-        lambda: _FakeJobMetaValidatorWithMeta({JobMetaKey.JOB_OUTPUTS_STORED.value: True}),
-    )
-    engine = _FakeEngine()
-    conn = _MockConnection(
-        app_ctx=engine,
-        props={
-            ConnProps.FILE_LOCATION: "job.zip",
-            ConnProps.USER_NAME: "submitter",
-            ConnProps.USER_ORG: "org",
-            ConnProps.USER_ROLE: "role",
-        },
-    )
-
-    JobCommandModule().submit_job(conn, ["submit_job", "job_folder"])
-
-    assert conn.errors == []
-    assert JobMetaKey.JOB_OUTPUTS_STORED.value not in engine.job_def_manager.created_meta
 
 
 def test_get_job_log_returns_server_log(monkeypatch, tmp_path):

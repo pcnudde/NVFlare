@@ -22,6 +22,7 @@ from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import FLContextKey, MachineStatus, ProcessType, ReservedKey, SystemComponents
 from nvflare.apis.fl_context import FLContext, FLContextManager
+from nvflare.apis.job_def import is_valid_job_id
 from nvflare.apis.shareable import Shareable
 from nvflare.apis.streaming import ConsumerFactory, ObjectProducer, StreamableEngine, StreamContext
 from nvflare.apis.utils.fl_context_utils import gen_new_peer_ctx
@@ -474,6 +475,9 @@ class ClientEngine(ClientEngineInternalSpec, StreamableEngine):
         return "Restart the client..."
 
     def deploy_app(self, app_name: str, job_id: str, job_meta: dict, client_name: str, app_data) -> str:
+        if not is_valid_job_id(job_id):
+            return f"{ERROR_MSG_PREFIX}: invalid job id"
+
         workspace = Workspace(root_dir=self.args.workspace, site_name=client_name)
         app_deployer = self.get_component(SystemComponents.APP_DEPLOYER)
         if not app_deployer:

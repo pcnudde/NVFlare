@@ -936,7 +936,7 @@ def cmd_job_abort(cmd_args):
 
 def cmd_job_clone(cmd_args):
     from nvflare.apis.fl_constant import JOB_CLONE_DEPRECATION_MESSAGE
-    from nvflare.fuel.flare_api.api_spec import AuthenticationError, JobNotFound, NoConnection
+    from nvflare.fuel.flare_api.api_spec import AuthenticationError, InvalidJobDefinition, JobNotFound, NoConnection
     from nvflare.fuel.utils.deprecated import warn_deprecated
     from nvflare.tool.cli_output import output_error, output_ok
     from nvflare.tool.cli_schema import handle_schema_flag
@@ -962,6 +962,9 @@ def cmd_job_clone(cmd_args):
             detail=f"searched study '{study}'",
             hint=_job_not_found_hint(study),
         )
+        return
+    except InvalidJobDefinition as e:
+        output_error("JOB_INVALID", exit_code=1, detail=str(e))
         return
     except AuthenticationError:
         raise

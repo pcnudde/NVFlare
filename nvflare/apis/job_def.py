@@ -113,6 +113,23 @@ USER_SETTABLE_JOB_META_KEYS = frozenset(
     }
 )
 
+# JobMetaKey members a submitted job definition may set. Every other member is server-owned: the server alone
+# writes it, so it is not accepted from a submitted job, and that includes a member added later. Keys that
+# are not JobMetaKey members are defined by the application and pass as submitted.
+SUBMITTED_JOB_META_KEYS = frozenset(
+    USER_SETTABLE_JOB_META_KEYS
+    | {
+        JobMetaKey.JOB_NAME,
+        JobMetaKey.DEPLOY_MAP,
+        JobMetaKey.MIN_CLIENTS,
+        JobMetaKey.MANDATORY_CLIENTS,
+        JobMetaKey.STATS_POOL_CONFIG,
+        JobMetaKey.EDGE_METHOD,
+        # read from the validated meta by the simulator; the server sets it from the uploaded folder
+        JobMetaKey.JOB_FOLDER_NAME,
+    }
+)
+
 # download_job command property asking the server for only the job's outputs
 OUTPUTS_ONLY_PROP = "outputs_only"
 
@@ -141,6 +158,26 @@ class SubmitRecordKey(str, Enum):
 
     def __repr__(self):
         return self.value
+
+
+_SERVER_OWNED_JOB_META_KEYS = frozenset(
+    {key.value for key in JobMetaKey if key not in SUBMITTED_JOB_META_KEYS} | {SubmitRecordKey.SUBMIT_TOKEN.value}
+)
+
+
+def sanitize_submitted_job_meta(meta: dict) -> list[str]:
+    """Removes the server-owned keys from the meta of a submitted job definition, in place.
+
+    Args:
+        meta: the meta as the submitter wrote it
+
+    Returns:
+        the names of the removed keys, sorted
+    """
+    removed = sorted(key for key in meta if key in _SERVER_OWNED_JOB_META_KEYS)
+    for key in removed:
+        del meta[key]
+    return removed
 
 
 class TopDir:

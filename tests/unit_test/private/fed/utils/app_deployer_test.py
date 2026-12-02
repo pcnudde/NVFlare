@@ -15,6 +15,7 @@
 import io
 import json
 import os
+from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -33,6 +34,8 @@ from nvflare.private.fed.utils.app_deployer import AppDeployer
 from nvflare.private.fed.utils.fed_utils import authorize_build_component
 from nvflare.private.json_configer import ConfigContext
 from nvflare.security.security import EmptyAuthorizer, FLAuthorizer
+
+JOB_ID = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
 
 
 def _make_workspace(root_dir: str, site_name: str = "site-1") -> Workspace:
@@ -83,6 +86,10 @@ def _byoc_authorizer(byoc_permission: str):
     )
 
 
+def _files_under(root) -> dict:
+    return {str(path.relative_to(root)): path.read_bytes() for path in Path(root).rglob("*") if path.is_file()}
+
+
 def test_deploy_rejects_traversing_job_id_before_touching_outside_path(tmp_path):
     workspace = _make_workspace(str(tmp_path / "workspace"))
     outside = tmp_path / "outside"
@@ -90,17 +97,36 @@ def test_deploy_rejects_traversing_job_id_before_touching_outside_path(tmp_path)
     marker = outside / "marker.txt"
     marker.write_text("keep")
 
-    with pytest.raises(Exception, match="invalid job_id"):
-        AppDeployer().deploy(
-            workspace=workspace,
-            job_id="good/../../outside",
-            job_meta={},
-            app_name="app",
-            app_data=b"not-needed",
-            fl_ctx=None,
-        )
+    err = AppDeployer().deploy(
+        workspace=workspace,
+        job_id="good/../../outside",
+        job_meta={},
+        app_name="app",
+        app_data=b"not-needed",
+        fl_ctx=None,
+    )
 
+    assert err == "invalid job id"
     assert marker.read_text() == "keep"
+
+
+@pytest.mark.parametrize("job_id", ["job-1", "simulate_job", JOB_ID.upper(), None])
+def test_deploy_requires_uuid_job_id(tmp_path, job_id):
+    workspace = _make_workspace(str(tmp_path / "workspace"))
+    if job_id:
+        (tmp_path / "workspace" / job_id).mkdir()
+        (tmp_path / "workspace" / job_id / "fl_app.txt").write_text("app")
+    files_before = _files_under(workspace.get_root_dir())
+
+    with (
+        patch("nvflare.private.fed.utils.app_deployer.PrivacyService.is_scope_allowed", return_value=True),
+        patch("nvflare.private.fed.utils.app_deployer.AppAuthzService.validate_app", return_value=("", {})),
+        patch("nvflare.private.fed.utils.app_deployer.AppAuthzService.authorize_app_info", return_value=(True, "")),
+    ):
+        err = AppDeployer().deploy(workspace, job_id, {}, "app", _make_app_zip(), None)
+
+    assert err == "invalid job id"
+    assert _files_under(workspace.get_root_dir()) == files_before
 
 
 def test_deploy_strips_server_supplied_byoc_without_local_byoc_app(tmp_path):
@@ -115,7 +141,7 @@ def test_deploy_strips_server_supplied_byoc_without_local_byoc_app(tmp_path):
             ):
                 err = AppDeployer().deploy(
                     workspace=workspace,
-                    job_id="job-1",
+                    job_id=JOB_ID,
                     job_meta=job_meta,
                     app_name="app",
                     app_data=_make_app_zip(),
@@ -123,7 +149,7 @@ def test_deploy_strips_server_supplied_byoc_without_local_byoc_app(tmp_path):
                 )
 
     assert err is None
-    with open(workspace.get_job_meta_path("job-1")) as f:
+    with open(workspace.get_job_meta_path(JOB_ID)) as f:
         local_meta = json.load(f)
     assert local_meta.get(AppValidationKey.BYOC, False) is False
 
@@ -132,7 +158,7 @@ def test_deploy_strips_server_supplied_byoc_without_local_byoc_app(tmp_path):
         json.dump({"class_allow_list": []}, f)
     fl_ctx = FLContext()
     fl_ctx.set_prop(FLContextKey.WORKSPACE_OBJECT, workspace, sticky=False, private=True)
-    fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, "job-1", sticky=False, private=False)
+    fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, JOB_ID, sticky=False, private=False)
 
     build_err = authorize_build_component(
         {"path": "subprocess.Popen", "args": {}},
@@ -154,7 +180,7 @@ def test_deploy_detects_custom_dir_as_local_byoc_for_allow_list(tmp_path):
         with patch("nvflare.private.fed.utils.app_deployer.PrivacyService.is_scope_allowed", return_value=True):
             err = AppDeployer().deploy(
                 workspace=workspace,
-                job_id="job-1",
+                job_id=JOB_ID,
                 job_meta={AppValidationKey.BYOC: False},
                 app_name="app",
                 app_data=_make_app_zip(include_custom=True),
@@ -164,7 +190,7 @@ def test_deploy_detects_custom_dir_as_local_byoc_for_allow_list(tmp_path):
         AppAuthzService.initialize(None)
 
     assert err is None
-    with open(workspace.get_job_meta_path("job-1")) as f:
+    with open(workspace.get_job_meta_path(JOB_ID)) as f:
         local_meta = json.load(f)
     assert local_meta[AppValidationKey.BYOC] is True
 
@@ -173,7 +199,7 @@ def test_deploy_detects_custom_dir_as_local_byoc_for_allow_list(tmp_path):
         json.dump({"class_allow_list": []}, f)
     fl_ctx = FLContext()
     fl_ctx.set_prop(FLContextKey.WORKSPACE_OBJECT, workspace, sticky=False, private=True)
-    fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, "job-1", sticky=False, private=False)
+    fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, JOB_ID, sticky=False, private=False)
 
     assert (
         authorize_build_component(
@@ -210,10 +236,10 @@ def test_deploy_requires_byoc_for_job_selected_launcher_content(tmp_path, monkey
     job_meta.update(_launcher_meta(mode, source, {field: "attacker.example/value"}))
 
     with patch("nvflare.private.fed.utils.app_deployer.PrivacyService.is_scope_allowed", return_value=True):
-        err = AppDeployer().deploy(workspace, "job-1", job_meta, "app", _make_app_zip(), None)
+        err = AppDeployer().deploy(workspace, JOB_ID, job_meta, "app", _make_app_zip(), None)
 
     assert err == "BYOC not permitted"
-    assert not os.path.exists(workspace.get_run_dir("job-1"))
+    assert not os.path.exists(workspace.get_run_dir(JOB_ID))
 
 
 @pytest.mark.parametrize("source", ["default", "site"])
@@ -226,10 +252,10 @@ def test_deploy_allows_entrypoint_after_local_byoc_authorization(tmp_path, monke
     job_meta.update(_launcher_meta("docker", source, {"entrypoint": "/bin/sh"}))
 
     with patch("nvflare.private.fed.utils.app_deployer.PrivacyService.is_scope_allowed", return_value=True):
-        err = AppDeployer().deploy(workspace, "job-1", job_meta, "app", _make_app_zip(), None)
+        err = AppDeployer().deploy(workspace, JOB_ID, job_meta, "app", _make_app_zip(), None)
 
     assert err is None
-    with open(workspace.get_job_meta_path("job-1")) as f:
+    with open(workspace.get_job_meta_path(JOB_ID)) as f:
         local_meta = json.load(f)
     assert local_meta[AppValidationKey.BYOC] is True
 
@@ -243,7 +269,7 @@ def test_deploy_requires_byoc_for_entrypoint_even_if_study_image_lacks_the_execu
     job_meta.update(_launcher_meta("docker", "default", {"entrypoint": "/executable/not/present"}))
 
     with patch("nvflare.private.fed.utils.app_deployer.PrivacyService.is_scope_allowed", return_value=True):
-        err = AppDeployer().deploy(workspace, "job-1", job_meta, "app", _make_app_zip(), None)
+        err = AppDeployer().deploy(workspace, JOB_ID, job_meta, "app", _make_app_zip(), None)
 
     assert err == "BYOC not permitted"
 
@@ -268,13 +294,13 @@ def test_deploy_authorizes_additional_node_command_as_byoc(
     )
 
     with patch("nvflare.private.fed.utils.app_deployer.PrivacyService.is_scope_allowed", return_value=True):
-        err = AppDeployer().deploy(workspace, "job-1", job_meta, "app", _make_app_zip(), None)
+        err = AppDeployer().deploy(workspace, JOB_ID, job_meta, "app", _make_app_zip(), None)
 
     assert err == expected_err
     if expected_err:
-        assert not os.path.exists(workspace.get_run_dir("job-1"))
+        assert not os.path.exists(workspace.get_run_dir(JOB_ID))
     else:
-        with open(workspace.get_job_meta_path("job-1")) as f:
+        with open(workspace.get_job_meta_path(JOB_ID)) as f:
             local_meta = json.load(f)
         assert local_meta[AppValidationKey.BYOC] is True
 
@@ -316,16 +342,14 @@ def test_deploy_signed_app_authorizes_with_signer_role(tmp_path, metadata_role, 
     ):
         err = AppDeployer().deploy(
             workspace=workspace,
-            job_id="job-1",
+            job_id=JOB_ID,
             job_meta=_job_meta(submitter_role=metadata_role),
             app_name="app",
             app_data=b"not-needed",
             fl_ctx=None,
         )
 
-    mock_verify.assert_called_once_with(
-        workspace.get_app_dir("job-1"), workspace.get_file_path_in_startup("rootCA.pem")
-    )
+    mock_verify.assert_called_once_with(workspace.get_app_dir(JOB_ID), workspace.get_file_path_in_startup("rootCA.pem"))
     assert err == expected_err
     assert mock_authz.call_args.kwargs["submitter_role"] == signer_role
 
@@ -348,7 +372,7 @@ def test_deploy_signed_app_reports_missing_signer_identity(tmp_path):
     ):
         err = AppDeployer().deploy(
             workspace=workspace,
-            job_id="job-1",
+            job_id=JOB_ID,
             job_meta=_job_meta(submitter_role="lead"),
             app_name="app",
             app_data=b"not-needed",
@@ -372,7 +396,7 @@ def test_deploy_unsigned_app_uses_metadata_submitter(tmp_path):
     ):
         err = AppDeployer().deploy(
             workspace=workspace,
-            job_id="job-1",
+            job_id=JOB_ID,
             job_meta=_job_meta(submitter_role="member"),
             app_name="app",
             app_data=b"not-needed",

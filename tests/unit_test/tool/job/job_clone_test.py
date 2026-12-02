@@ -13,12 +13,15 @@
 # limitations under the License.
 
 import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
 from nvflare.apis.fl_constant import JOB_CLONE_DEPRECATION_MESSAGE
 from nvflare.fuel.flare_api.api_spec import AuthenticationError, JobNotFound
+from nvflare.fuel.flare_api.flare_api import Session
+from nvflare.fuel.hci.client.api_status import APIStatus
+from nvflare.fuel.hci.proto import MetaStatusValue
 from nvflare.fuel.utils.deprecated import _WARNED_DEPRECATION_MESSAGES
 from nvflare.tool import cli_output
 
@@ -80,6 +83,32 @@ class TestJobClone:
         assert envelope["error_code"] == "JOB_NOT_FOUND"
         assert "searched study 'default'" in envelope["message"]
         assert "nvflare job list --study <study_name>" in envelope["hint"]
+
+    def test_clone_refused_by_server_exits_1(self, capsys):
+        """job clone that the server refuses is reported like a refused job submit, with the server's reason.
+
+        The session is real, so the server reply goes through its reply-to-exception mapping; only the
+        transport is a mock.
+        """
+        from nvflare.tool.job.job_cli import cmd_job_clone
+
+        reason = "site 'site-9' is not enrolled in study 'default'"
+        sess = Session.__new__(Session)
+        sess.api = Mock(closed=False)
+        sess.api.do_command.return_value = {
+            "status": APIStatus.SUCCESS,
+            "meta": {"status": MetaStatusValue.INVALID_JOB_DEFINITION, "info": reason},
+        }
+
+        with patch("nvflare.tool.job.job_cli._get_session", return_value=sess):
+            with pytest.raises(SystemExit) as exc_info:
+                cmd_job_clone(self._make_args())
+        assert exc_info.value.code == 1
+        envelope = json.loads(capsys.readouterr().out)
+        assert envelope["error_code"] == "JOB_INVALID"
+        assert envelope["exit_code"] == 1
+        assert reason in envelope["message"]
+        sess.api.do_command.assert_called_once_with("clone_job abc123", props=None)
 
     def test_clone_authentication_error_propagates(self):
         from nvflare.tool.job.job_cli import cmd_job_clone

@@ -30,6 +30,7 @@ from nvflare.apis.job_def import (
     SubmitRecordKey,
     SubmitRecordState,
     is_terminal_job_status,
+    is_valid_job_id,
     job_from_meta,
     new_job_id,
 )
@@ -128,11 +129,15 @@ class _ScheduleJobFilter(_JobFilter):
     def __init__(self, tag_scheduled: Callable[[JobInfo], None]):
         self.tag_scheduled = tag_scheduled
         self.result = []
+        self.invalid_job_ids = []  # store names of the submitted jobs that are not stored under a valid job id
 
     def filter_job(self, info: JobInfo):
         status = info.meta.get(JobMetaKey.STATUS.value)
         if status == RunStatus.SUBMITTED.value:
-            self.result.append(job_from_meta(info.meta))
+            if is_valid_job_id(info.job_id) and info.meta.get(JobMetaKey.JOB_ID.value) == info.job_id:
+                self.result.append(job_from_meta(info.meta))
+            else:
+                self.invalid_job_ids.append(info.job_id)
         elif status:
             # skip this job in all future calls (so the meta file of this job won't be read)
             self.tag_scheduled(info)
@@ -164,6 +169,7 @@ class SimpleJobDefManager(JobDefManagerSpec):
         self._meta_lock = threading.Lock()
         self._deleting = set()  # ids of the jobs whose stored object is being removed; guarded by _meta_lock
         self._unreadable_jobs = set()
+        self._jobs_with_invalid_id = set()
 
     def _get_job_store(self, fl_ctx):
         engine = fl_ctx.get_engine()
@@ -329,50 +335,50 @@ class SimpleJobDefManager(JobDefManagerSpec):
             SubmitRecordKey.SUBMIT_TIME.value: datetime.datetime.now().astimezone().isoformat(),
         }
 
-    def create(self, meta: dict, uploaded_content: Union[str, bytes], fl_ctx: FLContext) -> Dict[str, Any]:
+    @staticmethod
+    def _init_new_job_meta(meta: dict) -> str:
+        """Completes the meta of a job that is about to be stored as a newly submitted job.
+
+        The job id is the one the caller put into the meta, which must be a valid job id, or a new one.
+
+        Returns: the job id
+        """
         meta.pop(SubmitRecordKey.SUBMIT_TOKEN.value, None)
-        # validate meta to make sure it has:
-        jid = meta.get(JobMetaKey.JOB_ID.value, None)
+        jid = meta.get(JobMetaKey.JOB_ID.value)
         if not jid:
             jid = new_job_id()
             meta[JobMetaKey.JOB_ID.value] = jid
-        else:
-            check_job_id(jid)
+        elif not is_valid_job_id(jid):
+            raise ValueError("invalid job id: a job id is a UUID version 4 in its lower-case form")
 
         now = time.time()
         meta[JobMetaKey.SUBMIT_TIME.value] = now
         meta[JobMetaKey.SUBMIT_TIME_ISO.value] = datetime.datetime.fromtimestamp(now).astimezone().isoformat()
         meta[JobMetaKey.START_TIME.value] = ""
         meta[JobMetaKey.DURATION.value] = "N/A"
-        meta[JobMetaKey.DATA_STORAGE_FORMAT.value] = 2
         meta[JobMetaKey.STATUS.value] = RunStatus.SUBMITTED.value
+        return jid
 
-        # write it to the store
+    def create(self, meta: dict, uploaded_content: Union[str, bytes], fl_ctx: FLContext) -> Dict[str, Any]:
+        jid = self._init_new_job_meta(meta)
+        meta[JobMetaKey.DATA_STORAGE_FORMAT.value] = 2
+
         store = self._get_job_store(fl_ctx)
         store.create_object(self.job_uri(jid), uploaded_content, meta, overwrite_existing=False)
         return meta
 
     def clone(self, from_jid: str, meta: dict, fl_ctx: FLContext) -> Dict[str, Any]:
-        check_job_id(from_jid)
-        jid = meta.get(JobMetaKey.JOB_ID.value, None)
-        if not jid:
-            jid = new_job_id()
-            meta[JobMetaKey.JOB_ID.value] = jid
-        else:
-            check_job_id(jid)
-
-        now = time.time()
-        meta[JobMetaKey.SUBMIT_TIME.value] = now
-        meta[JobMetaKey.SUBMIT_TIME_ISO.value] = datetime.datetime.fromtimestamp(now).astimezone().isoformat()
-        meta[JobMetaKey.START_TIME.value] = ""
-        meta[JobMetaKey.DURATION.value] = "N/A"
-        meta[JobMetaKey.STATUS.value] = RunStatus.SUBMITTED.value
-
-        # write it to the store
+        jid = self._init_new_job_meta(meta)
         store = self._get_job_store(fl_ctx)
-        store.clone_object(
-            from_uri=self.job_uri(from_jid), to_uri=self.job_uri(jid), meta=meta, overwrite_existing=False
-        )
+        from_uri = self.job_uri(from_jid)
+
+        # the content is copied as it is stored, so the clone has the storage format of its source
+        source_meta = store.get_meta(from_uri) or {}
+        meta.pop(JobMetaKey.DATA_STORAGE_FORMAT.value, None)
+        if JobMetaKey.DATA_STORAGE_FORMAT.value in source_meta:
+            meta[JobMetaKey.DATA_STORAGE_FORMAT.value] = source_meta[JobMetaKey.DATA_STORAGE_FORMAT.value]
+
+        store.clone_object(from_uri=from_uri, to_uri=self.job_uri(jid), meta=meta, overwrite_existing=False)
         return meta
 
     def delete(self, jid: str, fl_ctx: FLContext, unless_status: Collection[RunStatus] = ()) -> bool:
@@ -605,7 +611,27 @@ class SimpleJobDefManager(JobDefManagerSpec):
         store = self._get_job_store(fl_ctx)
         job_filter = _ScheduleJobFilter(lambda info: self._tag_scheduled(store, info))
         self._scan(job_filter, fl_ctx, skip_tag=_OBJ_TAG_SCHEDULED)
+        for jid in job_filter.invalid_job_ids:
+            self._end_job_with_invalid_id(jid, fl_ctx)
         return job_filter.result
+
+    def _end_job_with_invalid_id(self, jid: str, fl_ctx: FLContext):
+        """Ends a submitted job that no scheduler gets to see because it is not stored under a valid job id."""
+        now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        problem = "it is not stored under a valid job id"
+        try:
+            self.transition_status(
+                jid,
+                RunStatus.SUBMITTED,
+                RunStatus.FINISHED_CANT_SCHEDULE,
+                fl_ctx,
+                extra_meta={JobMetaKey.SCHEDULE_HISTORY.value: [f"{now}: invalid job id"]},
+            )
+        except Exception as e:
+            problem = f"{problem}, and its status cannot be updated: {secure_format_exception(e)}"
+        if jid not in self._jobs_with_invalid_id:
+            self._jobs_with_invalid_id.add(jid)
+            self.log_warning(fl_ctx, f"job {jid} is not scheduled: {problem}", fire_event=False)
 
     def _tag_scheduled(self, store: StorageSpec, info: JobInfo):
         with self._meta_lock:

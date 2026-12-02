@@ -48,6 +48,8 @@ from nvflare.private.fed.utils.job_cert_utils import (
 # Helpers
 # ---------------------------------------------------------------------------
 
+JOB_ID = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+
 
 def _ok_reply():
     """Simulate a successful deployment ACK."""
@@ -63,7 +65,7 @@ def _error_reply(body="deploy failed"):
     return msg
 
 
-def _build_fl_ctx(token_to_reply: dict, job_id="job-1", min_sites=None, required_sites=None):
+def _build_fl_ctx(token_to_reply: dict, job_id=JOB_ID, min_sites=None, required_sites=None):
     """Build a minimal fl_ctx / engine mock for _deploy_job().
 
     Args:
@@ -194,15 +196,15 @@ def test_secure_deploy_issues_server_and_client_job_credentials(tmp_path):
         deployer_cls.return_value.deploy.return_value = ""
         job_id, failed_clients = runner._deploy_job(job, sites, fl_ctx)
 
-    assert (job_id, failed_clients) == ("job-1", [])
+    assert (job_id, failed_clients) == (JOB_ID, [])
     assert "server: OK" in props[FLContextKey.JOB_DEPLOY_DETAIL]
 
-    run_dir = Workspace(root_dir=str(tmp_path), site_name=SiteType.SERVER).get_run_dir("job-1")
+    run_dir = Workspace(root_dir=str(tmp_path), site_name=SiteType.SERVER).get_run_dir(JOB_ID)
     sj_cert_pem, sj_key_pem = read_job_cert(run_dir)
     sj_cert = x509.load_pem_x509_certificate(sj_cert_pem)
     assert _common_name(sj_cert) == "server-cn"
-    assert get_cert_job_id(sj_cert) == "job-1"
-    assert cert_uri_values(sj_cert, CELL_URI_KIND) == job_cell_scopes(SiteType.SERVER, "job-1")
+    assert get_cert_job_id(sj_cert) == JOB_ID
+    assert cert_uri_values(sj_cert, CELL_URI_KIND) == job_cell_scopes(SiteType.SERVER, JOB_ID)
     assert sj_cert_pem.count(b"BEGIN CERTIFICATE") == 2  # leaf + job CA, chains to the root
     assert oct(os.stat(job_cert_paths(run_dir)[1]).st_mode & 0o777) == "0o600"
     assert serialization.load_pem_private_key(sj_key_pem, None).public_key() == sj_cert.public_key()
@@ -211,12 +213,43 @@ def test_secure_deploy_issues_server_and_client_job_credentials(tmp_path):
     cj_cert_pem, cj_key_pem = unpack_job_cert_header(deploy_request.get_header(RequestHeader.JOB_CERT))
     cj_cert = x509.load_pem_x509_certificate(cj_cert_pem)
     assert _common_name(cj_cert) == "site-1"
-    assert get_cert_job_id(cj_cert) == "job-1"
-    assert cert_uri_values(cj_cert, CELL_URI_KIND) == job_cell_scopes("site-1", "job-1")
+    assert get_cert_job_id(cj_cert) == JOB_ID
+    assert cert_uri_values(cj_cert, CELL_URI_KIND) == job_cell_scopes("site-1", JOB_ID)
     assert cj_cert.issuer == x509.load_pem_x509_certificate((startup / ProvFileName.JOB_CA_CERT).read_bytes()).subject
     assert cj_cert.public_key() != sj_cert.public_key()
     assert serialization.load_pem_private_key(cj_key_pem, None).public_key() == cj_cert.public_key()
     engine.server.admin_server.send_requests_and_get_reply_dict.assert_called_once()
+
+
+@pytest.mark.parametrize("job_id", ["job-1", "simulate_job", JOB_ID.upper()])
+def test_server_deploy_requires_uuid_job_id(tmp_path, job_id):
+    for folder in ("startup", "local", job_id):
+        (tmp_path / folder).mkdir()
+    (tmp_path / job_id / "fl_app.txt").write_text("app")
+    runner, fl_ctx, engine, job, sites = _build_fl_ctx({"tok-1": _ok_reply()}, job_id=job_id)
+    runner.workspace_root = str(tmp_path)
+    job.get_deployment.return_value = {"app": [SiteType.SERVER, "site-1"]}
+    props = {}
+    fl_ctx.get_prop.side_effect = lambda key, default=None: props.get(key, default)
+    fl_ctx.set_prop.side_effect = lambda key, val, **kw: props.__setitem__(key, val)
+
+    with (
+        patch("nvflare.private.fed.utils.app_deployer.PrivacyService.is_scope_allowed", return_value=True),
+        patch("nvflare.private.fed.utils.app_deployer.unzip_all_from_bytes"),
+        patch("nvflare.private.fed.utils.app_deployer.AppAuthzService.validate_app", return_value=("", {})),
+        patch("nvflare.private.fed.utils.app_deployer.AppAuthzService.authorize_app_info", return_value=(True, "")),
+        patch("nvflare.private.fed.server.job_runner.require_signed_jobs", return_value=False),
+        patch.object(runner, "_make_deploy_message", return_value=MagicMock()),
+        pytest.raises(RuntimeError, match="invalid job id"),
+    ):
+        runner._deploy_job(job, sites, fl_ctx)
+
+    assert props[FLContextKey.JOB_DEPLOY_DETAIL] == ["server: invalid job id"]
+    assert [str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*") if path.is_file()] == [
+        os.path.join(job_id, "fl_app.txt")
+    ]
+    assert (tmp_path / job_id / "fl_app.txt").read_text() == "app"
+    engine.server.admin_server.send_requests_and_get_reply_dict.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -323,7 +356,7 @@ class TestDeployJobMinSites:
         job_id, failed = _run_deploy(runner, job, sites, fl_ctx)
 
         assert "site-2" in failed
-        assert job_id == "job-1"
+        assert job_id == JOB_ID
 
     def test_timeout_aborts_when_below_min_sites(self):
         """All clients time out; min_sites=2 → 0 ok < 2 → RuntimeError."""
@@ -396,7 +429,7 @@ class TestDeployAndStartIntegration:
         fl_ctx.get_prop.return_value = deploy_detail
 
         job = MagicMock(spec=Job)
-        job.job_id = "job-e2e"
+        job.job_id = JOB_ID
         job.meta = {}
         job.min_sites = 1
         job.required_sites = []

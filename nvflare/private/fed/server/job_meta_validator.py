@@ -22,9 +22,9 @@ from zipfile import ZipFile
 
 from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.fl_constant import JobConstants
-from nvflare.apis.job_def import ALL_SITES, SERVER_SITE_NAME, JobMetaKey
+from nvflare.apis.job_def import ALL_SITES, SERVER_SITE_NAME, JobMetaKey, sanitize_submitted_job_meta
 from nvflare.apis.job_meta_validator_spec import JobMetaValidatorSpec
-from nvflare.apis.utils.format_check import check_job_app_name, check_job_id
+from nvflare.apis.utils.format_check import check_job_app_name
 from nvflare.app_opt.flower.defs import Constant as FlowerConstant
 from nvflare.fuel.utils.config_service import ConfigService
 from nvflare.job_config.task_execution import get_client_execution_lifetime
@@ -99,10 +99,10 @@ class JobMetaValidator(JobMetaValidatorSpec):
             if meta_file in zf.namelist():
                 meta = json.loads(zf.read(meta_file).decode())
                 break
-        if meta:
-            job_id = meta.get(JobMetaKey.JOB_ID.value)
-            if job_id:
-                check_job_id(job_id)
+        if isinstance(meta, dict):
+            ignored_keys = sanitize_submitted_job_meta(meta)
+            if ignored_keys:
+                logger.info(f"ignoring server-owned job meta keys of a submitted job: {ignored_keys}")
         return meta
 
     @staticmethod
@@ -260,6 +260,8 @@ class JobMetaValidator(JobMetaValidatorSpec):
 
             if next(iter(clients)) != ALL_SITES and len(clients) < min_clients:
                 raise ValueError(f"min {min_clients} clients required for job {job_name}, found {len(clients)}.")
+
+            meta[JobMetaKey.MIN_CLIENTS.value] = min_clients
 
     @staticmethod
     def _validate_mandatory_clients(job_name: str, meta: dict, clients: set) -> None:

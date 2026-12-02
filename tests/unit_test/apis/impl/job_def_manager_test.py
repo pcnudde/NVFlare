@@ -27,9 +27,10 @@ import pytest
 
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.impl.job_def_manager import SimpleJobDefManager
-from nvflare.apis.job_def import JobMetaKey, RunStatus, job_from_meta, new_job_id
+from nvflare.apis.job_def import JobDataKey, JobMetaKey, RunStatus, is_valid_job_id, job_from_meta, new_job_id
 from nvflare.apis.storage import META, OUTPUTS, WORKSPACE, StorageException, StorageSpec
 from nvflare.app_common.storages.filesystem_storage import FilesystemStorage
+from nvflare.fuel.utils import fobs
 from nvflare.fuel.utils.zip_utils import zip_directory_to_bytes
 from nvflare.private.fed.server.job_meta_validator import JobMetaValidator
 from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup, wait_for
@@ -37,7 +38,9 @@ from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup, wait_for
 # Watchdog for a manager that never releases its lock; no test comes near it.
 pytestmark = pytest.mark.timeout(60)
 
+JOB_ID = JobMetaKey.JOB_ID.value
 STATUS = JobMetaKey.STATUS.value
+STORAGE_FORMAT = JobMetaKey.DATA_STORAGE_FORMAT.value
 START_TIME = JobMetaKey.START_TIME.value
 DURATION = JobMetaKey.DURATION.value
 SCHEDULE_COUNT = JobMetaKey.SCHEDULE_COUNT.value
@@ -258,6 +261,19 @@ class _StorageWithoutPresenceCheck(FilesystemStorage):
 
     def object_exists(self, uri: str) -> bool:
         return StorageSpec.object_exists(self, uri)
+
+
+class _StorageRefusingMetaUpdates(FilesystemStorage):
+    """Fails every meta update of the jobs named in ``refused_uris``."""
+
+    def __init__(self):
+        super().__init__()
+        self.refused_uris = set()
+
+    def update_meta(self, uri: str, meta: dict, replace: bool):
+        if uri in self.refused_uris:
+            raise StorageException(f"cannot update the meta of {uri}")
+        return super().update_meta(uri, meta, replace)
 
 
 def _manager_on(storage, tmp_path, monkeypatch):
@@ -621,3 +637,106 @@ def test_abandoned_has_no_duration(manager, fl_ctx):
     assert _stored_meta(manager, abandoned, fl_ctx)[STATUS] == RunStatus.ABANDONED.value
     assert _stored_meta(manager, abandoned, fl_ctx)[DURATION] == unset_duration
     assert _stored_meta(manager, aborted, fl_ctx)[DURATION] != unset_duration
+
+
+@pytest.mark.parametrize("job_id", ["job-1", "simulate_job", "C2564481-536A-4548-8DFA-CF183A3652A1", 7])
+def test_create_requires_uuid_job_id(manager, fl_ctx, job_id):
+    source = _new_job(manager, fl_ctx)
+
+    with pytest.raises(ValueError):
+        manager.create({JOB_ID: job_id}, b"job content", fl_ctx)
+    with pytest.raises(ValueError):
+        manager.clone(source, {JOB_ID: job_id}, fl_ctx)
+
+    assert [job.job_id for job in manager.get_all_jobs(fl_ctx)] == [source]
+
+
+def test_create_and_clone_store_a_given_uuid_job_id_and_generate_a_missing_one(manager, fl_ctx):
+    given, given_for_clone = new_job_id(), new_job_id()
+
+    created = manager.create({JOB_ID: given}, b"job content", fl_ctx)[JOB_ID]
+    generated = manager.create({}, b"job content", fl_ctx)[JOB_ID]
+    cloned = manager.clone(given, {JOB_ID: given_for_clone}, fl_ctx)[JOB_ID]
+    generated_for_clone = manager.clone(given, {}, fl_ctx)[JOB_ID]
+
+    assert (created, cloned) == (given, given_for_clone)
+    assert is_valid_job_id(generated) and is_valid_job_id(generated_for_clone)
+    assert len({given, given_for_clone, generated, generated_for_clone}) == 4
+    for job_id in (given, given_for_clone, generated, generated_for_clone):
+        stored = _stored_meta(manager, job_id, fl_ctx)
+        assert stored[JOB_ID] == job_id
+        assert stored[STATUS] == RunStatus.SUBMITTED.value
+
+
+def test_clone_stores_the_content_format_of_its_source(tmp_path, monkeypatch, fl_ctx):
+    storage = FilesystemStorage()
+    manager = _manager_on(storage, tmp_path, monkeypatch)
+    current = _new_job(manager, fl_ctx)
+    legacy = new_job_id()
+    storage.create_object(
+        manager.job_uri(legacy),
+        fobs.dumps({JobDataKey.JOB_DATA.value: b"job content"}),
+        {JOB_ID: legacy, STATUS: RunStatus.FINISHED_COMPLETED.value},
+    )
+
+    current_clone = manager.clone(current, {STORAGE_FORMAT: "not a format"}, fl_ctx)
+    legacy_clone = manager.clone(legacy, {STORAGE_FORMAT: 2}, fl_ctx)
+
+    assert current_clone[STORAGE_FORMAT] == _stored_meta(manager, current, fl_ctx)[STORAGE_FORMAT]
+    assert STORAGE_FORMAT not in legacy_clone
+    for clone in (current_clone, legacy_clone):
+        assert _stored_meta(manager, clone[JOB_ID], fl_ctx) == clone
+        assert manager.get_content(clone, fl_ctx) == b"job content"
+
+
+def test_stored_job_with_invalid_id_is_never_scheduled(tmp_path, monkeypatch, fl_ctx, caplog):
+    storage = FilesystemStorage()
+    manager = _manager_on(storage, tmp_path, monkeypatch)
+    valid = _new_job(manager, fl_ctx)
+    invalid = "job-1"
+    storage.create_object(
+        manager.job_uri(invalid), b"job content", {JOB_ID: invalid, STATUS: RunStatus.SUBMITTED.value}
+    )
+
+    with caplog.at_level(logging.WARNING):
+        scans = [manager.get_jobs_to_schedule(fl_ctx) for _ in range(3)]
+
+    assert [[job.job_id for job in jobs] for jobs in scans] == [[valid]] * 3
+    stored = _stored_meta(manager, invalid, fl_ctx)
+    assert stored[STATUS] == RunStatus.FINISHED_CANT_SCHEDULE.value
+    [history] = stored[SCHEDULE_HISTORY]
+    assert history.endswith(": invalid job id")
+    assert len([record for record in caplog.records if invalid in record.getMessage()]) == 1
+    assert _stored_meta(manager, valid, fl_ctx)[STATUS] == RunStatus.SUBMITTED.value
+
+
+def test_scheduling_goes_on_when_a_job_with_an_invalid_id_cannot_be_ended(tmp_path, monkeypatch, fl_ctx, caplog):
+    storage = _StorageRefusingMetaUpdates()
+    manager = _manager_on(storage, tmp_path, monkeypatch)
+    valid = _new_job(manager, fl_ctx)
+    invalid = "job-1"
+    storage.create_object(
+        manager.job_uri(invalid), b"job content", {JOB_ID: invalid, STATUS: RunStatus.SUBMITTED.value}
+    )
+    storage.refused_uris.add(manager.job_uri(invalid))
+
+    with caplog.at_level(logging.WARNING):
+        scans = [manager.get_jobs_to_schedule(fl_ctx) for _ in range(3)]
+
+    assert [[job.job_id for job in jobs] for jobs in scans] == [[valid]] * 3
+    assert _stored_meta(manager, invalid, fl_ctx)[STATUS] == RunStatus.SUBMITTED.value
+    assert len([record for record in caplog.records if invalid in record.getMessage()]) == 1
+
+
+def test_stored_job_whose_meta_names_another_id_is_never_scheduled(tmp_path, monkeypatch, fl_ctx):
+    storage = FilesystemStorage()
+    manager = _manager_on(storage, tmp_path, monkeypatch)
+    valid, mismatched = _new_job(manager, fl_ctx), new_job_id()
+    storage.create_object(
+        manager.job_uri(mismatched), b"job content", {JOB_ID: "job-1", STATUS: RunStatus.SUBMITTED.value}
+    )
+
+    scheduled = manager.get_jobs_to_schedule(fl_ctx)
+
+    assert [job.job_id for job in scheduled] == [valid]
+    assert storage.get_meta(manager.job_uri(mismatched))[STATUS] == RunStatus.FINISHED_CANT_SCHEDULE.value

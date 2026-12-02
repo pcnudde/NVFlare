@@ -26,7 +26,6 @@ from typing import Dict, List, Optional, Set
 from zipfile import BadZipFile, ZipFile
 
 import nvflare.fuel.hci.file_transfer_defs as ftd
-from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import (
     SUBMIT_TOKEN_CONFLICT_STATUS,
@@ -129,22 +128,6 @@ _OUTPUTS_ARCHIVE_MISSING = (
     "the job's outputs archive cannot be read from the job store, so the downloaded workspace does not include "
     "its outputs"
 )
-
-CLONED_META_KEYS = {
-    JobMetaKey.JOB_NAME.value,
-    JobMetaKey.JOB_FOLDER_NAME.value,
-    JobMetaKey.DEPLOY_MAP.value,
-    JobMetaKey.RESOURCE_SPEC.value,
-    JobMetaKey.CJ_RESOURCE_SPEC.value,
-    JobMetaKey.CONTENT_LOCATION.value,
-    JobMetaKey.RESULT_LOCATION.value,
-    JobMetaKey.APPROVALS.value,
-    JobMetaKey.MIN_CLIENTS.value,
-    JobMetaKey.MANDATORY_CLIENTS.value,
-    JobMetaKey.DATA_STORAGE_FORMAT.value,
-    JobMetaKey.STUDY.value,
-    AppValidationKey.BYOC,
-}
 
 JSON_LOG_FILE_NAME = "log.json"
 
@@ -1485,16 +1468,24 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                     f"job_def_manager in engine is not of type JobDefManagerSpec, but got {type(job_def_manager)}"
                 )
             with engine.new_context() as fl_ctx:
-                job_meta = {str(k): job.meta[k] for k in job.meta.keys() & CLONED_META_KEYS}
+                content = job_def_manager.get_content(job.meta, fl_ctx)
+                if not content:
+                    error = f"the stored definition of job {job_id} cannot be read"
+                    conn.append_error(error, meta=make_meta(MetaStatusValue.INTERNAL_ERROR, error))
+                    return
 
-                # set the submitter info for the new job
-                job_meta[JobMetaKey.SUBMITTER_NAME.value] = conn.get_prop(ConnProps.USER_NAME)
-                job_meta[JobMetaKey.SUBMITTER_ORG.value] = conn.get_prop(ConnProps.USER_ORG)
-                job_meta[JobMetaKey.SUBMITTER_ROLE.value] = conn.get_prop(ConnProps.USER_ROLE, "")
-                job_meta[JobMetaKey.CLONED_FROM.value] = job_id
-                job_meta[JobMetaKey.STUDY.value] = get_job_meta_study(job.meta)
+                # A clone is a new submission of the stored job definition by the cloning user.
+                folder_name = job.meta.get(JobMetaKey.JOB_FOLDER_NAME.value)
+                valid, error, meta = JobMetaValidator().validate(folder_name, content)
+                if not valid:
+                    conn.append_error(error, meta=make_meta(MetaStatusValue.INVALID_JOB_DEFINITION, error))
+                    return
+                if not self._check_submission(conn, meta, get_job_meta_study(job.meta), fl_ctx):
+                    return
+                self._add_submitter_meta(conn, meta, folder_name)
+                meta[JobMetaKey.CLONED_FROM.value] = job_id
 
-                meta = job_def_manager.clone(from_jid=job_id, meta=job_meta, fl_ctx=fl_ctx)
+                meta = job_def_manager.clone(from_jid=job_id, meta=meta, fl_ctx=fl_ctx)
                 new_job_id = meta.get(JobMetaKey.JOB_ID)
                 conn.append_string(f"Cloned job {job_id} as: {new_job_id}")
         except Exception as e:
@@ -1954,6 +1945,62 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                 duration = datetime.datetime.now() - start_time
             job.meta[JobMetaKey.DURATION.value] = str(duration)
 
+    def _check_submission(self, conn: Connection, meta: dict, study: str, fl_ctx) -> bool:
+        """Puts a validated job definition into its study and asks the SUBMIT_JOB handlers whether it may be stored.
+
+        Args:
+            conn: the connection of the submitting user
+            meta: the validated meta of the job definition; the study is added to it
+            study: the study the job is submitted to
+            fl_ctx: FLContext
+
+        Returns: False when the submission is refused; the error reply is appended to the connection
+        """
+        meta[JobMetaKey.STUDY.value] = study
+        registry = StudyRegistryService.get_registry()
+        if registry:
+            enrolled_sites = registry.get_sites(study)
+            if enrolled_sites is not None:
+                deploy_map = meta.get(JobMetaKey.DEPLOY_MAP.value, {})
+                invalid_sites = []
+                seen_invalid_sites = set()
+                for deployments in deploy_map.values():
+                    for site_name in extract_participants(deployments):
+                        if site_name == SERVER_SITE_NAME or site_name.upper() == ALL_SITES:
+                            continue
+                        if site_name not in enrolled_sites:
+                            if site_name not in seen_invalid_sites:
+                                invalid_sites.append(site_name)
+                                seen_invalid_sites.add(site_name)
+                if invalid_sites:
+                    if len(invalid_sites) == 1:
+                        error = f"site '{invalid_sites[0]}' is not enrolled in study '{study}'"
+                    else:
+                        quoted_names = ", ".join(f"'{name}'" for name in invalid_sites)
+                        error = f"sites {quoted_names} are not enrolled in study '{study}'"
+                    conn.append_error(error, meta=make_meta(MetaStatusValue.INVALID_JOB_DEFINITION, error))
+                    return False
+
+        fl_ctx.set_prop(FLContextKey.JOB_META, meta, private=True, sticky=False)
+        conn.app_ctx.fire_event(EventType.SUBMIT_JOB, fl_ctx)
+        block_reason = fl_ctx.get_prop(FLContextKey.JOB_BLOCK_REASON)
+        if block_reason:
+            self.logger.error(f"submitted job is blocked: {block_reason}")
+            conn.append_error(block_reason, meta=make_meta(MetaStatusValue.INVALID_JOB_DEFINITION, block_reason))
+            return False
+        return True
+
+    def _add_submitter_meta(self, conn: Connection, meta: dict, folder_name: str):
+        """Adds what the server records about a submission: who submitted the job definition and from which folder."""
+        submitter = self._submitter_from_conn(conn)
+        meta[JobMetaKey.SUBMITTER_NAME.value] = submitter["name"]
+        meta[JobMetaKey.SUBMITTER_ORG.value] = submitter["org"]
+        meta[JobMetaKey.SUBMITTER_ROLE.value] = submitter["role"]
+        meta[JobMetaKey.JOB_FOLDER_NAME.value] = folder_name
+        custom_props = conn.get_prop(ConnProps.CUSTOM_PROPS)
+        if custom_props:
+            meta[JobMetaKey.CUSTOM_PROPS.value] = custom_props
+
     def submit_job(self, conn: Connection, args: List[str]):
         try:
             parser = _create_submit_job_cmd_parser()
@@ -1978,63 +2025,16 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                     conn.append_error(error, meta=make_meta(MetaStatusValue.INVALID_JOB_DEFINITION, error))
                     return
 
-                # Submit-token is server-owned submission metadata. User job metadata must not expose it.
-                meta.pop(SubmitRecordKey.SUBMIT_TOKEN.value, None)
-                # set by the server when the job ends, never by a submitter
-                meta.pop(JobMetaKey.JOB_OUTPUTS_STORED.value, None)
-
                 job_def_manager = engine.job_def_manager
                 if not isinstance(job_def_manager, JobDefManagerSpec):
                     raise TypeError(
                         f"job_def_manager in engine is not of type JobDefManagerSpec, but got {type(job_def_manager)}"
                     )
 
-                meta[JobMetaKey.STUDY.value] = _active_study_from_conn(conn)
-                registry = StudyRegistryService.get_registry()
-                requested_study = meta[JobMetaKey.STUDY.value]
-                if registry:
-                    enrolled_sites = registry.get_sites(requested_study)
-                    if enrolled_sites is not None:
-                        deploy_map = meta.get(JobMetaKey.DEPLOY_MAP.value, {})
-                        invalid_sites = []
-                        seen_invalid_sites = set()
-                        for deployments in deploy_map.values():
-                            for site_name in extract_participants(deployments):
-                                if site_name == SERVER_SITE_NAME or site_name.upper() == ALL_SITES:
-                                    continue
-                                if site_name not in enrolled_sites:
-                                    if site_name not in seen_invalid_sites:
-                                        invalid_sites.append(site_name)
-                                        seen_invalid_sites.add(site_name)
-                        if invalid_sites:
-                            if len(invalid_sites) == 1:
-                                error = f"site '{invalid_sites[0]}' is not enrolled in study '{requested_study}'"
-                            else:
-                                quoted_names = ", ".join(f"'{name}'" for name in invalid_sites)
-                                error = f"sites {quoted_names} are not enrolled in study '{requested_study}'"
-                            conn.append_error(error, meta=make_meta(MetaStatusValue.INVALID_JOB_DEFINITION, error))
-                            return
-
-                fl_ctx.set_prop(FLContextKey.JOB_META, meta, private=True, sticky=False)
-                engine.fire_event(EventType.SUBMIT_JOB, fl_ctx)
-                block_reason = fl_ctx.get_prop(FLContextKey.JOB_BLOCK_REASON)
-                if block_reason:
-                    # submitted job blocked
-                    self.logger.error(f"submitted job is blocked: {block_reason}")
-                    conn.append_error(
-                        block_reason, meta=make_meta(MetaStatusValue.INVALID_JOB_DEFINITION, block_reason)
-                    )
+                requested_study = _active_study_from_conn(conn)
+                if not self._check_submission(conn, meta, requested_study, fl_ctx):
                     return
-
-                # set submitter info
-                submitter = self._submitter_from_conn(conn)
-                meta[JobMetaKey.SUBMITTER_NAME.value] = submitter["name"]
-                meta[JobMetaKey.SUBMITTER_ORG.value] = submitter["org"]
-                meta[JobMetaKey.SUBMITTER_ROLE.value] = submitter["role"]
-                meta[JobMetaKey.JOB_FOLDER_NAME.value] = folder_name
-                custom_props = conn.get_prop(ConnProps.CUSTOM_PROPS)
-                if custom_props:
-                    meta[JobMetaKey.CUSTOM_PROPS.value] = custom_props
+                self._add_submitter_meta(conn, meta, folder_name)
 
                 if submit_token:
                     job_content_hash = self._canonical_job_content_hash(zip_file_name)
@@ -2042,7 +2042,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                         conn,
                         job_def_manager,
                         study=requested_study,
-                        submitter=submitter,
+                        submitter=self._submitter_from_conn(conn),
                         submit_token=submit_token,
                         job_content_hash=job_content_hash,
                         meta=meta,

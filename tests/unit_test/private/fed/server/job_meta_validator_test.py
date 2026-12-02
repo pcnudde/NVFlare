@@ -24,6 +24,7 @@ import pytest
 from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.fl_constant import JobConstants
 from nvflare.apis.job_def import JobMetaKey
+from nvflare.apis.utils.job_utils import convert_legacy_zipped_app_to_job
 from nvflare.app_opt.flower.defs import Constant as FlowerConstant
 from nvflare.fuel.utils.zip_utils import get_all_file_paths, normpath_for_zip, split_path
 from nvflare.private.fed.server.job_meta_validator import JobMetaValidator
@@ -305,18 +306,50 @@ class TestJobMetaValidator:
             pytest.param("good/../../outside", id="nested_traversal"),
             pytest.param("/tmp/outside", id="absolute_path"),
             pytest.param("bad\\id", id="windows_separator"),
+            pytest.param("job-1", id="name"),
+            pytest.param("c2564481-536a-4548-8dfa-cf183a3652a1", id="uuid"),
+            pytest.param(7, id="number"),
         ],
     )
-    def test_invalid_job_id(self, job_id):
-        meta = f"""
-        {{
-            "job_id": {json.dumps(job_id)},
+    def test_job_id_in_meta_is_dropped(self, job_id):
+        submitted = {
+            "job_id": job_id,
             "name": "sag",
-            "resource_spec": {{}},
-            "deploy_map": {{"sag": ["server", "site-1", "site-2"]}}
-        }}
-        """
-        self._assert_invalid("valid_job", meta)
+            "resource_spec": {},
+            "deploy_map": {"sag": ["server", "site-1", "site-2"]},
+        }
+        data = _zip_job_with_meta("valid_job", json.dumps(submitted))
+
+        valid, error, meta = self.validator.validate("valid_job", data)
+
+        assert (valid, error) == (True, "")
+        del submitted["job_id"]
+        assert meta == submitted
+
+    @pytest.mark.parametrize("min_clients", [2, "2", 2.0])
+    def test_min_clients_is_stored_as_an_integer(self, min_clients):
+        submitted = {
+            "name": "sag",
+            "resource_spec": {},
+            "deploy_map": {"sag": ["server", "site-1", "site-2"]},
+            "min_clients": min_clients,
+        }
+        data = _zip_job_with_meta("valid_job", json.dumps(submitted))
+
+        valid, error, meta = self.validator.validate("valid_job", data)
+
+        assert (valid, error) == (True, "")
+        assert type(meta["min_clients"]) is int
+        assert meta["min_clients"] == 2
+
+    def test_simulator_validation_keeps_job_folder_name(self):
+        submitted = {"name": "sag", "resource_spec": {}, "deploy_map": {"sag": ["server", "site-1", "site-2"]}}
+        data = convert_legacy_zipped_app_to_job(_zip_job_with_meta("valid_job", json.dumps(submitted)))
+
+        valid, error, meta = self.validator.validate("valid_job", data)
+
+        assert (valid, error) == (True, "")
+        assert meta == {**submitted, JobMetaKey.JOB_FOLDER_NAME.value: "valid_job"}
 
     def test_flower_predeployed_flag_is_derived_from_server_config(self):
         job_name = "flower_job"

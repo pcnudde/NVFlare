@@ -20,7 +20,7 @@ import shutil
 from nvflare.apis.app_deployer_spec import AppDeployerSpec
 from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.fl_context import FLContext
-from nvflare.apis.job_def import JobMetaKey
+from nvflare.apis.job_def import JobMetaKey, is_valid_job_id
 from nvflare.apis.workspace import Workspace
 from nvflare.fuel.utils.zip_utils import unzip_all_from_bytes
 from nvflare.lighter.tool_consts import NVFLARE_SIG_FILE
@@ -40,6 +40,9 @@ class AppDeployer(AppDeployerSpec):
         Returns:
             error message if any
         """
+        if not is_valid_job_id(job_id):
+            return "invalid job id"
+
         privacy_scope = job_meta.get(JobMetaKey.SCOPE, "")
 
         # check whether this scope is allowed

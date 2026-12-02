@@ -42,13 +42,17 @@ class JobDefManagerSpec(FLComponent, ABC):
         uploading to permanent store, create unique Job ID (jid) and return meta.
 
         Args:
-            meta: caller-provided meta info
+            meta: caller-provided meta info. A job ID in it becomes the ID of the new job and must be a valid
+                job ID (see ``nvflare.apis.job_def.is_valid_job_id``); without one a new job ID is created.
             uploaded_content: data of the job definition: data bytes or file name that contains the data bytes
             fl_ctx (FLContext): FLContext information
 
         Returns:
             A dict containing meta info. Additional meta info are added, especially
             a unique Job ID (jid) which has been created.
+
+        Raises:
+            ValueError: if the meta has a job ID that is not a valid job ID
         """
         pass
 
@@ -109,13 +113,16 @@ class JobDefManagerSpec(FLComponent, ABC):
 
         Args:
             from_jid: the job to be cloned
-            meta: meta info for the new job
+            meta: meta info for the new job. A job ID in it becomes the ID of the new job and must be a valid
+                job ID (see ``nvflare.apis.job_def.is_valid_job_id``); without one a new job ID is created.
             fl_ctx: FLContext info
 
         Returns:
             A dict containing meta info. Additional meta info are added, especially
             a unique Job ID (jid) which has been created.
 
+        Raises:
+            ValueError: if the meta has a job ID that is not a valid job ID
         """
         pass
 
