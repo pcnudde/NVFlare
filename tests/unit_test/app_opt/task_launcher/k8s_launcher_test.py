@@ -513,7 +513,7 @@ def test_log_access_does_not_read_a_replacement_pod(setup):
     assert "logs" not in api.calls
 
 
-@pytest.mark.parametrize("status", [403, 409, 422, 500])
+@pytest.mark.parametrize("status", [403, 409, 413, 415, 422, 429, 500])
 def test_create_failure_preserves_cleanup_handle_and_identity(setup, status):
     launcher, api, request, _, _ = setup
     api.create_error = ApiError(status)

@@ -41,6 +41,7 @@ from nvflare.apis.task_launcher_spec import (
 from nvflare.app_opt.job_launcher.k8s_launcher import (
     DEFAULT_NAMESPACE,
     ENV_CJ_POD_IP,
+    K8S_CREATE_REJECTED_STATUSES,
     WORKSPACE_MOUNT_PATH,
     is_cpu_memory_gpu_shortage,
     job_workspace_subpath,
@@ -75,6 +76,8 @@ _OWNER_ANNOTATION = "nvflare.nvidia.com/launch-owner"
 _IDENTITY_ANNOTATION = "nvflare.nvidia.com/task-identity"
 _CONTAINER = "nvflare-task"
 _LABEL_PREFIX = "nvflare.nvidia.com/"
+# A task Pod name carries a fresh nonce: on a conflict another object holds the name.
+_TASK_POD_CREATE_REJECTED_STATUSES = K8S_CREATE_REJECTED_STATUSES | {409}
 
 
 def _seconds(name, value, *, positive=True):
@@ -576,7 +579,7 @@ class K8sTaskBackend(_K8sTaskProfile):
         except BaseException as error:
             # A transport failure may mean the pod exists. Keep the name/nonce
             # and a cleanup-capable handle rather than retrying physical compute.
-            if getattr(error, "status", None) in (400, 401, 403, 404, 405, 409, 422):
+            if getattr(error, "status", None) in _TASK_POD_CREATE_REJECTED_STATUSES:
                 handle._rejected = True
             handle._failure = f"pod launch failed: {type(error).__name__}"
             raise TaskLaunchError(handle._failure, handle) from error

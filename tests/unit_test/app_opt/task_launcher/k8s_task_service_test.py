@@ -398,6 +398,7 @@ def test_unknown_cancel_flood_seals_admission_without_evicting_fences(control, m
     with pytest.raises(Exception, match="CP task cancel rejected"):
         client.call("cancel", task_id=request.task_id, attempt_id="overflow")
     assert owner.closed
+    assert client.call("cancel", task_id=request.task_id, attempt_id="overflow")["settled"]
     assert len(owner.attempts) == 3
     for index in range(3):
         assert client.call("cancel", task_id=request.task_id, attempt_id=str(index))["settled"]
@@ -496,6 +497,60 @@ def test_attempt_history_limit_fails_task_with_reason(control, setup, supervised
     assert api.calls.count("create") == 1
     assert supervised.reducer.settle.call_args == call(
         supervised.identity("second"), None, started=False, settled=False
+    )
+
+
+@pytest.mark.parametrize("closed_by", ["close_request", "attempt_history_limit"])
+def test_lost_launch_reply_on_closed_job_settles_cancel(control, closed_by):
+    backend, api, request, cell, _, owner, client = control
+    if closed_by == "close_request":
+        client.call("close")
+    else:
+        # The lost launch below is the request that exhausts the history and closes admission.
+        backend.max_attempts = 1
+        client.call("cancel", task_id="earlier-task", attempt_id="earlier-attempt")
+    known_attempts = list(owner.attempts)
+
+    cell.drop_reply = True
+    with pytest.raises(TaskLaunchError) as failure:
+        client.launch(request)
+    cell.drop_reply = False
+    assert owner.closed
+
+    # A failed regression must report unconfirmed cleanup immediately, rather
+    # than spending the normal cleanup deadline waiting for a nonexistent Pod.
+    client.cleanup_timeout = 0
+    handle = failure.value.handle
+    status = handle.cancel()
+    assert status.settled and status.cancel_requested
+    assert status.phase == TaskExecutionPhase.TERMINAL
+    assert status.failure_reason == "task cancelled before launch"
+    assert handle.execution_id == "k8s:pending"
+    assert list(owner.attempts) == known_attempts, "a closed job must not retain a fence for an unknown identity"
+    assert not api.calls
+
+
+def test_lost_launch_reply_on_closed_job_does_not_fence_the_supervisor(control, supervised):
+    _, api, _, cell, _, owner, _ = control
+    owner.close()
+    send = cell.send_request
+
+    def lose_launch_reply(*, request, **kwargs):
+        reply = send(request=request, **kwargs)
+        if json.loads(request.payload)["action"] == "launch":
+            raise TimeoutError("reply lost after CP answered the request")
+        return reply
+
+    cell.send_request = lose_launch_reply
+    with pytest.raises(TaskLaunchError, match="reply unavailable"):
+        supervised.run("lost-reply")
+    assert supervised.actions == ["launch", "cancel"], "the first cancel must settle the attempt"
+    assert not supervised.supervisor.settlement_unconfirmed
+    assert not supervised.supervisor.owns_execution
+    assert not owner.attempts
+    assert not api.calls
+    supervised.reducer.settle.assert_called_once_with(
+        supervised.identity("lost-reply"), None, started=True, settled=True
     )
 
 

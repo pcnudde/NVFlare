@@ -55,7 +55,6 @@ class SlurmTaskService(CPTaskService):
     job_class = _Job
     allow_complete = True
     allow_settlement_poll = True
-    closed_unknown_cancel_ok = True
     unfinished_task_error = "job already owns an unfinished task"
 
     def _check_path(self, job, path):

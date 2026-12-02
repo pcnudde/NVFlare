@@ -308,7 +308,6 @@ class CPTaskService:
     max_cancel_fences = 128
     allow_complete = False
     allow_settlement_poll = False
-    closed_unknown_cancel_ok = False
     worker_module = "nvflare.private.fed.app.client.task_worker_process"
     unfinished_task_error = "job already owns an unsettled task"
 
@@ -428,9 +427,9 @@ class CPTaskService:
             identity = (data["task_id"], data["attempt_id"])
             with job.lock:
                 attempt = job.attempts.get(identity)
-                if attempt is None and action == "cancel" and job.closed and self.closed_unknown_cancel_ok:
-                    # Closed admission already fences every delayed launch. An
-                    # absent identity never acquired an allocation to observe.
+                if attempt is None and action == "cancel" and job.closed:
+                    # Closed admission rejects every launch of an unknown identity,
+                    # so this one owns no execution and never will.
                     result = _status_dict(_terminal("task cancelled before launch"))
                     result.update(cancel_requested=True, execution_id=self.job_class.pending_id)
                     return make_reply(ReturnCode.OK, body=json.dumps(result))
@@ -468,8 +467,6 @@ class CPTaskService:
                 elif attempt is None:
                     if action != "cancel":
                         raise ValueError("unknown attempt")
-                    if job.closed:
-                        raise ValueError("job task admission is closed")
                     if job.cancel_fences >= self.max_cancel_fences:
                         # Do not evict a fence: a delayed launch could then run.
                         # Seal admission instead, keeping existing cleanup live.

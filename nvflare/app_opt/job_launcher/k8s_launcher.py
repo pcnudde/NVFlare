@@ -166,6 +166,8 @@ DEFAULT_PENDING_TIMEOUT = 120
 DEFAULT_PYTHON_PATH = "/usr/local/bin/python"
 POLL_INTERVAL = 1
 SCHEDULED_EVENT_FAILURE_MAX_AGE = 60
+# API statuses that prove a Pod create was refused and no Pod exists.
+K8S_CREATE_REJECTED_STATUSES = frozenset({400, 401, 403, 404, 405, 413, 415, 422, 429})
 
 
 WORKSPACE_MOUNT_PATH = "/var/tmp/nvflare/workspace"
@@ -1236,7 +1238,7 @@ class K8sJobLauncher(JobLauncherSpec):
         except Exception as e:
             # A transport/5xx error can hide a successful create. Keep its
             # workspace fenced; a later empty read is not proof it never ran.
-            rejected = getattr(e, "status", None) in {400, 401, 403, 404, 405, 413, 415, 422, 429}
+            rejected = getattr(e, "status", None) in K8S_CREATE_REJECTED_STATUSES
             if previous is None and created_pod is None and (not pod_create_attempted or rejected):
                 for directory, device, inode in workspace_reservations:
                     self._discard_empty_workspace(directory, device, inode)
