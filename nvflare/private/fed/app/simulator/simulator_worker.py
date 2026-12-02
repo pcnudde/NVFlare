@@ -53,12 +53,14 @@ class ClientTaskWorker(FLComponent):
 
         client_engine.fire_event(EventType.SYSTEM_START, client_engine.new_context())
 
-    def create_client_runner(self, client):
+    def create_client_runner(self, client) -> bool:
         """Create the ClientRunner for the client to run the ClientApp.
 
         Args:
             client: the client to run
 
+        Returns:
+            True if the run was started.
         """
         app_client_root = client.app_client_root
         args = client.args
@@ -74,7 +76,7 @@ class ClientTaskWorker(FLComponent):
             client_app_runner.start_command_agent(args, client, fl_ctx)
             client_app_runner.sync_up_parents_process(client)
             client_runner.engine.cell = client.cell
-            client_runner.init_run(app_client_root, args)
+            return client_runner.init_run(app_client_root, args)
 
     def do_one_task(self, client, args):
         interval = 1.0
@@ -83,14 +85,20 @@ class ClientTaskWorker(FLComponent):
         fatal_error = False
         # Create the ClientRunManager and ClientRunner for the new client to run
         try:
+            run_started = True
             if client.run_manager is None:
-                self.create_client_runner(client)
+                run_started = self.create_client_runner(client)
                 self.logger.info(f"Initialize ClientRunner for client: {client.client_name}")
             with client.run_manager.new_context() as fl_ctx:
                 client_runner = fl_ctx.get_prop(FLContextKey.RUNNER)
                 self.fire_event(EventType.SWAP_IN, fl_ctx)
 
-                if args.task_name == RunnerTask.END_RUN:
+                if not run_started:
+                    end_run_client = client.client_name
+                    stop_run = True
+                    self.logger.info("The client run was not started. End the Simulator run without END_RUN events.")
+
+                elif args.task_name == RunnerTask.END_RUN:
                     if not client_runner.end_run_events_sequence():
                         raise RuntimeError("END_RUN event handlers failed")
                     end_run_client = client.client_name

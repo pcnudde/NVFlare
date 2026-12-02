@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -21,6 +22,7 @@ import pytest
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
+    ConfigVarName,
     FilterKey,
     FLContextKey,
     ReservedKey,
@@ -54,7 +56,59 @@ from nvflare.private.fed.client.client_runner import (
 from nvflare.private.fed.client.client_status import ClientStatus
 from nvflare.private.json_configer import ConfigError
 from nvflare.widgets.info_collector import GroupInfoCollector, InfoCollector
-from tests.timing_utils import isolate_time
+from tests.timing_utils import WAIT_TIMEOUT, ManualClock, ThreadGroup, isolate_time, join_thread
+
+# A runner that sleeps through a wait ends a whole interval after the stop; one that is interrupted
+# ends at once. Half an interval tells the two apart on a loaded machine.
+_WAIT_INTERVAL = 2.0
+_STOP_BOUND = _WAIT_INTERVAL / 2
+
+_SYNC_RETRY_INTERVAL = 0.5
+_SYNC_TIMEOUTS = {ConfigVarName.RUNNER_SYNC_TIMEOUT: 2.0, ConfigVarName.MAX_RUNNER_SYNC_TIMEOUT: 60.0}
+
+
+class _ScriptedStop(Signal):
+    """A run abort signal whose waits return at once, as if their timeout had passed.
+
+    The stop arrives during the wait numbered ``stop_during_wait``; None means it never arrives.
+    """
+
+    def __init__(self, stop_during_wait=None):
+        super().__init__()
+        self.waits = []
+        self._stop_during_wait = stop_during_wait
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if len(self.waits) == self._stop_during_wait:
+            self.trigger(True)
+        return self.triggered
+
+
+class _StopRunner:
+    """Lets ThreadGroup end a runner call that is still waiting when a test fails."""
+
+    def __init__(self, runner):
+        self._runner = runner
+
+    def set(self):
+        self._runner.run_abort_signal.trigger(True)
+
+
+class _TimedCall:
+    """Runs a runner call on an owned thread and records what it returned and when."""
+
+    def __init__(self, group, target, *args):
+        self.result = None
+        self.ended_at = None
+        self._thread = group.start(self._call, target, *args)
+
+    def _call(self, target, *args):
+        self.result = target(*args)
+        self.ended_at = time.monotonic()
+
+    def join(self):
+        join_thread(self._thread)
 
 
 def _runner():
@@ -185,8 +239,7 @@ def test_sync_failure_requires_parent_confirmation_before_finishing(monkeypatch,
     cell.send_request.return_value = CellMessage({MessageHeaderKey.RETURN_CODE: return_code}, payload)
     clock = isolate_time(monkeypatch, "nvflare.private.fed.client.client_runner")
     ticks = iter([0, 2])
-    clock.time = lambda: next(ticks)
-    clock.sleep = lambda _: None
+    clock.monotonic = lambda: next(ticks)
     with (
         patch("nvflare.private.fed.client.client_runner.DownloadService.initialize"),
         patch("nvflare.private.fed.client.client_runner.DownloadService.shutdown") as download_shutdown,
@@ -204,6 +257,144 @@ def test_sync_failure_requires_parent_confirmation_before_finishing(monkeypatch,
     runner._try_run.assert_not_called()
     runner.end_run_events_sequence.assert_not_called()
     runner.fire_event.assert_not_called()
+
+
+def _runner_about_to_sync(monkeypatch, stop=None):
+    runner = _runner()
+    if stop is not None:
+        runner.run_abort_signal = stop
+    runner.engine.new_context.return_value.__enter__.return_value = FLContext()
+    monkeypatch.setattr(runner, "get_positive_float_var", lambda var_name, default: _SYNC_TIMEOUTS[var_name])
+    monkeypatch.setattr("nvflare.private.fed.client.client_runner.DownloadService.initialize", MagicMock())
+    return runner
+
+
+def _sync_clock(monkeypatch):
+    clock = ManualClock(now=0.0)
+    monkeypatch.setattr("nvflare.private.fed.client.client_runner.time", clock)
+    return clock
+
+
+def test_sync_has_no_leading_delay(monkeypatch):
+    stop = _ScriptedStop()
+    runner = _runner_about_to_sync(monkeypatch, stop)
+    monkeypatch.setattr("nvflare.private.fed.client.client_runner.ReliableMessage.enable", MagicMock())
+    clock = isolate_time(monkeypatch, "nvflare.private.fed.client.client_runner")
+    sleeps = []
+    clock.sleep = sleeps.append
+    delays_before_request = []
+    replies = iter([{}, {"server": make_reply(ReturnCode.OK)}])
+
+    def sync(**_kwargs):
+        delays_before_request.append(sleeps + stop.waits)
+        return next(replies)
+
+    runner.engine.send_aux_request.side_effect = sync
+
+    runner.init_run("/app", SimpleNamespace())
+
+    # The first try is sent at once; only a failed try is followed by a wait, made on the stop signal.
+    assert delays_before_request == [[], [_SYNC_RETRY_INTERVAL]]
+    assert sleeps == []
+    assert runner.fire_event.call_args_list[-1].args[0] == EventType.START_RUN
+
+
+@pytest.mark.parametrize("stop_arrives", ["during_request", "during_last_request", "between_tries"])
+def test_stop_during_sync_ends_without_run_events(monkeypatch, stop_arrives):
+    stop = _ScriptedStop(stop_during_wait=1 if stop_arrives == "between_tries" else None)
+    runner = _runner_about_to_sync(monkeypatch, stop)
+    clock = _sync_clock(monkeypatch)
+    runner._try_run = MagicMock()
+    runner.end_run_events_sequence = MagicMock()
+    ready = MagicMock()
+    abort_signals_of_requests = []
+
+    def sync(**kwargs):
+        assert not abort_signals_of_requests, "sync went on with another request instead of ending on the stop"
+        abort_signals_of_requests.append(kwargs["fl_ctx"].get_run_abort_signal())
+        if stop_arrives == "during_last_request":
+            clock.advance(_SYNC_TIMEOUTS[ConfigVarName.MAX_RUNNER_SYNC_TIMEOUT] + 1)
+        if stop_arrives != "between_tries":
+            stop.trigger(True)
+        return {}
+
+    runner.engine.send_aux_request.side_effect = sync
+
+    with (
+        patch("nvflare.private.fed.client.client_runner.ReliableMessage.enable") as reliable_enable,
+        patch("nvflare.private.fed.client.client_runner.DownloadService.shutdown") as download_shutdown,
+    ):
+        runner.run("/app", SimpleNamespace(), on_ready=ready)
+
+    # The request carries the stop signal, so the transport can give it up when the stop arrives.
+    assert abort_signals_of_requests == [stop]
+    runner.fire_event.assert_not_called()
+    reliable_enable.assert_not_called()
+    ready.assert_not_called()
+    runner._try_run.assert_not_called()
+    runner.end_run_events_sequence.assert_not_called()
+    # A stopped runner does not ask the server whether the job has ended.
+    runner.engine.get_cell.return_value.send_request.assert_not_called()
+    runner.engine.shutdown_streamer.assert_called_once()
+    download_shutdown.assert_called_once()
+
+
+def test_ok_reply_at_deadline_is_accepted(monkeypatch):
+    runner = _runner_about_to_sync(monkeypatch)
+    monkeypatch.setattr("nvflare.private.fed.client.client_runner.ReliableMessage.enable", MagicMock())
+    clock = _sync_clock(monkeypatch)
+
+    def sync(**_kwargs):
+        # The whole sync budget passes while the request is in flight.
+        clock.advance(_SYNC_TIMEOUTS[ConfigVarName.MAX_RUNNER_SYNC_TIMEOUT] + 1)
+        return {"server": make_reply(ReturnCode.OK)}
+
+    runner.engine.send_aux_request.side_effect = sync
+
+    assert runner.init_run("/app", SimpleNamespace()) is True
+
+    assert runner.engine.send_aux_request.call_count == 1
+    runner.engine.get_cell.return_value.send_request.assert_not_called()
+    assert runner.fire_event.call_args_list[-1].args[0] == EventType.START_RUN
+
+
+def test_stop_interrupts_fetch_wait():
+    runner = _runner()
+    runner._send_job_heartbeat = MagicMock()
+    fetched = threading.Event()
+
+    def try_again(*_args, **_kwargs):
+        fetched.set()
+        data = Shareable()
+        data.set_header(TaskConstant.WAIT_TIME, _WAIT_INTERVAL)
+        return _task(SpecialTaskName.TRY_AGAIN, task_id="", data=data)
+
+    runner.engine.get_task_assignment.side_effect = try_again
+
+    with ThreadGroup(_StopRunner(runner)) as group:
+        task_loop = _TimedCall(group, runner._try_run)
+        assert fetched.wait(WAIT_TIMEOUT), "runner did not fetch a task"
+
+        stopped_at = time.monotonic()
+        runner.run_abort_signal.trigger(True)
+        task_loop.join()
+
+        assert task_loop.ended_at - stopped_at < _STOP_BOUND
+        assert runner.engine.get_task_assignment.call_count == 1
+
+
+def test_job_heartbeat_is_sent_at_start_and_once_per_interval_until_stop():
+    runner = _runner()
+    runner.job_heartbeat_interval = 10.0
+    stop = _ScriptedStop(stop_during_wait=3)
+    runner.run_abort_signal = stop
+
+    with ThreadGroup(_StopRunner(runner)) as group:
+        join_thread(group.start(runner._send_job_heartbeat))
+
+    assert stop.waits == [runner.job_heartbeat_interval] * 3
+    topics = [call.kwargs["topic"] for call in runner.engine.send_aux_request.call_args_list]
+    assert topics == [ReservedTopic.JOB_HEART_BEAT] * 3
 
 
 def _task(name="train", task_id="task-1", data=None):
@@ -315,7 +506,6 @@ def test_init_run_registers_download_source_failure_receiver_before_start(monkey
     runner.engine.send_aux_request.return_value = {"server": make_reply(ReturnCode.OK)}
     runner.engine.new_context.return_value.__enter__.return_value = FLContext()
     monkeypatch.setattr(runner, "get_positive_float_var", lambda var_name, default: default)
-    monkeypatch.setattr("nvflare.private.fed.client.client_runner.time.sleep", MagicMock())
     monkeypatch.setattr("nvflare.private.fed.client.client_runner.ReliableMessage.enable", MagicMock())
     initialize = MagicMock()
     monkeypatch.setattr("nvflare.private.fed.client.client_runner.DownloadService.initialize", initialize)
@@ -639,6 +829,8 @@ def test_try_send_result_once_sends_after_task_check(monkeypatch):
 
 def test_send_task_result_retries_after_transport_failure(monkeypatch):
     runner = _runner()
+    runner.task_check_interval = 5.0
+    runner.run_abort_signal = stop = _ScriptedStop()
     call_order = []
     send_results = iter([False, True])
 
@@ -654,12 +846,12 @@ def test_send_task_result_retries_after_transport_failure(monkeypatch):
     # Cell._send_one_request maps a failed StreamFuture to a timeout reply,
     # which send_task_result reports as False.
     runner.engine.send_task_result.side_effect = send_result
-    monkeypatch.setattr("nvflare.private.fed.client.client_runner.time.sleep", MagicMock())
     monkeypatch.setattr("nvflare.private.fed.client.client_runner.delete_msg_root", MagicMock())
     result = Shareable()
 
     assert runner._send_task_result(result, "task-1", FLContext()) is True
 
+    assert stop.waits == [runner.task_check_interval]
     assert runner._check_task_once.call_count == 2
     assert runner.engine.send_task_result.call_count == 2
     assert call_order == ["check", "send", "check", "send"]
@@ -667,9 +859,42 @@ def test_send_task_result_retries_after_transport_failure(monkeypatch):
     runner.log_error.assert_called_once()
 
 
+@pytest.mark.parametrize("failed_step", ["task_check", "submission"])
+def test_stop_interrupts_result_retry_wait(failed_step):
+    runner = _runner()
+    runner.task_check_interval = _WAIT_INTERVAL
+    attempted = threading.Event()
+
+    def check_task(*_args):
+        if failed_step == "task_check":
+            attempted.set()
+            return _TASK_CHECK_RESULT_TRY_AGAIN
+        return _TASK_CHECK_RESULT_OK
+
+    def send_result(*_args, **_kwargs):
+        attempted.set()
+        return False
+
+    runner._check_task_once = MagicMock(side_effect=check_task)
+    runner.engine.send_task_result.side_effect = send_result
+
+    with ThreadGroup(_StopRunner(runner)) as group:
+        publication = _TimedCall(group, runner._send_task_result, Shareable(), "task-1", FLContext())
+        assert attempted.wait(WAIT_TIMEOUT), "runner did not try to publish the result"
+
+        stopped_at = time.monotonic()
+        runner.run_abort_signal.trigger(True)
+        publication.join()
+
+        assert publication.result is False
+        assert publication.ended_at - stopped_at < _STOP_BOUND
+        assert runner._check_task_once.call_count == 1
+        assert runner.engine.send_task_result.call_count == (1 if failed_step == "submission" else 0)
+
+
 @pytest.mark.parametrize("reason", ["task_gone", "abort"])
 @pytest.mark.parametrize("submitted", [False, True])
-def test_send_task_result_distinguishes_no_submit_from_lost_ack(monkeypatch, reason, submitted):
+def test_send_task_result_distinguishes_no_submit_from_lost_ack(reason, submitted):
     runner = _runner()
     fl_ctx = FLContext()
     # Facts from an earlier result must not leak into a new publication.
@@ -687,7 +912,6 @@ def test_send_task_result_distinguishes_no_submit_from_lost_ack(monkeypatch, rea
     runner.engine.send_task_result.side_effect = lose_ack
     if reason == "abort" and not submitted:
         runner.run_abort_signal.trigger(True)
-    monkeypatch.setattr("nvflare.private.fed.client.client_runner.time.sleep", MagicMock())
 
     assert runner._send_task_result(Shareable(), "task-1", fl_ctx) is False
     assert fl_ctx.get_prop(FLContextKey.TASK_RESULT_SUBMISSION_ATTEMPTED) is submitted

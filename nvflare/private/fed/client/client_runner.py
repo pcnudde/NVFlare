@@ -71,6 +71,7 @@ _TASK_CHECK_RESULT_OK = 0
 _TASK_CHECK_RESULT_TRY_AGAIN = 1
 _TASK_CHECK_RESULT_TASK_GONE = 2
 _TASK_CHECK_RESULT_ABORTED = 3
+_SYNC_RETRY_INTERVAL = 0.5
 _TASK_AUDIT_CONTEXT = "_task_audit_context"
 _TASK_AUDIT_RESULT_REFERENCE = "_task_audit_result_reference"
 _END_RUN_PANIC = "_end_run_panic"
@@ -699,26 +700,21 @@ class ClientRunner(TBI):
         while not self.run_abort_signal.triggered:
             with self.engine.new_context() as fl_ctx:
                 task_fetch_interval, _ = self.fetch_and_run_one_task(fl_ctx)
-            time.sleep(task_fetch_interval)
+            self.run_abort_signal.wait(task_fetch_interval)
 
     def _send_job_heartbeat(self):
         request = Shareable()
-        last_heartbeat_sent_time = 0.0
         while not self.run_abort_signal.triggered:
-            if time.time() - last_heartbeat_sent_time > self.job_heartbeat_interval:
-                with self.engine.new_context() as fl_ctx:
-                    self.engine.send_aux_request(
-                        targets=[self.parent_target],
-                        topic=ReservedTopic.JOB_HEART_BEAT,
-                        request=request,
-                        timeout=0,
-                        fl_ctx=fl_ctx,
-                        optional=True,
-                    )
-                last_heartbeat_sent_time = time.time()
-
-            # sleep very short time so that we can check stop condition (e.g. abort signal)
-            time.sleep(0.2)
+            with self.engine.new_context() as fl_ctx:
+                self.engine.send_aux_request(
+                    targets=[self.parent_target],
+                    topic=ReservedTopic.JOB_HEART_BEAT,
+                    request=request,
+                    timeout=0,
+                    fl_ctx=fl_ctx,
+                    optional=True,
+                )
+            self.run_abort_signal.wait(self.job_heartbeat_interval)
 
     def fetch_and_run_one_task(self, fl_ctx) -> (float, bool):
         """Fetches and runs a task.
@@ -834,7 +830,7 @@ class ClientRunner(TBI):
                 return False
             else:
                 # retry
-                time.sleep(self.task_check_interval)
+                self.run_abort_signal.wait(self.task_check_interval)
 
     def _try_send_result_once(self, result: Shareable, task_id: str, fl_ctx: FLContext):
         # wait until server is ready to receive
@@ -855,7 +851,7 @@ class ClientRunner(TBI):
                 return rc
             else:
                 # try again
-                time.sleep(self.task_check_interval)
+                self.run_abort_signal.wait(self.task_check_interval)
 
         # Readiness checking may race an abort. Do not hand an already
         # cancelled publication to transport or mark it as an attempted send.
@@ -948,7 +944,7 @@ class ClientRunner(TBI):
 
     def run(self, app_root, args, on_ready=None):
         if self.init_run(app_root, args) is False:
-            # The server job already ended; no application run or messaging was started.
+            # Stopped during the sync, or the server job already ended; no application run or messaging was started.
             self.engine.shutdown_streamer()
             DownloadService.shutdown()
             return
@@ -985,7 +981,13 @@ class ClientRunner(TBI):
             target = FQCN.ROOT_SERVER
         return target
 
-    def init_run(self, app_root, args):
+    def init_run(self, app_root, args) -> bool:
+        """Syncs with the parent runner and starts the run.
+
+        Returns:
+            True if the run was started. False if it was not: the run was stopped during the sync,
+            or the server no longer runs the job.
+        """
         # Source-failure notices can arrive before this CJ performs its first lazy
         # download (notably when a Swarm aggregator uses an in-process or Attach
         # learner). Register the receiver route at the job lifecycle boundary so
@@ -1016,41 +1018,25 @@ class ClientRunner(TBI):
             var_name=ConfigVarName.MAX_RUNNER_SYNC_TIMEOUT,
             default=60.0,
         )
-        synced = False
-        sync_start = time.time()
         with self.engine.new_context() as fl_ctx:
+            # Set before the sync so that a stop also gives up a sync request that is in flight.
+            fl_ctx.set_prop(ReservedKey.RUN_ABORT_SIGNAL, self.run_abort_signal, private=True, sticky=True)
             target = self.parent_target
-            while True:
-                # sync with server runner before starting
-                time.sleep(0.5)
-
+            synced = False
+            sync_start = time.monotonic()
+            sync_deadline = sync_start + max_sync_timeout
+            while not self.run_abort_signal.triggered:
                 self.log_debug(fl_ctx, f"syncing to parent {target} ...")
-                resp = self.engine.send_aux_request(
-                    targets=[target],
-                    topic=ReservedTopic.SYNC_RUNNER,
-                    request=Shareable(),
-                    timeout=sync_timeout,
-                    fl_ctx=fl_ctx,
-                    optional=True,
-                    secure=False,
-                )
-                if time.time() - sync_start > max_sync_timeout:
+                synced = self._sync_with_parent_runner(target, sync_timeout, fl_ctx)
+                if synced or time.monotonic() >= sync_deadline:
                     break
-
-                if not resp:
-                    continue
-
-                reply = resp.get(target)
-                if not reply:
-                    continue
-
-                assert isinstance(reply, Shareable)
-                rc = reply.get_return_code()
-                if rc == ReturnCode.OK:
-                    synced = True
-                    break
+                self.run_abort_signal.wait(_SYNC_RETRY_INTERVAL)
 
             if not synced:
+                if self.run_abort_signal.triggered:
+                    self.log_info(fl_ctx, f"stopped before syncing with {target} Runner; the run is not started")
+                    return False
+
                 # A replacement can arrive after the final result was accepted and
                 # SJ exited. Confirm that with SP; an unreachable SJ alone is not proof.
                 reply = None
@@ -1075,15 +1061,32 @@ class ClientRunner(TBI):
                     return False
                 raise RuntimeError(f"cannot sync with {target} Runner after {max_sync_timeout} seconds")
 
-            self.log_info(fl_ctx, f"synced to parent {target} in {time.time() - sync_start} seconds")
+            self.log_info(fl_ctx, f"synced to parent {target} in {time.monotonic() - sync_start} seconds")
             ReliableMessage.enable(fl_ctx)
             self.fire_event(EventType.ABOUT_TO_START_RUN, fl_ctx)
             fl_ctx.set_prop(FLContextKey.APP_ROOT, app_root, sticky=True)
             fl_ctx.set_prop(FLContextKey.ARGS, args, sticky=True)
-            fl_ctx.set_prop(ReservedKey.RUN_ABORT_SIGNAL, self.run_abort_signal, private=True, sticky=True)
             self.log_debug(fl_ctx, "firing event EventType.START_RUN")
             self.fire_event(EventType.START_RUN, fl_ctx)
             self.log_info(fl_ctx, "client runner started")
+            return True
+
+    def _sync_with_parent_runner(self, target: str, timeout: float, fl_ctx: FLContext) -> bool:
+        resp = self.engine.send_aux_request(
+            targets=[target],
+            topic=ReservedTopic.SYNC_RUNNER,
+            request=Shareable(),
+            timeout=timeout,
+            fl_ctx=fl_ctx,
+            optional=True,
+            secure=False,
+        )
+        reply = resp.get(target) if resp else None
+        if not reply:
+            return False
+
+        assert isinstance(reply, Shareable)
+        return reply.get_return_code() == ReturnCode.OK
 
     def _handle_sync_runner(self, topic: str, request: Shareable, fl_ctx: FLContext) -> Shareable:
         # simply ack
