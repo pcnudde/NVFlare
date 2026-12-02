@@ -72,6 +72,13 @@ _TASK_CHECK_RESULT_TRY_AGAIN = 1
 _TASK_CHECK_RESULT_TASK_GONE = 2
 _TASK_CHECK_RESULT_ABORTED = 3
 _SYNC_RETRY_INTERVAL = 0.5
+_TASK_IDENTITY_HEADERS = (
+    ReservedHeaderKey.COOKIE_JAR,
+    ReservedHeaderKey.TASK_NAME,
+    ReservedHeaderKey.TASK_ID,
+    ReservedHeaderKey.TASK_ATTEMPT_ID,
+    ReservedHeaderKey.TASK_ATTEMPT_REQUIRED,
+)
 _TASK_AUDIT_CONTEXT = "_task_audit_context"
 _TASK_AUDIT_RESULT_REFERENCE = "_task_audit_result_reference"
 _END_RUN_PANIC = "_end_run_panic"
@@ -755,7 +762,7 @@ class ClientRunner(TBI):
 
         token = _publication_audit_snapshot.set(audit_context)
         try:
-            send_success = self._send_task_result(task_reply, task.task_id, fl_ctx)
+            send_success = self._publish_task_result(task_reply, task.task_id, fl_ctx, audit_context)
         finally:
             _publication_audit_snapshot.reset(token)
         fl_ctx.set_prop(FLContextKey.TASK_RESULT_SEND_SUCCESS, send_success, private=True, sticky=False)
@@ -763,6 +770,30 @@ class ClientRunner(TBI):
         self.fire_event(EventType.AFTER_SEND_TASK_RESULT, fl_ctx)
 
         return task_fetch_interval, True
+
+    def _publish_task_result(self, result: Shareable, task_id: str, fl_ctx: FLContext, audit_context) -> bool:
+        """Sends the result of a task, or the failure of the task when its result cannot be sent.
+
+        The parent then gets an answer for the task instead of waiting for a result that never arrives.
+        An error while sending the failure is raised to the caller.
+        """
+        try:
+            return self._send_task_result(result, task_id, fl_ctx)
+        except Exception as e:
+            self.log_exception(
+                fl_ctx,
+                f"cannot publish the task result, reporting {ReturnCode.EXECUTION_EXCEPTION} for the task instead: "
+                f"{secure_format_exception(e)}",
+            )
+
+        failure = make_reply(ReturnCode.EXECUTION_EXCEPTION)
+        for key in _TASK_IDENTITY_HEADERS:
+            value = result.get_header(key)
+            if value is not None:
+                failure.set_header(key, value)
+        fl_ctx.set_prop(FLContextKey.TASK_RESULT, value=failure, private=True, sticky=False)
+        record("task.result.prepared", context=audit_context, status=reply_status(failure))
+        return self._send_task_result(failure, task_id, fl_ctx)
 
     def _send_task_result(self, result: Shareable, task_id: str, fl_ctx: FLContext):
         audit_context = _publication_audit_snapshot.get()

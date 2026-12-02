@@ -43,6 +43,7 @@ from nvflare.apis.utils.reliable_message import ReliableMessage
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey
 from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellReturnCode
 from nvflare.fuel.f3.message import Message as CellMessage
+from nvflare.fuel.utils import fobs
 from nvflare.private.defs import RequestHeader, SpecialTaskName, TaskConstant
 from nvflare.private.fed.client.client_app_runner import ClientAppRunner
 from nvflare.private.fed.client.client_engine_executor_spec import TaskAssignment
@@ -770,6 +771,118 @@ def test_unsafe_job_from_data_filter_is_submitted(rejected_by):
     # The server ends the run of a job that a site rejected; until then the client keeps its run going.
     assert not runner.run_abort_signal.triggered
     assert runner._run_abort_requested is False
+
+
+def _issued_task(task_id):
+    """A task that carries its identity in headers and cookies, the way the server issues it."""
+    attempt_id = f"attempt-of-{task_id}"
+    data = Shareable()
+    data.set_header(ReservedHeaderKey.TASK_ATTEMPT_ID, attempt_id)
+    data.set_header(ReservedHeaderKey.TASK_ATTEMPT_REQUIRED, True)
+    data.set_cookie_jar(
+        {
+            ReservedHeaderKey.TASK_ID: task_id,
+            ReservedHeaderKey.TASK_ATTEMPT_ID: attempt_id,
+            ReservedHeaderKey.TASK_ATTEMPT_REQUIRED: True,
+            ReservedHeaderKey.WORKFLOW: "workflow-1",
+        }
+    )
+    return _task(task_id=task_id, data=data)
+
+
+def _context_of_task_from_server():
+    peer_ctx = FLContext()
+    peer_ctx.set_prop(ReservedKey.RUN_NUM, "job-1", private=False, sticky=False)
+    fl_ctx = FLContext()
+    fl_ctx.set_peer_context(peer_ctx)
+    return fl_ctx
+
+
+class _SerializingParent:
+    """Receives task results over a transport that serializes them first, as the cell does."""
+
+    def __init__(self):
+        self.received = []
+
+    def receive(self, result, fl_ctx, **_kwargs):
+        self.received.append(fobs.loads(fobs.dumps(result)))
+        fl_ctx.set_prop(FLContextKey.TASK_RESULT_RECEIPT, TaskResultReceipt.RECEIVED, private=True, sticky=False)
+        return True
+
+
+def _runner_executing(*results):
+    runner = _runner()
+    runner._check_task_once = MagicMock(return_value=_TASK_CHECK_RESULT_OK)
+    executor = MagicMock()
+    executor.execute.side_effect = results
+    runner.task_router.add_executor(["train"], executor)
+    return runner
+
+
+def test_unpublishable_result_becomes_execution_exception_result():
+    runner = _runner_executing(Shareable({"weights": threading.Lock()}), make_reply(ReturnCode.OK))
+    runner.run_abort_signal = _ScriptedStop()
+    runner._send_job_heartbeat = MagicMock()
+    runner.engine.new_context.side_effect = _context_of_task_from_server
+    unpublishable_task = _issued_task("task-1")
+    runner.engine.get_task_assignment.side_effect = [
+        unpublishable_task,
+        _issued_task("task-2"),
+        _task(SpecialTaskName.END_RUN),
+    ]
+    issued_cookies = dict(unpublishable_task.data.get_cookie_jar())
+    parent = _SerializingParent()
+    runner.engine.send_task_result.side_effect = parent.receive
+    outcomes_seen_by_components = []
+
+    def observe(event_type, fl_ctx):
+        if event_type == EventType.AFTER_SEND_TASK_RESULT:
+            outcomes_seen_by_components.append(
+                (
+                    fl_ctx.get_prop(FLContextKey.TASK_RESULT).get_return_code(),
+                    fl_ctx.get_prop(FLContextKey.TASK_RESULT_SEND_SUCCESS),
+                )
+            )
+
+    runner.fire_event = observe
+
+    with (
+        patch("nvflare.private.fed.client.client_runner.add_job_audit_event", return_value="audit-id"),
+        patch("nvflare.private.fed.client.client_runner.delete_msg_root"),
+    ):
+        runner._try_run()
+
+    assert [(r.get_return_code(), r.get_header(ReservedHeaderKey.TASK_ID)) for r in parent.received] == [
+        (ReturnCode.EXECUTION_EXCEPTION, "task-1"),
+        (ReturnCode.OK, "task-2"),
+    ]
+    failure = parent.received[0]
+    assert "weights" not in failure
+    assert failure.get_header(ReservedHeaderKey.TASK_NAME) == "train"
+    assert failure.get_header(ReservedHeaderKey.TASK_ATTEMPT_ID) == "attempt-of-task-1"
+    assert failure.get_header(ReservedHeaderKey.TASK_ATTEMPT_REQUIRED) is True
+    assert failure.get_cookie_jar() == issued_cookies
+    assert failure.get_task_attempt_id() == "attempt-of-task-1"
+    assert outcomes_seen_by_components == [(ReturnCode.EXECUTION_EXCEPTION, True), (ReturnCode.OK, True)]
+    runner.log_exception.assert_called_once()
+    assert runner.engine.get_task_assignment.call_count == 3
+    assert runner.run_abort_signal.triggered
+
+
+def test_unpublishable_failure_result_is_raised_to_the_task_loop():
+    runner = _runner_executing(make_reply(ReturnCode.OK))
+    runner.engine.get_task_assignment.return_value = _issued_task("task-1")
+    runner.engine.send_task_result.side_effect = OSError("connection to the parent is closed")
+
+    with (
+        patch("nvflare.private.fed.client.client_runner.add_job_audit_event", return_value="audit-id"),
+        patch("nvflare.private.fed.client.client_runner.delete_msg_root"),
+        pytest.raises(OSError, match="connection to the parent is closed"),
+    ):
+        runner.fetch_and_run_one_task(_context_of_task_from_server())
+
+    attempted = [call.args[0].get_return_code() for call in runner.engine.send_task_result.call_args_list]
+    assert attempted == [ReturnCode.OK, ReturnCode.EXECUTION_EXCEPTION]
 
 
 @pytest.mark.parametrize(

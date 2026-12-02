@@ -639,3 +639,32 @@ def test_publication_exception_preserves_handoff_evidence_and_original_error(sys
     assert f"stage={stage}" in event["message"]
     assert executor.calls == 1
     assert runner.engine.send_task_result.call_count == (stage != "before_submission")
+
+
+def test_unpublishable_result_audit_names_the_failure_that_was_published(system, monkeypatch):
+    runner, executor, ctx, task, _, path = system
+    runner.engine.get_task_assignment.return_value = task
+    runner._check_task_once = Mock(return_value=subject._TASK_CHECK_RESULT_OK)
+    monkeypatch.setattr(subject, "delete_msg_root", lambda _msg: None)
+
+    def send(reply, fl_ctx, **_kwargs):
+        if reply.get_return_code() == ReturnCode.OK:
+            raise OSError("private-publication-error")
+        fl_ctx.set_prop(FLContextKey.TASK_RESULT_RECEIPT, TaskResultReceipt.RECEIVED, private=True, sticky=False)
+        return True
+
+    runner.engine.send_task_result = send
+
+    _, processed = runner.fetch_and_run_one_task(ctx)
+
+    assert processed
+    assert executor.calls == 1
+    prepared, failed, replacement, published = _records(path)[-4:]
+    assert (prepared["action"], failed["action"]) == ("task.result.prepared", "task.publication.error")
+    assert "status=OK" in prepared["message"]
+    assert (replacement["action"], published["action"]) == ("task.result.prepared", "task.publication.received")
+    assert "status=EXECUTION_EXCEPTION" in replacement["message"]
+    for event in (replacement, published):
+        assert event["reference"] == prepared["reference"]
+        assert 'task_id="task-1"' in event["message"]
+        assert 'attempt_id="attempt-1"' in event["message"]
