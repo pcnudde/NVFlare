@@ -2507,6 +2507,65 @@ class TestRelayBehavior(TestController):
         join_thread(launch_thread)
         self.teardown_system(controller, fl_ctx)
 
+    def test_any_relay_late_result_completes_relay(self, method):
+        task_result_timeout = 2
+        controller, fl_ctx, clients = self.setup_system(3)
+        communicator = controller.communicator
+        overdue_client, *prompt_clients = clients
+        task = create_task("__test_task")
+        launch_thread = self.make_thread(
+            target=launch_task,
+            kwargs={
+                "controller": controller,
+                "task": task,
+                "method": method,
+                "fl_ctx": fl_ctx,
+                "kwargs": {
+                    "targets": clients,
+                    "send_order": SendOrder.ANY,
+                    "task_result_timeout": task_result_timeout,
+                    "dynamic_targets": False,
+                },
+            },
+        )
+        get_ready(launch_thread, controller, task)
+
+        task_name, overdue_task_id, _ = communicator.process_task_request(overdue_client, fl_ctx)
+        assert task_name == "__test_task"
+        self.clock.advance(task_result_timeout + 1)
+
+        # the other targets take the relay over and answer
+        for client in prompt_clients:
+            task_name, task_id, _ = communicator.process_task_request(client, fl_ctx)
+            assert task_name == "__test_task"
+            _submit_result(
+                communicator, client=client, task_name=task_name, task_id=task_id, fl_ctx=fl_ctx, result=Shareable()
+            )
+
+        # one target has not answered: the relay keeps standing
+        communicator.check_tasks()
+        assert task.completion_status is None
+        assert controller.get_num_standing_tasks() == 1
+
+        # the overdue client gets its assignment again and answers it
+        task_name, task_id, _ = communicator.process_task_request(overdue_client, fl_ctx)
+        assert task_id == overdue_task_id
+        late_result = Shareable()
+        _submit_result(
+            communicator, client=overdue_client, task_name=task_name, task_id=task_id, fl_ctx=fl_ctx, result=late_result
+        )
+        assert late_result.get_header(ReservedHeaderKey.REPLY_IS_LATE)
+
+        # every target has answered once: the overdue client is not assigned again and the relay is done
+        assert communicator.process_task_request(overdue_client, fl_ctx) == ("", "", None)
+        communicator.check_tasks()
+        assert task.completion_status == TaskCompletionStatus.OK
+        assert controller.get_num_standing_tasks() == 0
+        assert len(task.client_tasks) == len(clients)
+
+        join_thread(launch_thread)
+        self.teardown_system(controller, fl_ctx)
+
 
 def _assert_other_clients_get_no_task(controller, fl_ctx, client_idx: int, clients):
     """Assert clients get no task."""
