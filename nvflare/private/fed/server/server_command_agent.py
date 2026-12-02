@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from nvflare.apis.fl_constant import FLContextKey, ServerCommandKey
+from nvflare.apis.fl_constant import AdminCommandNames, FLContextKey, ServerCommandKey
 from nvflare.apis.shareable import ReservedHeaderKey, Shareable
 from nvflare.apis.utils.fl_context_utils import gen_new_peer_ctx
 from nvflare.fuel.f3.cellnet.cell import Cell
@@ -23,11 +23,14 @@ from nvflare.fuel.f3.message import Message as CellMessage
 from nvflare.fuel.utils.log_utils import get_obj_logger
 from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, new_cell_message
 from nvflare.private.fed.app.callback_admission import CallbackAdmission
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
 
 from .server_commands import ServerCommands
 
 
 class ServerCommandAgent(object):
+    _PARENT_REQUIRED = "Server control requires the parent server"
+
     def __init__(self, engine, cell: Cell) -> None:
         """To init the CommandAgent.
 
@@ -35,7 +38,6 @@ class ServerCommandAgent(object):
             listen_port: port to listen the command
         """
         self.logger = get_obj_logger(self)
-        self.asked_to_stop = False
         self._callback_admission = CallbackAdmission()
         self.engine = engine
         self.cell = cell
@@ -67,6 +69,9 @@ class ServerCommandAgent(object):
     def _execute_command(self, request: CellMessage) -> CellMessage:
 
         command_name = request.get_header(MessageHeaderKey.TOPIC)
+        if command_name == AdminCommandNames.ABORT:
+            return self._abort(request)
+
         # data = fobs.loads(request.payload)
         data = request.payload
 
@@ -87,16 +92,8 @@ class ServerCommandAgent(object):
                         "Request from client: missing client token",
                         None,
                     )
-            else:
-                # Relayed client traffic also arrives through the parent server. Require both
-                # the original sender and the authenticated last-hop peer to be the parent.
-                peer = request.get_prop(MessagePropKey.ENDPOINT)
-                if (
-                    request.get_header(MessageHeaderKey.ORIGIN) != FQCN.ROOT_SERVER
-                    or peer is None
-                    or peer.name != FQCN.ROOT_SERVER
-                ):
-                    return make_reply(ReturnCode.AUTHENTICATION_ERROR, "Server control requires the parent server")
+            elif not self._from_parent(request):
+                return make_reply(ReturnCode.AUTHENTICATION_ERROR, self._PARENT_REQUIRED)
 
             with self.engine.new_context() as new_fl_ctx:
                 if command_name in ServerCommands.client_request_commands_names:
@@ -121,6 +118,37 @@ class ServerCommandAgent(object):
                 return return_message
         else:
             return make_reply(ReturnCode.INVALID_REQUEST, "No server command found", None)
+
+    @staticmethod
+    def _from_parent(request: CellMessage) -> bool:
+        # Relayed client traffic also arrives through the parent server. Require both
+        # the original sender and the authenticated last-hop peer to be the parent.
+        peer = request.get_prop(MessagePropKey.ENDPOINT)
+        return (
+            request.get_header(MessageHeaderKey.ORIGIN) == FQCN.ROOT_SERVER
+            and peer is not None
+            and peer.name == FQCN.ROOT_SERVER
+        )
+
+    def _abort(self, request: CellMessage) -> CellMessage:
+        """Records the stop of the run and answers with the end cause of this process.
+
+        It needs neither a run manager nor a runner, so it works from the moment the job cell exists, and it
+        does not wait for the run to end.
+        """
+        if not self._from_parent(request):
+            return make_reply(ReturnCode.AUTHENTICATION_ERROR, self._PARENT_REQUIRED)
+
+        data = request.payload
+        reason = data.get_header(ServerCommandKey.REASON) if isinstance(data, Shareable) else None
+        detail = str(reason or "abort requested by the server")
+        server = self.engine.server
+        if server.stop_run(EndOutcome.ABORTED, EndReason.STOP_REQUESTED, detail):
+            self.logger.info(f"the parent server stops the run: {detail}")
+        cause = server.end_cause.to_dict()
+        return new_cell_message(
+            {MessageHeaderKey.RETURN_CODE: ReturnCode.OK}, {key: cause[key] for key in ("outcome", "reason")}
+        )
 
     def _get_client(self, token):
         fl_server = self.engine.server
@@ -169,7 +197,6 @@ class ServerCommandAgent(object):
             return new_cell_message({MessageHeaderKey.RETURN_CODE: ReturnCode.OK}, reply)
 
     def shutdown(self):
-        self.asked_to_stop = True
         self._callback_admission.close()
 
     def wait_for_callbacks(self, timeout: float) -> bool:

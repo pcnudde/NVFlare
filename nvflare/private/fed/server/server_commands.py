@@ -21,7 +21,6 @@ from typing import List
 from nvflare.apis.fl_constant import (
     AdminCommandNames,
     FLContextKey,
-    MachineStatus,
     ReturnCode,
     ServerCommandKey,
     ServerCommandNames,
@@ -66,40 +65,6 @@ class CommandProcessor(ABC):
             A reply message
         """
         pass
-
-
-class AbortCommand(CommandProcessor):
-    """To implement the abort command."""
-
-    def get_command_name(self) -> str:
-        """To get the command name.
-
-        Returns: AdminCommandNames.ABORT
-
-        """
-        return AdminCommandNames.ABORT
-
-    def process(self, data: Shareable, fl_ctx: FLContext):
-        """Called to process the abort command.
-
-        Args:
-            data: process data
-            fl_ctx: FLContext
-
-        Returns: abort command message
-
-        """
-        server_runner = fl_ctx.get_prop(FLContextKey.RUNNER)
-        if server_runner:
-            server_runner.abort(fl_ctx=fl_ctx)
-            # wait for the runner process gracefully abort the run.
-            engine = fl_ctx.get_engine()
-            start_time = time.time()
-            while engine.engine_info.status != MachineStatus.STOPPED:
-                time.sleep(1.0)
-                if time.time() - start_time > 30.0:
-                    break
-        return "Aborted the run"
 
 
 class GetRunInfoCommand(CommandProcessor):
@@ -434,7 +399,6 @@ class ServerCommands(object):
     """AdminCommands contains all the commands for processing the commands from the parent process."""
 
     commands: List[CommandProcessor] = [
-        AbortCommand(),
         GetRunInfoCommand(),
         GetTaskCommand(),
         SubmitUpdateCommand(),

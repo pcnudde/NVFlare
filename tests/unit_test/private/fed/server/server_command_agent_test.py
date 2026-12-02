@@ -12,21 +12,68 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from nvflare.apis.fl_constant import FLContextKey, ReservedKey
+from nvflare.apis.fl_constant import FLContextKey, MachineStatus, ReservedKey, ServerCommandKey
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.shareable import Shareable
 from nvflare.fuel.f3.cellnet.core_cell import ReturnCode
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, MessagePropKey
 from nvflare.fuel.f3.message import Message as CellMessage
 from nvflare.private.defs import CellMessageHeaderKeys
+from nvflare.private.fed.server.fed_server import FederatedServer
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_commands import ServerCommands
+from nvflare.private.fed.server.server_engine_internal_spec import EngineInfo
+from nvflare.private.fed.server.server_runner import ServerRunner
 from nvflare.private.fed.simulator.simulator_server import SimulatorServer
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
+from tests.timing_utils import WAIT_TIMEOUT, ThreadGroup, wait_for
+
+
+def _parent_request(topic, data=None):
+    request = CellMessage(
+        {MessageHeaderKey.TOPIC: topic, MessageHeaderKey.ORIGIN: "server"}, Shareable() if data is None else data
+    )
+    request.set_prop(MessagePropKey.ENDPOINT, SimpleNamespace(name="server"))
+    return request
+
+
+def _server_job_engine():
+    """The engine of a server job process that has its cell and no run yet.
+
+    The server has the real stop entry and end cause. Until ``_publish_runner`` the engine hands out bare
+    contexts, as it does while it has no run manager.
+    """
+    server = object.__new__(FederatedServer)
+    server.end_cause = ProcessEndCause()
+    server.server_runner = None
+    engine = MagicMock()
+    engine.server = server
+    engine.run_manager = None
+    engine.engine_info = EngineInfo()
+    engine.new_context.side_effect = FLContext
+    return engine
+
+
+def _publish_runner(engine):
+    """Gives the server job its runner, as the start of the run does."""
+    runner = ServerRunner(config=MagicMock(), job_id="job-1", engine=engine, end_cause=engine.server.end_cause)
+    engine.server.server_runner = runner
+    engine.engine_info.status = MachineStatus.STARTED
+
+    def new_context():
+        fl_ctx = FLContext()
+        fl_ctx.put(ReservedKey.ENGINE, engine, private=True, sticky=False)
+        fl_ctx.put(FLContextKey.RUNNER, runner, private=True, sticky=False)
+        return fl_ctx
+
+    engine.new_context.side_effect = new_context
+    return runner
 
 
 class TestAuxCommunicateAuthCheck:
@@ -103,6 +150,7 @@ def test_stopped_server_command_agent_rejects_requests_without_engine_access():
     engine.new_context.assert_not_called()
 
 
+@pytest.mark.parametrize("topic", ["abort", "show_stats"])
 @pytest.mark.parametrize(
     "origin,peer",
     [
@@ -111,11 +159,11 @@ def test_stopped_server_command_agent_rejects_requests_without_engine_access():
         ("server", None),
     ],
 )
-def test_control_commands_require_parent_origin_and_transport_peer(monkeypatch, origin, peer):
+def test_control_commands_require_parent_origin_and_transport_peer(monkeypatch, origin, peer, topic):
     engine = MagicMock()
     command = MagicMock()
     monkeypatch.setattr(ServerCommands, "get_command", lambda name: command)
-    request = CellMessage({MessageHeaderKey.TOPIC: "abort", MessageHeaderKey.ORIGIN: origin}, Shareable())
+    request = CellMessage({MessageHeaderKey.TOPIC: topic, MessageHeaderKey.ORIGIN: origin}, Shareable())
     # A wire header with a property key is not receiver-owned transport provenance.
     request.set_header(MessagePropKey.ENDPOINT, SimpleNamespace(name="server"))
     if peer is not None:
@@ -125,7 +173,74 @@ def test_control_commands_require_parent_origin_and_transport_peer(monkeypatch, 
 
     assert reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.AUTHENTICATION_ERROR
     command.process.assert_not_called()
+    engine.server.stop_run.assert_not_called()
     engine.new_context.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "reason,recorded_detail",
+    [("aborted by admin", "aborted by admin"), (None, "abort requested by the server")],
+)
+def test_abort_before_runner_is_recorded(reason, recorded_detail):
+    engine = _server_job_engine()
+    data = Shareable()
+    if reason is not None:
+        data.set_header(ServerCommandKey.REASON, reason)
+
+    reply = ServerCommandAgent(engine, MagicMock()).execute_command(_parent_request("abort", data))
+
+    cause = engine.server.end_cause
+    assert (cause.outcome, cause.reason, cause.detail) == (
+        EndOutcome.ABORTED,
+        EndReason.STOP_REQUESTED,
+        recorded_detail,
+    )
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
+    assert reply.payload == {"outcome": EndOutcome.ABORTED, "reason": EndReason.STOP_REQUESTED}
+    # No run manager yet: nothing of the abort may depend on a context of the run.
+    engine.new_context.assert_not_called()
+
+
+def test_abort_replies_while_workflow_is_blocked():
+    engine = _server_job_engine()
+    runner = _publish_runner(engine)
+    workflow_entered = threading.Event()
+    release_workflow = threading.Event()
+
+    def run_thread():
+        # A workflow that does not look at the abort signal keeps the run thread.
+        workflow_entered.set()
+        release_workflow.wait()
+        engine.engine_info.status = MachineStatus.STOPPED
+
+    agent = ServerCommandAgent(engine, MagicMock())
+    replies = []
+    with ThreadGroup(release_workflow) as threads:
+        threads.start(run_thread)
+        assert workflow_entered.wait(WAIT_TIMEOUT), "the workflow did not start"
+
+        threads.start(lambda: replies.append(agent.execute_command(_parent_request("abort"))))
+        wait_for(lambda: replies, message="the abort was not answered while the workflow was blocked")
+
+        assert not release_workflow.is_set()
+        assert engine.engine_info.status == MachineStatus.STARTED
+        assert runner.abort_signal.triggered
+
+    assert replies[0].get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
+    assert replies[0].payload == {"outcome": EndOutcome.ABORTED, "reason": EndReason.STOP_REQUESTED}
+
+
+def test_abort_after_the_run_ended_reports_the_kept_outcome():
+    engine = _server_job_engine()
+    runner = _publish_runner(engine)
+    engine.server.end_cause.set(EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
+
+    reply = ServerCommandAgent(engine, MagicMock()).execute_command(_parent_request("abort"))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
+    assert reply.payload == {"outcome": EndOutcome.COMPLETED, "reason": EndReason.WORKFLOWS_DONE}
+    # The end sequence of the completed run is cut short: the parent wants the process gone.
+    assert runner.abort_signal.triggered
 
 
 def test_parent_can_issue_status_command(monkeypatch):
@@ -142,8 +257,8 @@ def test_parent_can_issue_status_command(monkeypatch):
 
 
 def test_server_job_handles_only_sent_commands():
+    # "abort" is not in this list: the agent answers it itself, before there is a run.
     assert {command.get_command_name() for command in ServerCommands.commands} == {
-        "abort",
         "get_run_info",
         "show_stats",
         "get_errors",
