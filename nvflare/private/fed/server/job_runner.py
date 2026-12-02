@@ -65,7 +65,6 @@ from nvflare.private.fed.resource_stats.handoff import (
 from nvflare.private.fed.resource_stats.message_traffic import retire_job_traffic
 from nvflare.private.fed.server.admin import check_client_replies
 from nvflare.private.fed.server.job_outputs import link_job_outputs
-from nvflare.private.fed.server.server_state import HotState
 from nvflare.private.fed.utils.app_deployer import AppDeployer
 from nvflare.private.fed.utils.fed_utils import extract_participants, require_signed_jobs, set_message_security_data
 from nvflare.private.fed.utils.job_cert_utils import (
@@ -220,8 +219,6 @@ class JobRunner(FLComponent):
         if event_type == EventType.SYSTEM_START:
             engine = fl_ctx.get_engine()
             self.scheduler = engine.get_component(SystemComponents.JOB_SCHEDULER)
-        elif event_type == EventType.END_RUN:
-            self._save_workspace(fl_ctx)
         elif event_type == EventType.SYSTEM_END:
             self.stop()
 
@@ -947,9 +944,6 @@ class JobRunner(FLComponent):
 
             while not self.ask_to_stop:
                 time.sleep(1.0)
-                if not isinstance(engine.server.server_state, HotState):
-                    continue
-
                 if not engine.get_clients():
                     # no clients registered yet - don't try to schedule!
                     continue
@@ -1106,84 +1100,6 @@ class JobRunner(FLComponent):
     def stop(self):
         self.ask_to_stop = True
 
-    def restore_running_job(self, job_id: str, job_clients, snapshot, fl_ctx: FLContext):
-        engine = fl_ctx.get_engine()
-
-        try:
-            job_manager = engine.get_component(SystemComponents.JOB_MANAGER)
-            job = job_manager.get_job(jid=job_id, fl_ctx=fl_ctx)
-            # Rebuild the trusted participant list before the restored server app can
-            # complete.  Otherwise every client report received after a server restart
-            # is rejected as not_expected because coordinator state is process-local.
-            run_dir = fl_ctx.get_workspace().get_run_dir(job_id)
-            expected_names = job.meta.get(JobMetaKey.RESOURCE_PARTICIPANTS)
-            if not isinstance(expected_names, list) or not all(
-                isinstance(name, str) and name for name in expected_names
-            ):
-                expected_names = [client.name for client in job_clients.values()]
-            try:
-                self.resource_stats.start_job(
-                    job_id,
-                    expected_names,
-                    run_dir,
-                    reset_existing=True,
-                )
-            except Exception as e:
-                self.resource_stats.forget_job(job_id)
-                self.log_warning(
-                    fl_ctx,
-                    f"Resource statistics are unavailable for restored job ({job_id}): {secure_format_exception(e)}",
-                )
-            err = engine.start_app_on_server(
-                fl_ctx, job=job, job_clients=job_clients, snapshot=snapshot, restored_attempt=True
-            )
-            if err:
-                raise RuntimeError(f"Could not restore the server App for job: {job_id}.")
-            with self.lock:
-                self.running_jobs[job_id] = job
-                self._pending_client_outcomes[job_id] = {c.name for c in job_clients.values()}
-            self.scheduler.restore_scheduled_job(job_id)
-        except Exception as e:
-            self.log_error(
-                fl_ctx, f"Failed to restore the job: {job_id} to the running job table: {secure_format_exception(e)}."
-            )
-
-    def update_abnormal_finished_jobs(self, running_job_ids, fl_ctx: FLContext):
-        engine = fl_ctx.get_engine()
-        job_manager = engine.get_component(SystemComponents.JOB_MANAGER)
-        all_jobs = self._get_all_running_jobs(job_manager, fl_ctx)
-
-        for job in all_jobs:
-            if job.job_id not in running_job_ids:
-                try:
-                    job_manager.set_status(job.job_id, RunStatus.FINISHED_ABNORMAL, fl_ctx)
-                    self.logger.info(f"Update the previous running job: {job.job_id} to {RunStatus.FINISHED_ABNORMAL}.")
-                except Exception as e:
-                    self.log_error(
-                        fl_ctx,
-                        f"Failed to update the job: {job.job_id} to {RunStatus.FINISHED_ABNORMAL}: "
-                        f"{secure_format_exception(e)}.",
-                    )
-
-    def update_unfinished_jobs(self, fl_ctx: FLContext):
-        engine = fl_ctx.get_engine()
-        job_manager = engine.get_component(SystemComponents.JOB_MANAGER)
-        all_jobs = self._get_all_running_jobs(job_manager, fl_ctx)
-
-        for job in all_jobs:
-            try:
-                job_manager.set_status(job.job_id, RunStatus.ABANDONED, fl_ctx)
-                self.logger.info(f"Update the previous running job: {job.job_id} to {RunStatus.ABANDONED}.")
-            except Exception as e:
-                self.log_error(
-                    fl_ctx,
-                    f"Failed to update the job: {job.job_id} to {RunStatus.ABANDONED}: {secure_format_exception(e)}.",
-                )
-
-    @staticmethod
-    def _get_all_running_jobs(job_manager, fl_ctx):
-        return job_manager.get_jobs_by_status([RunStatus.RUNNING, RunStatus.DISPATCHED], fl_ctx)
-
     def stop_run(self, job_id: str, fl_ctx: FLContext):
         self._stop_run(job_id, fl_ctx)
         return self.mark_run_aborted(job_id, fl_ctx)
@@ -1244,12 +1160,3 @@ class JobRunner(FLComponent):
         self.log_info(fl_ctx, "Stop all the running jobs.")
         # also stop the job runner
         self.ask_to_stop = True
-
-    def remove_running_job(self, job_id: str):
-        with self.lock:
-            if job_id in self.running_jobs:
-                del self.running_jobs[job_id]
-            self._pending_client_outcomes.pop(job_id, None)
-            self._client_outcome_deadlines.pop(job_id, None)
-            self._server_resource_generations.pop(job_id, None)
-        self.scheduler.remove_scheduled_job(job_id)

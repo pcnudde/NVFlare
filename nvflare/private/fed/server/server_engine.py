@@ -403,11 +403,10 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             return "Server app is starting, please wait for started before abort."
         return ""
 
-    def abort_app_on_server(self, job_id: str, turn_to_cold: bool = False) -> str:
+    def abort_app_on_server(self, job_id: str) -> str:
 
         self.logger.info("Abort the server app run.")
         command_data = Shareable()
-        command_data.set_header(ServerCommandKey.TURN_TO_COLD, turn_to_cold)
         with self.lock:
             job_handle = self.run_processes.get(job_id, {}).get(RunProcessKey.JOB_HANDLE)
         graceful_wait = 10.0
@@ -1209,12 +1208,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
     def stop_all_jobs(self):
         fl_ctx = self.new_context()
         self.job_runner.stop_all_runs(fl_ctx)
-
-    def pause_server_jobs(self):
-        running_jobs = list(self.run_processes.keys())
-        for job_id in running_jobs:
-            self.job_runner.remove_running_job(job_id)
-            self.abort_app_on_server(job_id, turn_to_cold=True)
 
     def close(self):
         self.executor.shutdown()

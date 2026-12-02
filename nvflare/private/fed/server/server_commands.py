@@ -106,10 +106,8 @@ class AbortCommand(CommandProcessor):
 
         """
         server_runner = fl_ctx.get_prop(FLContextKey.RUNNER)
-        # Preserve the caller's request to move the runner to a cold state.
-        turn_to_cold = data.get_header(ServerCommandKey.TURN_TO_COLD, False)
         if server_runner:
-            server_runner.abort(fl_ctx=fl_ctx, turn_to_cold=turn_to_cold)
+            server_runner.abort(fl_ctx=fl_ctx)
             # wait for the runner process gracefully abort the run.
             engine = fl_ctx.get_engine()
             start_time = time.time()

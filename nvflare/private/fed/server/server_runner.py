@@ -108,7 +108,6 @@ class ServerRunner(TBI):
         self.current_wf = None
         self.current_wf_index = 0
         self.status = "init"
-        self.turn_to_cold = False
         # track tasks currently being processed (during filtering) to prevent duplicate assignments
         self._processing_tasks = {}  # client_name => task_id
         self._processing_tasks_lock = threading.Lock()  # protect _processing_tasks from race conditions
@@ -247,19 +246,18 @@ class ServerRunner(TBI):
                     self.fire_event(EventType.ABOUT_TO_END_RUN, fl_ctx)
                     self.log_info(fl_ctx, "ABOUT_TO_END_RUN fired")
 
-                    if not self.turn_to_cold:
-                        # ask all clients to end run!
-                        self.engine.send_aux_request(
-                            targets=None,
-                            topic=ReservedTopic.END_RUN,
-                            request=Shareable(),
-                            timeout=0.0,
-                            fl_ctx=fl_ctx,
-                            optional=True,
-                            secure=False,
-                        )
+                    # ask all clients to end run!
+                    self.engine.send_aux_request(
+                        targets=None,
+                        topic=ReservedTopic.END_RUN,
+                        request=Shareable(),
+                        timeout=0.0,
+                        fl_ctx=fl_ctx,
+                        optional=True,
+                        secure=False,
+                    )
 
-                        self.engine.persist_components(fl_ctx, completed=True)
+                    self.engine.persist_components(fl_ctx, completed=True)
 
                     self.check_end_run_readiness(fl_ctx)
 
@@ -796,10 +794,9 @@ class ServerRunner(TBI):
             reply.set_return_code(ReturnCode.OK)
             return reply
 
-    def abort(self, fl_ctx: FLContext, turn_to_cold: bool = False):
+    def abort(self, fl_ctx: FLContext):
         self.status = "done"
         self.abort_signal.trigger(value=True)
-        self.turn_to_cold = turn_to_cold
         self.log_info(fl_ctx, "asked to abort - triggered abort_signal to stop the RUN")
 
     def get_persist_state(self, fl_ctx: FLContext) -> dict:

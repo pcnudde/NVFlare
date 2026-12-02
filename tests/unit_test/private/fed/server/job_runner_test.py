@@ -2126,111 +2126,7 @@ def test_server_handoff_is_bound_and_accepted_before_finalization(tmp_path, traf
     assert not hasattr(runner, "f3_counters")
 
 
-def test_restore_running_job_registers_resource_participants_before_server_start(tmp_path):
-    runner = JobRunner(workspace_root=str(tmp_path))
-    runner.scheduler = MagicMock()
-    workspace = MagicMock()
-    workspace.get_run_dir.return_value = str(tmp_path / "run_job-1")
-    fl_ctx = MagicMock()
-    fl_ctx.get_workspace.return_value = workspace
-    engine = fl_ctx.get_engine.return_value
-    job = MagicMock()
-    job.meta = {
-        JobMetaKey.JOB_NAME.value: "hello-pt",
-        JobMetaKey.RESOURCE_PARTICIPANTS.value: ["site-1", "site-2"],
-    }
-    engine.get_component.return_value.get_job.return_value = job
-    client = MagicMock()
-    client.name = "site-1"
-
-    def assert_registered_before_start(*args, **kwargs):
-        assert runner.resource_stats.has_job("job-1")
-        return ""
-
-    engine.start_app_on_server.side_effect = assert_registered_before_start
-
-    runner.restore_running_job("job-1", {"token-1": client}, None, fl_ctx)
-
-    assert runner.resource_stats.accept_resource_report("job-1", "site-1", {"participant_summary": b"{}"}) == "invalid"
-    summary = runner.resource_stats.finalize_job("job-1")
-    assert summary["job_id"] == "job-1"
-    site2 = next(entry for entry in summary["participants"] if entry["participant_name"] == "site-2")
-    assert site2["status"] == "missing"
-    assert engine.start_app_on_server.call_args.kwargs["restored_attempt"] is True
-    assert engine.start_app_on_server.call_args.kwargs["snapshot"] is None
-    runner.scheduler.restore_scheduled_job.assert_called_once_with("job-1")
-
-
-def _make_restore_inputs(tmp_path):
-    runner, fl_ctx, engine, job, _client_sites = _make_runner_inputs()
-    runner.scheduler = MagicMock()
-    runner.log_error = MagicMock()
-    fl_ctx.get_workspace.return_value.get_run_dir.return_value = str(tmp_path / "run_job-1")
-    engine.get_component.return_value.get_job.return_value = job
-    client = MagicMock()
-    client.name = "site-1"
-    return runner, fl_ctx, engine, job, {"token-1": client}
-
-
-@pytest.mark.parametrize("raise_on_start", (False, True))
-def test_failed_restore_does_not_claim_running_ownership(tmp_path, raise_on_start):
-    runner, fl_ctx, engine, _job, clients = _make_restore_inputs(tmp_path)
-    if raise_on_start:
-        engine.start_app_on_server.side_effect = RuntimeError("launch failed")
-    else:
-        engine.start_app_on_server.return_value = "launch failed"
-
-    runner.restore_running_job("job-1", clients, None, fl_ctx)
-
-    assert "job-1" not in runner.running_jobs
-    runner.scheduler.restore_scheduled_job.assert_not_called()
-    runner.log_error.assert_called_once()
-
-
-@pytest.mark.parametrize("already_running", (False, True))
-def test_failed_restore_preserves_existing_running_job(tmp_path, already_running):
-    runner, fl_ctx, engine, job, clients = _make_restore_inputs(tmp_path)
-    if already_running:
-        runner.running_jobs["job-1"] = job
-    engine.start_app_on_server.return_value = "launch failed"
-
-    runner.restore_running_job("job-1", clients, None, fl_ctx)
-
-    assert ("job-1" in runner.running_jobs) is already_running
-    if already_running:
-        assert runner.running_jobs["job-1"] is job
-    runner.scheduler.restore_scheduled_job.assert_not_called()
-    runner.log_error.assert_called_once()
-
-
-def test_scheduler_restore_failure_keeps_running_job_owned(tmp_path):
-    runner, fl_ctx, _engine, job, clients = _make_restore_inputs(tmp_path)
-    runner.scheduler.restore_scheduled_job.side_effect = RuntimeError("scheduler restore failed")
-
-    runner.restore_running_job("job-1", clients, None, fl_ctx)
-
-    assert runner.running_jobs["job-1"] is job
-    assert runner._pending_client_outcomes["job-1"] == {"site-1"}
-    runner.log_error.assert_called_once()
-
-
-def test_restore_continues_when_optional_resource_report_setup_fails(tmp_path):
-    runner, fl_ctx, _engine, job, clients = _make_restore_inputs(tmp_path)
-    runner.resource_stats.start_job.side_effect = RuntimeError("report setup failed")
-    runner.resource_stats.forget_job = MagicMock()
-
-    runner.restore_running_job("job-1", clients, None, fl_ctx)
-
-    assert runner.running_jobs["job-1"] is job
-    runner.resource_stats.start_job.assert_called_once_with(
-        "job-1", ["site-1"], str(tmp_path / "run_job-1"), reset_existing=True
-    )
-    runner.resource_stats.forget_job.assert_called_once_with("job-1")
-    runner.scheduler.restore_scheduled_job.assert_called_once_with("job-1")
-    runner.log_warning.assert_called_once()
-
-
-def test_server_generation_discards_only_matching_failed_launch_and_retires_job(tmp_path):
+def test_server_generation_discards_only_matching_failed_launch(tmp_path):
     runner = JobRunner(workspace_root=str(tmp_path))
     runner.bind_server_resource_generation("job-1", "old-launch")
     runner.discard_server_resource_generation("job-1", "old-launch")
@@ -2239,9 +2135,6 @@ def test_server_generation_discards_only_matching_failed_launch_and_retires_job(
     runner.bind_server_resource_generation("job-1", "new-launch")
     runner.discard_server_resource_generation("job-1", "old-launch")
     assert runner._server_resource_generations == {"job-1": "new-launch"}
-    runner.scheduler = MagicMock()
-    runner.remove_running_job("job-1")
-    assert runner._server_resource_generations == {}
 
 
 @pytest.mark.parametrize("bound_generation", [None, "new-launch"])

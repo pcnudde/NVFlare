@@ -324,7 +324,6 @@ class ServerCommandKey:
     TOPIC = "topic"
     JOB_ID = "job_id"
     CLIENTS = "clients"
-    TURN_TO_COLD = "__turn_to_cold__"
     REASON = "reason"
     MIN_GET_TASK_TIMEOUT = "min_get_task_timeout"
 

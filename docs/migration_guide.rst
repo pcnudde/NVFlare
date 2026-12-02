@@ -127,13 +127,29 @@ Constants removed from ``nvflare.apis.fl_constant``:
 - ``ServerCommandNames`` loses ``AUX_COMMUNICATE``, ``AUX_SEND`` and
   ``SERVER_STATE``.
 - ``ServerCommandKey`` loses ``COMMAND``, ``FL_CONTEXT``, ``TASK_ID``,
-  ``AUX_REPLY`` and ``COLLECTOR``.
+  ``AUX_REPLY``, ``COLLECTOR`` and ``TURN_TO_COLD``.
 - ``ReservedTopic`` loses ``ABORT_ASK``.
 - ``RunProcessKey`` loses ``LISTEN_PORT`` and ``CONNECTION``.
+
+``RunStatus`` (``nvflare.apis.job_def``) loses ``APPROVED``. No FLARE code
+set or read this status.
+
+The server code that restored and paused running jobs for a server
+switch-over had no caller left and is removed:
+
+- ``DefaultJobScheduler`` loses ``restore_scheduled_job`` and
+  ``remove_scheduled_job``.
+- The ``abort`` command that the server sends to a server job process no
+  longer carries the ``__turn_to_cold__`` header, which was always false.
 
 Internal APIs under ``nvflare.private`` that subclasses or custom components
 could reach:
 
+- ``ServerRunner.abort`` and ``ServerEngine.abort_app_on_server`` lose the
+  ``turn_to_cold`` argument.
+- ``JobRunner`` loses ``restore_running_job``, ``update_abnormal_finished_jobs``,
+  ``update_unfinished_jobs`` and ``remove_running_job``. ``ServerEngine`` loses
+  ``pause_server_jobs``.
 - ``ClientExecutor.abort_task``, ``ClientEngineInternalSpec.abort_task`` and
   ``AdminCommands.register_command`` are removed. A subclass that still defines
   ``abort_task`` keeps working; nothing calls it.
