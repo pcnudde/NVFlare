@@ -28,6 +28,7 @@ from nvflare.apis.impl.wf_comm_server import WFCommServer, _DeadClientStatus
 from nvflare.apis.job_def import JobMetaKey
 from nvflare.apis.server_engine_spec import ServerEngineSpec
 from nvflare.apis.shareable import ReservedHeaderKey, Shareable, make_reply
+from nvflare.apis.signal import Signal
 from nvflare.app_common.aggregators.intime_accumulate_model_aggregator import InTimeAccumulateWeightedAggregator
 from nvflare.app_common.app_constant import AppConstants
 from nvflare.app_common.workflows.cross_site_model_eval import CrossSiteModelEval
@@ -723,6 +724,112 @@ def test_resend_is_not_dropped_by_later_blocking_task():
     _submit_result(wf, c1, "first", first_id, first_data)
     assert _request_task(wf, c1)[:3] == ("", "", None)
     assert not later.client_tasks
+
+
+def _record_status(seen: list):
+    def task_done_cb(task, fl_ctx):
+        seen.append((task.name, task.completion_status))
+
+    return task_done_cb
+
+
+def _answered_broadcast(wf, client, seen_by_done_cb):
+    """A broadcast whose only target has answered: the next monitor pass retires it with OK."""
+    task = Task("train", Shareable(), task_done_cb=_record_status(seen_by_done_cb))
+    wf.broadcast(task, _job_context(), targets=[client], min_responses=1)
+    task_name, task_id, data, _ = _request_task(wf, client)
+    _submit_result(wf, client, task_name, task_id, data)
+    return task
+
+
+def test_cancel_does_not_change_completed_status():
+    wf, (c0, _, _) = _real_manager_system()
+    seen_by_done_cb = []
+    task = _answered_broadcast(wf, c0, seen_by_done_cb)
+    wf.check_tasks()
+    assert seen_by_done_cb == [("train", TaskCompletionStatus.OK)]
+    assert wf.get_num_standing_tasks() == 0
+
+    wf.cancel_task(task)
+    assert task.completion_status == TaskCompletionStatus.OK
+
+    wf.cancel_all_tasks(TaskCompletionStatus.ERROR)
+    assert task.completion_status == TaskCompletionStatus.OK
+
+    aborted = Signal()
+    aborted.trigger(True)
+    wf.wait_for_task(task, aborted)
+    assert task.completion_status == TaskCompletionStatus.OK
+
+
+class _AbortSeenAfterMonitorPass(Signal):
+    """An abort that the waiter reads while the monitor retires its task, so the monitor sets the status first."""
+
+    def __init__(self, wf):
+        super().__init__()
+        self._wf = wf
+
+    @property
+    def triggered(self):
+        self._wf.check_tasks()
+        return True
+
+
+def test_abort_does_not_change_status_set_by_monitor():
+    wf, (c0, _, _) = _real_manager_system()
+    seen_by_done_cb = []
+    task = _answered_broadcast(wf, c0, seen_by_done_cb)
+
+    wf.wait_for_task(task, _AbortSeenAfterMonitorPass(wf))
+
+    assert seen_by_done_cb == [("train", TaskCompletionStatus.OK)]
+    assert task.completion_status == TaskCompletionStatus.OK
+
+
+def test_cancel_all_tasks_keeps_status_of_task_awaiting_retirement():
+    wf, (c0, c1, _) = _real_manager_system()
+    failure = RuntimeError("result callback failed")
+    seen_by_done_cb = []
+    failed = Task(
+        "failed",
+        Shareable(),
+        result_received_cb=Mock(side_effect=failure),
+        task_done_cb=_record_status(seen_by_done_cb),
+    )
+    untouched = Task("untouched", Shareable(), task_done_cb=_record_status(seen_by_done_cb))
+    wf.broadcast(failed, _job_context(), targets=[c0], min_responses=1)
+    wf.broadcast(untouched, _job_context(), targets=[c1], min_responses=1)
+    task_name, task_id, data, _ = _request_task(wf, c0)
+    _submit_result(wf, c0, task_name, task_id, data)
+    # The failed callback marked its task; no monitor pass has removed it yet.
+    assert failed.completion_status == TaskCompletionStatus.ERROR
+    assert wf.get_num_standing_tasks() == 2
+
+    wf.cancel_all_tasks()
+
+    assert failed.completion_status == TaskCompletionStatus.ERROR
+    assert failed.exception is failure
+    assert untouched.completion_status == TaskCompletionStatus.CANCELLED
+    wf.check_tasks()
+    assert seen_by_done_cb == [("failed", TaskCompletionStatus.ERROR), ("untouched", TaskCompletionStatus.CANCELLED)]
+
+
+@pytest.mark.parametrize("callback", ["before_task_sent_cb", "after_task_sent_cb", "result_received_cb"])
+def test_callback_error_does_not_change_status_set_by_its_own_cancel(callback):
+    wf, (c0, _, _) = _real_manager_system()
+
+    def cancel_then_fail(client_task, fl_ctx):
+        wf.cancel_task(client_task.task)
+        raise RuntimeError("callback failed after cancelling its task")
+
+    task = Task("train", Shareable(), **{callback: cancel_then_fail})
+    wf.broadcast(task, _job_context(), targets=[c0], min_responses=1)
+
+    task_name, task_id, data, _ = _request_task(wf, c0)
+    if callback == "result_received_cb":
+        _submit_result(wf, c0, task_name, task_id, data)
+
+    assert task.completion_status == TaskCompletionStatus.CANCELLED
 
 
 @pytest.mark.parametrize("forwarded_header", [False, True])

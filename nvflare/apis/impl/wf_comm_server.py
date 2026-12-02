@@ -122,6 +122,8 @@ class WFCommServer(FLComponent, WFCommSpec):
         self._completed_client_task_cache_size = _COMPLETED_CLIENT_TASK_CACHE_SIZE
         self._all_done = False
         self._task_lock = Lock()
+        # guards the first setting of a task's completion status; leaf lock: nothing is called while it is held
+        self._status_lock = Lock()
         self._task_monitor = threading.Thread(target=self._monitor_tasks, args=(), name="wf_task", daemon=True)
         self._task_check_period = task_check_period
         self._dead_client_grace = 60.0
@@ -311,8 +313,7 @@ class WFCommServer(FLComponent, WFCommSpec):
                         ),
                     )
                     # this task cannot proceed anymore
-                    task.completion_status = TaskCompletionStatus.ERROR
-                    task.exception = e
+                    self._complete_task(task, TaskCompletionStatus.ERROR, e)
 
             self.logger.debug("before_task_sent_cb done on client_task_to_send: {}".format(client_task_to_send))
             self.logger.debug(f"task completion status is {task.completion_status}")
@@ -340,8 +341,7 @@ class WFCommServer(FLComponent, WFCommSpec):
                             f"Failed to deep copy task.data for broadcast: {type(e).__name__}: {e}. "
                             f"Cannot proceed - data corruption risk.",
                         )
-                        task.completion_status = TaskCompletionStatus.ERROR
-                        task.exception = e
+                        self._complete_task(task, TaskCompletionStatus.ERROR, e)
                         can_send_task = False
             task_data = getattr(task, "_broadcast_data", task.data)
             operator = task.operator
@@ -356,8 +356,7 @@ class WFCommServer(FLComponent, WFCommSpec):
                             client_task_to_send.task.name, client_task_to_send.id, secure_format_exception(e)
                         ),
                     )
-                    task.completion_status = TaskCompletionStatus.ERROR
-                    task.exception = e
+                    self._complete_task(task, TaskCompletionStatus.ERROR, e)
 
             if task.completion_status is not None:
                 # NOTE: the CB could cancel the task
@@ -798,8 +797,7 @@ class WFCommServer(FLComponent, WFCommSpec):
                             task_name, task_id, secure_format_exception(e)
                         ),
                     )
-                    task.completion_status = TaskCompletionStatus.ERROR
-                    task.exception = e
+                    self._complete_task(task, TaskCompletionStatus.ERROR, e)
 
     def _schedule_task(
         self,
@@ -1072,12 +1070,34 @@ class WFCommServer(FLComponent, WFCommSpec):
         """
         return len(self._tasks)
 
+    def _complete_task(
+        self, task: Task, completion_status: TaskCompletionStatus, exception: Optional[Exception] = None
+    ) -> bool:
+        """Set the completion status of the task, unless it already has one.
+
+        Args:
+            task (Task): the task that ends
+            completion_status (TaskCompletionStatus): how the task ends
+            exception (Optional[Exception], optional): the error that ends the task. Defaults to None.
+
+        Returns:
+            bool: False, with the task unchanged, if the task already had a completion status.
+        """
+        with self._status_lock:
+            if task.completion_status is not None:
+                return False
+            task.completion_status = completion_status
+            if exception is not None:
+                task.exception = exception
+            return True
+
     def cancel_task(
         self, task: Task, completion_status=TaskCompletionStatus.CANCELLED, fl_ctx: Optional[FLContext] = None
     ):
         """Cancel the specified task.
 
-        Change the task completion_status, which will inform task monitor to clean up this task
+        Set the task completion_status, which will inform task monitor to clean up this task.
+        A task that already has a completion status keeps it.
 
         note::
 
@@ -1090,13 +1110,14 @@ class WFCommServer(FLComponent, WFCommSpec):
                 Defaults to TaskCompletionStatus.CANCELLED.
             fl_ctx (Optional[FLContext], optional): FLContext associated with this cancellation. Defaults to None.
         """
-        task.completion_status = completion_status
+        self._complete_task(task, completion_status)
 
     def cancel_all_tasks(self, completion_status=TaskCompletionStatus.CANCELLED, fl_ctx: Optional[FLContext] = None):
         """Cancel all standing tasks in this controller.
 
         This only marks tasks completed. In the normal running path, the task
         monitor later removes completed tasks and drops their owned resources.
+        A standing task that already has a completion status keeps it.
 
         Args:
             completion_status (str, optional): the completion status for this cancellation.
@@ -1105,7 +1126,7 @@ class WFCommServer(FLComponent, WFCommSpec):
         """
         with self._task_lock:
             for t in self._tasks:
-                t.completion_status = completion_status
+                self._complete_task(t, completion_status)
 
     def _release_task_resources(self, task: Task, fl_ctx: Optional[FLContext] = None):
         """Drop references owned by a task after it leaves the communicator."""
@@ -1156,8 +1177,7 @@ class WFCommServer(FLComponent, WFCommSpec):
             self._completed_client_task_map.clear()
 
         for index, task in enumerate(exit_tasks):
-            if task.completion_status is None:
-                task.completion_status = completion_status
+            self._complete_task(task, completion_status)
             task.is_standing = False
             retired_context = self._audit_retirement(task, "finalization")
             try:
@@ -1383,13 +1403,13 @@ class WFCommServer(FLComponent, WFCommSpec):
                     should_exit, exit_status = manager.check_task_exit(task)
                     self.logger.debug("should_exit: {}, exit_status: {}".format(should_exit, exit_status))
                     if should_exit:
-                        task.completion_status = exit_status
+                        self._complete_task(task, exit_status)
                         exit_tasks.append(task)
                         continue
 
                 # check if task timeout
                 if task.timeout and time.time() - task.schedule_time >= task.timeout:
-                    task.completion_status = TaskCompletionStatus.TIMEOUT
+                    self._complete_task(task, TaskCompletionStatus.TIMEOUT)
                     exit_tasks.append(task)
                     continue
 
@@ -1397,7 +1417,7 @@ class WFCommServer(FLComponent, WFCommSpec):
                 dead_clients = self._get_task_dead_clients(task)
                 if dead_clients:
                     self.logger.info(f"client {dead_clients} is dead - set task {task.name} to TIMEOUT")
-                    task.completion_status = TaskCompletionStatus.CLIENT_DEAD
+                    self._complete_task(task, TaskCompletionStatus.CLIENT_DEAD)
                     exit_tasks.append(task)
                     continue
 
@@ -1463,6 +1483,7 @@ class WFCommServer(FLComponent, WFCommSpec):
                                     exit_task.name, secure_format_exception(e)
                                 ),
                             )
+                            # the one change of a status that is set: a failed task_done_cb ends its task with ERROR
                             exit_task.completion_status = TaskCompletionStatus.ERROR
                             exit_task.exception = e
 
@@ -1519,7 +1540,7 @@ class WFCommServer(FLComponent, WFCommSpec):
                 break
 
             if abort_signal and abort_signal.triggered:
-                self.cancel_task(task, fl_ctx=None, completion_status=TaskCompletionStatus.ABORTED)
+                self._complete_task(task, TaskCompletionStatus.ABORTED)
                 break
 
             task_done = task.props.get(_TASK_KEY_DONE, False)

@@ -249,8 +249,10 @@ class WFCommSpec(ABC):
     def cancel_all_tasks(self, completion_status=TaskCompletionStatus.CANCELLED, fl_ctx: FLContext | None = None):
         """Cancels all standing tasks.
 
+        A standing task that already has a completion status keeps that status.
+
         Args:
-            completion_status: the TaskCompletionStatus of the task
+            completion_status: the TaskCompletionStatus of the cancelled tasks
             fl_ctx: the FL context
         """
         raise NotImplementedError
