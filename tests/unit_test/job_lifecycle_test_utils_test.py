@@ -22,14 +22,33 @@ from types import SimpleNamespace
 
 import pytest
 
-from nvflare.apis.fl_constant import FLContextKey
+from nvflare.apis.event_type import EventType
+from nvflare.apis.fl_constant import AdminCommandNames, FLContextKey, ReturnCode
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import JobMetaKey, RunStatus, SubmitRecordKey, SubmitRecordState, is_valid_job_id
 from nvflare.apis.job_def_manager_spec import JobDefManagerSpec
 from nvflare.apis.job_launcher_spec import JobReturnCode, publish_job_handle
 from nvflare.apis.storage import StorageException
 from nvflare.app_common.storages import filesystem_storage
-from tests.job_lifecycle_test_utils import FakeSJHandle, Gate, HarnessClock, StoreProbe, Timeline
+from nvflare.fuel.hci.proto import MetaKey, MetaStatusValue
+from nvflare.fuel.sec.admin_audit import AdminContext, audit_context, snapshot
+from nvflare.private.admin_defs import Message, MsgHeader
+from nvflare.private.admin_defs import ReturnCode as AdminReturnCode
+from nvflare.private.defs import RequestHeader, TrainingTopic
+from nvflare.private.fed.server.admin import check_client_replies
+from nvflare.private.fed.server.message_send import ClientReply
+from nvflare.private.scheduler_constants import ShareableHeader
+from tests.job_lifecycle_test_utils import (
+    COMPLETED,
+    WORKSPACE_STORED,
+    FakeSJHandle,
+    FakeTransport,
+    Gate,
+    HarnessClock,
+    SPScenario,
+    StoreProbe,
+    Timeline,
+)
 from tests.timing_utils import WAIT_TIMEOUT, ThreadGroup, join_thread, wait_for
 
 pytestmark = pytest.mark.timeout(10)
@@ -37,6 +56,9 @@ pytestmark = pytest.mark.timeout(10)
 JOB_ID = JobMetaKey.JOB_ID.value
 STATUS = JobMetaKey.STATUS.value
 JOB_CLIENTS = JobMetaKey.JOB_CLIENTS.value
+SITES = ("site-1", "site-2")
+DEPLOY = f"cp:{TrainingTopic.DEPLOY}"
+SJ_ABORT = f"sj:{AdminCommandNames.ABORT}"
 
 # Long enough for a caller that is not held to finish, short enough to keep the suite fast.
 HELD_CHECK = 0.05
@@ -498,3 +520,284 @@ def test_harness_clock_lets_a_poll_loop_spin_until_the_test_advances_time(monkey
         join_thread(poller)
 
     assert set(clock.sleeps) == {1.0}
+
+
+def site_requests(topic, sites=SITES):
+    requests = {site: Message(topic=topic, body="") for site in sites}
+    for request in requests.values():
+        request.set_header(RequestHeader.JOB_ID, "job-1")
+    return requests
+
+
+def site_replies(transport, topic):
+    replies = transport.to_sites(site_requests(topic))
+    return [ClientReply(site, site, None, replies[site]) for site in SITES]
+
+
+def test_transport_logs_every_request_in_order_with_its_target(timeline):
+    transport = FakeTransport(timeline)
+
+    transport.to_sites(site_requests(TrainingTopic.DEPLOY))
+    transport.to_server_job("job-1", AdminCommandNames.ABORT, reason="test")
+
+    assert transport.sent(DEPLOY) == [
+        {"kind": DEPLOY, "site": "site-1", "job_id": "job-1"},
+        {"kind": DEPLOY, "site": "site-2", "job_id": "job-1"},
+    ]
+    assert transport.sent(SJ_ABORT) == [{"kind": SJ_ABORT, "job_id": "job-1", "reason": "test"}]
+    assert [sent["kind"] for sent in transport.sent()] == [DEPLOY, DEPLOY, SJ_ABORT]
+    assert timeline.kinds(job_id="job-1") == [DEPLOY, DEPLOY, SJ_ABORT]
+    assert timeline.details(DEPLOY, site="site-2") == [{"site": "site-2", "job_id": "job-1"}]
+
+
+def all_answered_without_error(replies):
+    return check_client_replies(replies, list(SITES), "send the request", strict=True) == []
+
+
+def test_transport_sites_answer_what_the_server_takes_as_success(timeline):
+    transport = FakeTransport(timeline)
+
+    for topic in (TrainingTopic.DEPLOY, TrainingTopic.START_JOB, TrainingTopic.ABORT):
+        assert all_answered_without_error(site_replies(transport, topic))
+    granted = [reply.reply.body for reply in site_replies(transport, TrainingTopic.CHECK_RESOURCE)]
+    assert all(body.get_header(ShareableHeader.IS_RESOURCE_ENOUGH) is True for body in granted)
+    assert len({body.get_header(ShareableHeader.RESOURCE_RESERVE_TOKEN) for body in granted}) == len(SITES)
+    cancelled = site_replies(transport, TrainingTopic.CANCEL_RESOURCE)
+    assert all_answered_without_error(cancelled)
+    assert all(reply.reply.body.get_return_code() == ReturnCode.OK for reply in cancelled)
+
+
+def test_transport_refusal_is_the_reply_of_one_site_to_one_kind_of_request(timeline):
+    transport = FakeTransport(timeline)
+    for topic in (TrainingTopic.CHECK_RESOURCE, TrainingTopic.DEPLOY, TrainingTopic.START_JOB):
+        transport.refuse(f"cp:{topic}", "site-1", "no room")
+
+    checked, other_site = (reply.reply.body for reply in site_replies(transport, TrainingTopic.CHECK_RESOURCE))
+    assert checked.get_header(ShareableHeader.IS_RESOURCE_ENOUGH) is False
+    assert checked.get_header(ShareableHeader.RESOURCE_RESERVE_TOKEN) == "no room"
+    assert other_site.get_header(ShareableHeader.IS_RESOURCE_ENOUGH) is True
+    deployed = transport.to_sites(site_requests(TrainingTopic.DEPLOY))
+    assert deployed["site-1"].get_header(MsgHeader.RETURN_CODE) == AdminReturnCode.ERROR
+    assert deployed["site-1"].body == "no room"
+    assert deployed["site-2"].get_header(MsgHeader.RETURN_CODE) == AdminReturnCode.OK
+    with pytest.raises(RuntimeError, match="site-1: NVFLARE_ERROR: no room"):
+        check_client_replies(site_replies(transport, TrainingTopic.START_JOB), list(SITES), "start the job")
+    assert all_answered_without_error(site_replies(transport, TrainingTopic.ABORT))
+
+
+def test_transport_holds_a_call_after_logging_it_and_before_answering_it(timeline):
+    gate = Gate()
+    held = []
+    answered = []
+
+    def hold(kind):
+        held.append(kind)
+        gate.pass_through()
+
+    transport = FakeTransport(timeline, hold=hold)
+
+    with ThreadGroup(gate.release) as workers:
+        workers.start(lambda: answered.append(transport.to_sites(site_requests(TrainingTopic.DEPLOY))))
+        assert gate.entered.wait(WAIT_TIMEOUT)
+        assert [sent["site"] for sent in transport.sent(DEPLOY)] == list(SITES)
+        assert not answered
+        gate.release.set()
+
+    assert held == [DEPLOY]
+    assert [set(replies) for replies in answered] == [set(SITES)]
+
+
+@pytest.fixture
+def scenario(tmp_path, monkeypatch):
+    scenario = SPScenario(tmp_path, monkeypatch, sites=SITES)
+    try:
+        yield scenario
+    finally:
+        scenario.close()
+
+
+def run_job(scenario):
+    job_id = scenario.submit()
+    scenario.admit()
+    assert scenario.status(job_id) == RunStatus.RUNNING
+    return job_id
+
+
+def end_job(scenario, job_id):
+    scenario.sj_report(job_id, COMPLETED)
+    scenario.sj_exit(job_id, JobReturnCode.SUCCESS)
+    for site in scenario.sites:
+        scenario.client_outcome(site, job_id, COMPLETED)
+    scenario.settle()
+
+
+def sites_asked(scenario, job_id):
+    return {sent["site"] for sent in scenario.sent(f"cp:{TrainingTopic.CHECK_RESOURCE}") if sent["job_id"] == job_id}
+
+
+@pytest.mark.parametrize("step", ["scan", "check", "deploy", "launch_sj", "start_clients", "commit"])
+def test_scenario_holds_an_admission_pass_at_a_step_until_its_gate_is_released(scenario, step):
+    job_id = scenario.submit()
+    gate = scenario.hold(step)
+
+    scenario.admit()
+    assert gate.entered.is_set()
+    scenario.settle()
+    assert scenario.status(job_id) in (RunStatus.SUBMITTED, RunStatus.DISPATCHED)
+    with pytest.raises(AssertionError, match="admission pass has not ended"):
+        scenario.admit()
+
+    gate.release.set()
+    scenario.settle()
+    assert scenario.status(job_id) == RunStatus.RUNNING
+    assert scenario.thread_alive("admission")
+
+
+def test_scenario_admit_returns_only_after_the_held_step_was_entered(scenario):
+    scenario.submit()
+    gate = scenario.hold("deploy")
+    pass_through = gate.pass_through
+
+    def reach_the_step_then_enter_late():
+        time.sleep(HELD_CHECK)
+        pass_through()
+
+    gate.pass_through = reach_the_step_then_enter_late
+
+    scenario.admit()
+
+    assert gate.entered.is_set()
+
+
+@pytest.mark.parametrize("step", ["archive", "publish"])
+def test_scenario_holds_the_end_of_a_job_at_a_step_until_its_gate_is_released(scenario, step):
+    job_id = run_job(scenario)
+    gate = scenario.hold(step)
+
+    end_job(scenario, job_id)
+    assert gate.entered.is_set()
+    assert scenario.status(job_id) == RunStatus.RUNNING
+    assert scenario.timeline.kinds(job_id=job_id).count(WORKSPACE_STORED) == (step == "publish")
+
+    gate.release.set()
+    scenario.settle()
+    assert scenario.status(job_id) == RunStatus.FINISHED_COMPLETED
+    assert scenario.timeline.kinds(job_id=job_id).count(WORKSPACE_STORED) == 1
+    assert scenario.thread_alive("finalizer")
+
+
+def test_scenario_holds_the_server_stop_of_an_accepted_shutdown(scenario):
+    gate = scenario.hold("server_stop")
+
+    assert scenario.shutdown()[MetaKey.STATUS] == MetaStatusValue.OK
+    scenario.settle()
+    assert gate.entered.is_set()
+    job_id = run_job(scenario)
+    assert not scenario.sent(SJ_ABORT)
+
+    gate.release.set()
+    scenario.settle()
+    assert [sent["job_id"] for sent in scenario.sent(SJ_ABORT)] == [job_id]
+
+
+def test_scenario_reboot_ends_the_server_process_before_it_does_anything_more(scenario):
+    job_id = run_job(scenario)
+    gate = scenario.hold("publish")
+    end_job(scenario, job_id)
+    assert gate.entered.is_set()
+
+    scenario.reboot()
+
+    assert gate.release.is_set()
+    assert scenario.history(job_id)[-1] == RunStatus.RUNNING
+    assert scenario.events(job_id) == [EventType.JOB_STARTED]
+    assert scenario.tracked() == set()
+    assert scenario.thread_alive("admission") and scenario.thread_alive("finalizer")
+    assert scenario.heartbeat("site-1", [job_id]) == [job_id]
+    assert sites_asked(scenario, run_job(scenario)) == {"site-1"}
+
+
+def test_scenario_policy_time_moves_only_when_the_test_advances_the_clock(scenario):
+    job_id = run_job(scenario)
+    scenario.abort(job_id)
+
+    scenario.settle()
+    assert "terminate" not in scenario.timeline.kinds(job_id=job_id)
+
+    scenario.clock.advance(scenario.client_end_grace)
+    scenario.settle()
+    assert "terminate" in scenario.timeline.kinds(job_id=job_id)
+    scenario.clock.advance(scenario.client_end_grace)
+    scenario.settle()
+    assert scenario.status(job_id) == RunStatus.FINISHED_ABORTED
+
+
+@pytest.mark.parametrize("leave", ["logout", "disable", "remove"])
+def test_scenario_site_that_left_is_not_asked_to_run_a_job(scenario, leave):
+    getattr(scenario, leave)("site-1")
+    scenario.sweep()
+
+    assert sites_asked(scenario, run_job(scenario)) == {"site-2"}
+    assert scenario.thread_alive("sweep")
+
+
+def test_scenario_site_that_registered_again_is_asked_to_run_a_job(scenario):
+    scenario.reregister("site-1")
+
+    job_id = run_job(scenario)
+
+    assert sites_asked(scenario, job_id) == set(SITES)
+    assert scenario.heartbeat("site-1", [job_id]) == []
+
+
+@pytest.mark.parametrize(
+    "command, topic",
+    [("shutdown", TrainingTopic.SHUTDOWN), ("restart", TrainingTopic.RESTART)],
+    ids=["shutdown", "restart"],
+)
+def test_scenario_system_command_is_refused_for_a_running_job_and_reaches_the_sites_without_one(
+    scenario, command, topic
+):
+    job_id = run_job(scenario)
+
+    refused = getattr(scenario, command)()
+    assert refused[MetaKey.STATUS] == MetaStatusValue.JOB_RUNNING
+    assert not scenario.sent(f"cp:{topic}")
+
+    end_job(scenario, job_id)
+    assert getattr(scenario, command)()[MetaKey.STATUS] == MetaStatusValue.OK
+    assert {sent["site"] for sent in scenario.sent(f"cp:{topic}")} == set(SITES)
+
+
+def test_scenario_cc_shutdown_tells_the_sites_to_shut_down(scenario):
+    scenario.cc_shutdown()
+
+    assert {sent["site"] for sent in scenario.sent(f"cp:{TrainingTopic.SHUTDOWN}")} == set(SITES)
+
+
+def test_scenario_admin_commands_leave_the_audit_context_of_the_test_as_it_was(scenario):
+    job_id = run_job(scenario)
+    of_the_test = AdminContext(user="tester")
+
+    with audit_context(of_the_test):
+        scenario.shutdown()
+        scenario.restart()
+        scenario.disable("site-1")
+        scenario.remove("site-2")
+        scenario.abort(job_id)
+        scenario.delete(job_id)
+        scenario.cc_shutdown()
+
+        assert snapshot() == of_the_test
+
+
+def test_scenario_close_ends_the_server_threads_without_a_further_write(tmp_path, monkeypatch):
+    scenario = SPScenario(tmp_path, monkeypatch)
+    try:
+        job_id = run_job(scenario)
+        scenario.abort(job_id)
+    finally:
+        scenario.close()
+
+    assert not scenario.thread_alive("admission") and not scenario.thread_alive("finalizer")
+    assert scenario.history(job_id)[-1] == RunStatus.RUNNING
