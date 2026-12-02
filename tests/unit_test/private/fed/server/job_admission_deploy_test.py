@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for JobRunner._deploy_job() — focusing on timeout/failure classification
+"""Unit tests for job_admission.deploy_job() — focusing on timeout/failure classification
 and the min_sites / required_sites abort logic.
 
 The test infrastructure stubs out all engine/fl_ctx interaction so that only
-_deploy_job()'s own logic is exercised."""
+deploy_job()'s own logic is exercised."""
 
 import os
 from unittest.mock import MagicMock, patch
@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import NameOID
 
 from nvflare.apis.client import Client
+from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import FLContextKey, SecureTrainConst, SiteType
 from nvflare.apis.job_def import Job
 from nvflare.apis.workspace import Workspace
@@ -35,8 +36,10 @@ from nvflare.lighter.constants import ProvFileName
 from nvflare.lighter.utils import Identity, generate_cert, generate_keys, serialize_cert, serialize_pri_key
 from nvflare.private.admin_defs import Message, MsgHeader, ReturnCode
 from nvflare.private.defs import RequestHeader
+from nvflare.private.fed.server.job_admission import deploy_job
 from nvflare.private.fed.server.job_runner import JobRunner
 from nvflare.private.fed.utils.job_cert_utils import (
+    JOB_CERT_VALID_DAYS,
     get_cert_job_id,
     job_cell_scopes,
     job_cert_paths,
@@ -49,6 +52,7 @@ from nvflare.private.fed.utils.job_cert_utils import (
 # ---------------------------------------------------------------------------
 
 JOB_ID = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+_ADMISSION = "nvflare.private.fed.server.job_admission"
 
 
 def _ok_reply():
@@ -65,8 +69,19 @@ def _error_reply(body="deploy failed"):
     return msg
 
 
+def _deploy(job, sites, fl_ctx, workspace_root="/tmp", fire_event=None):
+    return deploy_job(
+        job,
+        sites,
+        fl_ctx,
+        workspace_root=workspace_root,
+        job_cert_valid_days=JOB_CERT_VALID_DAYS,
+        fire_event=fire_event or MagicMock(),
+    )
+
+
 def _build_fl_ctx(token_to_reply: dict, job_id=JOB_ID, min_sites=None, required_sites=None):
-    """Build a minimal fl_ctx / engine mock for _deploy_job().
+    """Build a minimal fl_ctx / engine mock for deploy_job().
 
     Args:
         token_to_reply: mapping of client_token -> Message|None
@@ -75,13 +90,8 @@ def _build_fl_ctx(token_to_reply: dict, job_id=JOB_ID, min_sites=None, required_
         required_sites: job.required_sites list (or None)
 
     Returns:
-        (runner, fl_ctx, job, client_sites)
+        (fl_ctx, engine, job, client_sites)
     """
-    runner = JobRunner(workspace_root="/tmp")
-    runner.log_info = MagicMock()
-    runner.log_warning = MagicMock()
-    runner.fire_event = MagicMock()
-
     # Build client objects matching token_to_reply keys
     client_objects = []
     sites = {}
@@ -108,6 +118,7 @@ def _build_fl_ctx(token_to_reply: dict, job_id=JOB_ID, min_sites=None, required_
     # fl_ctx
     fl_ctx = MagicMock()
     fl_ctx.get_engine.return_value = engine
+    fl_ctx.get_peer_context.return_value = None
     deploy_detail = []
     fl_ctx.get_prop.return_value = deploy_detail
     fl_ctx.set_prop.side_effect = lambda key, val: deploy_detail.__class__  # no-op for other props
@@ -124,19 +135,18 @@ def _build_fl_ctx(token_to_reply: dict, job_id=JOB_ID, min_sites=None, required_
     job.get_deployment.return_value = deployment
     job.get_application.return_value = b"app_data"
 
-    return runner, fl_ctx, engine, job, sites
+    return fl_ctx, engine, job, sites
 
 
 def test_secure_deploy_fails_without_job_ca(tmp_path):
-    runner, fl_ctx, engine, job, sites = _build_fl_ctx({"tok-1": _ok_reply()})
+    fl_ctx, engine, job, sites = _build_fl_ctx({"tok-1": _ok_reply()})
     (tmp_path / "startup").mkdir()
     (tmp_path / "local").mkdir()
-    runner.workspace_root = str(tmp_path)
     deploy_detail = fl_ctx.get_prop.return_value
     fl_ctx.get_prop.side_effect = lambda key, default=None: True if key == FLContextKey.SECURE_MODE else deploy_detail
 
     with pytest.raises(RuntimeError, match="no job CA"):
-        runner._deploy_job(job, sites, fl_ctx)
+        _deploy(job, sites, fl_ctx, workspace_root=str(tmp_path))
 
     engine.server.admin_server.send_requests_and_get_reply_dict.assert_not_called()
 
@@ -172,8 +182,7 @@ def test_secure_deploy_issues_server_and_client_job_credentials(tmp_path):
     startup.mkdir()
     (tmp_path / "local").mkdir()
     _write_server_kit_with_job_ca(startup)
-    runner, fl_ctx, engine, job, sites = _build_fl_ctx({"tok-1": _ok_reply()})
-    runner.workspace_root = str(tmp_path)
+    fl_ctx, engine, job, sites = _build_fl_ctx({"tok-1": _ok_reply()})
     job.get_deployment.return_value = {"app": [SiteType.SERVER, "site-1"]}
     props = {
         FLContextKey.SECURE_MODE: True,
@@ -182,6 +191,7 @@ def test_secure_deploy_issues_server_and_client_job_credentials(tmp_path):
     fl_ctx.get_prop.side_effect = lambda key, default=None: props.get(key, default)
     fl_ctx.set_prop.side_effect = lambda key, val, **kw: props.__setitem__(key, val)
     deploy_requests = []
+    fire_event = MagicMock()
 
     def make_deploy_message(*_args, **_kwargs):
         request = Message(topic="deploy", body=b"app")
@@ -189,14 +199,19 @@ def test_secure_deploy_issues_server_and_client_job_credentials(tmp_path):
         return request
 
     with (
-        patch.object(runner, "_make_deploy_message", side_effect=make_deploy_message),
-        patch("nvflare.private.fed.server.job_runner.AppDeployer") as deployer_cls,
-        patch("nvflare.private.fed.server.job_runner.require_signed_jobs", return_value=False),
+        patch(f"{_ADMISSION}._make_deploy_message", side_effect=make_deploy_message),
+        patch(f"{_ADMISSION}.AppDeployer") as deployer_cls,
+        patch(f"{_ADMISSION}.require_signed_jobs", return_value=False),
     ):
         deployer_cls.return_value.deploy.return_value = ""
-        job_id, failed_clients = runner._deploy_job(job, sites, fl_ctx)
+        job_id, failed_clients = _deploy(job, sites, fl_ctx, workspace_root=str(tmp_path), fire_event=fire_event)
 
     assert (job_id, failed_clients) == (JOB_ID, [])
+    assert [call.args for call in fire_event.call_args_list] == [
+        (EventType.DEPLOY_JOB_TO_SERVER, fl_ctx),
+        (EventType.DEPLOY_JOB_TO_CLIENT, fl_ctx),
+        (EventType.JOB_DEPLOYED, fl_ctx),
+    ]
     assert "server: OK" in props[FLContextKey.JOB_DEPLOY_DETAIL]
 
     run_dir = Workspace(root_dir=str(tmp_path), site_name=SiteType.SERVER).get_run_dir(JOB_ID)
@@ -226,8 +241,7 @@ def test_server_deploy_requires_uuid_job_id(tmp_path, job_id):
     for folder in ("startup", "local", job_id):
         (tmp_path / folder).mkdir()
     (tmp_path / job_id / "fl_app.txt").write_text("app")
-    runner, fl_ctx, engine, job, sites = _build_fl_ctx({"tok-1": _ok_reply()}, job_id=job_id)
-    runner.workspace_root = str(tmp_path)
+    fl_ctx, engine, job, sites = _build_fl_ctx({"tok-1": _ok_reply()}, job_id=job_id)
     job.get_deployment.return_value = {"app": [SiteType.SERVER, "site-1"]}
     props = {}
     fl_ctx.get_prop.side_effect = lambda key, default=None: props.get(key, default)
@@ -238,11 +252,11 @@ def test_server_deploy_requires_uuid_job_id(tmp_path, job_id):
         patch("nvflare.private.fed.utils.app_deployer.unzip_all_from_bytes"),
         patch("nvflare.private.fed.utils.app_deployer.AppAuthzService.validate_app", return_value=("", {})),
         patch("nvflare.private.fed.utils.app_deployer.AppAuthzService.authorize_app_info", return_value=(True, "")),
-        patch("nvflare.private.fed.server.job_runner.require_signed_jobs", return_value=False),
-        patch.object(runner, "_make_deploy_message", return_value=MagicMock()),
+        patch(f"{_ADMISSION}.require_signed_jobs", return_value=False),
+        patch(f"{_ADMISSION}._make_deploy_message", return_value=MagicMock()),
         pytest.raises(RuntimeError, match="invalid job id"),
     ):
-        runner._deploy_job(job, sites, fl_ctx)
+        _deploy(job, sites, fl_ctx, workspace_root=str(tmp_path))
 
     assert props[FLContextKey.JOB_DEPLOY_DETAIL] == ["server: invalid job id"]
     assert [str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*") if path.is_file()] == [
@@ -256,55 +270,50 @@ def test_server_deploy_requires_uuid_job_id(tmp_path, job_id):
 # Deployment timeout classified as failure
 # ---------------------------------------------------------------------------
 
-_DEPLOY_PATCHES = [
-    "nvflare.private.fed.server.job_runner.Workspace",
-    "nvflare.private.fed.server.job_runner.AppDeployer",
-    "nvflare.private.fed.server.job_runner.verify_folder_signature",
-]
 
-
-def _run_deploy(runner, job, sites, fl_ctx, *, extra_patches=None):
-    """Run _deploy_job with the standard set of external dependencies patched out."""
-    patches = list(_DEPLOY_PATCHES)
-    if extra_patches:
-        patches.extend(extra_patches)
-    with patch.object(runner, "_make_deploy_message", return_value=MagicMock()):
-        with patch(patches[0]), patch(patches[1]), patch(patches[2], return_value=True):
-            return runner._deploy_job(job, sites, fl_ctx)
+def _run_deploy(job, sites, fl_ctx):
+    """Run deploy_job with the standard set of external dependencies patched out."""
+    with (
+        patch(f"{_ADMISSION}._make_deploy_message", return_value=MagicMock()),
+        patch(f"{_ADMISSION}.Workspace"),
+        patch(f"{_ADMISSION}.AppDeployer"),
+        patch(f"{_ADMISSION}.verify_folder_signature", return_value=True),
+    ):
+        return _deploy(job, sites, fl_ctx)
 
 
 class TestDeployJobTimeoutClassification:
     def test_timeout_reply_counted_as_failed_client(self):
         """A client that returns None (timeout) must appear in failed_clients."""
         token_to_reply = {"token-1": _ok_reply(), "token-2": None}
-        runner, fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=1)
+        fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=1)
 
-        _, failed = _run_deploy(runner, job, sites, fl_ctx)
+        _, failed = _run_deploy(job, sites, fl_ctx)
 
         assert "site-2" in failed
 
     def test_ok_reply_not_in_failed_clients(self):
         """A client that returns OK must not appear in failed_clients."""
         token_to_reply = {"token-1": _ok_reply()}
-        runner, fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=1)
+        fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=1)
 
-        _, failed = _run_deploy(runner, job, sites, fl_ctx)
+        _, failed = _run_deploy(job, sites, fl_ctx)
 
         assert failed == []
 
     def test_explicit_error_reply_counted_as_failed_client(self):
         """An explicit error reply (non-OK return code) must appear in failed_clients."""
         token_to_reply = {"token-1": _ok_reply(), "token-2": _error_reply("disk full")}
-        runner, fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=1)
+        fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=1)
 
-        _, failed = _run_deploy(runner, job, sites, fl_ctx)
+        _, failed = _run_deploy(job, sites, fl_ctx)
 
         assert "site-2" in failed
 
     def test_timeout_recorded_in_deploy_detail(self):
         """Timed-out clients must produce a 'deployment timeout' entry, not 'unknown'."""
         token_to_reply = {"token-1": None}
-        runner, fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=0)
+        fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=0)
 
         # Capture the deploy_detail list set on fl_ctx
         captured = {}
@@ -314,7 +323,7 @@ class TestDeployJobTimeoutClassification:
 
         fl_ctx.set_prop.side_effect = capture_set_prop
 
-        _run_deploy(runner, job, sites, fl_ctx)
+        _run_deploy(job, sites, fl_ctx)
 
         detail = captured.get(FLContextKey.JOB_DEPLOY_DETAIL, [])
         assert any(
@@ -329,9 +338,9 @@ class TestDeployJobTimeoutClassification:
             "token-2": _error_reply("out of memory"),
             "token-3": None,  # timeout
         }
-        runner, fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=1)
+        fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=1)
 
-        _, failed = _run_deploy(runner, job, sites, fl_ctx)
+        _, failed = _run_deploy(job, sites, fl_ctx)
 
         assert "site-1" not in failed  # OK → not failed
         assert "site-2" in failed  # explicit error → failed
@@ -351,9 +360,9 @@ class TestDeployJobMinSites:
             "token-2": None,
             "token-3": _ok_reply(),
         }
-        runner, fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=2)
+        fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=2)
 
-        job_id, failed = _run_deploy(runner, job, sites, fl_ctx)
+        job_id, failed = _run_deploy(job, sites, fl_ctx)
 
         assert "site-2" in failed
         assert job_id == JOB_ID
@@ -361,10 +370,10 @@ class TestDeployJobMinSites:
     def test_timeout_aborts_when_below_min_sites(self):
         """All clients time out; min_sites=2 → 0 ok < 2 → RuntimeError."""
         token_to_reply = {"token-1": None, "token-2": None}
-        runner, fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=2)
+        fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=2)
 
         with pytest.raises(RuntimeError, match="deploy failure"):
-            _run_deploy(runner, job, sites, fl_ctx)
+            _run_deploy(job, sites, fl_ctx)
 
     def test_timeout_aborts_below_min_sites_mixed(self):
         """One OK but two fail (1 error + 1 timeout); min_sites=2 → 1 ok < 2 → abort."""
@@ -373,10 +382,10 @@ class TestDeployJobMinSites:
             "token-2": None,
             "token-3": _error_reply("refused"),
         }
-        runner, fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=2)
+        fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=2)
 
         with pytest.raises(RuntimeError, match="deploy failure"):
-            _run_deploy(runner, job, sites, fl_ctx)
+            _run_deploy(job, sites, fl_ctx)
 
 
 # ---------------------------------------------------------------------------
@@ -425,6 +434,7 @@ class TestDeployAndStartIntegration:
 
         fl_ctx = MagicMock()
         fl_ctx.get_engine.return_value = engine
+        fl_ctx.get_peer_context.return_value = None
         deploy_detail = []
         fl_ctx.get_prop.return_value = deploy_detail
 
@@ -438,13 +448,7 @@ class TestDeployAndStartIntegration:
 
         client_sites = {"site-1": MagicMock(), "site-2": MagicMock()}
 
-        with (
-            patch.object(runner, "_make_deploy_message", return_value=MagicMock()),
-            patch("nvflare.private.fed.server.job_runner.Workspace"),
-            patch("nvflare.private.fed.server.job_runner.AppDeployer"),
-            patch("nvflare.private.fed.server.job_runner.verify_folder_signature", return_value=True),
-        ):
-            job_id, failed = runner._deploy_job(job, client_sites, fl_ctx)
+        job_id, failed = _run_deploy(job, client_sites, fl_ctx)
 
         # site-2 must be in failed (deployment timeout)
         assert "site-2" in failed

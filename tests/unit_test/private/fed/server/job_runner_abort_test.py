@@ -63,7 +63,8 @@ def admission(tmp_path, monkeypatch):
         return job, sites
 
     runner.scheduler.schedule_job.side_effect = schedule
-    runner._deploy_job = MagicMock(return_value=(job.job_id, []))
+    deploy_job = MagicMock(return_value=(job.job_id, []))
+    monkeypatch.setattr(runner_module, "deploy_job", deploy_job)
     runner._start_run = MagicMock()
     runner._stop_run = MagicMock()
     monkeypatch.setattr(runner_module, "time", SimpleNamespace(sleep=lambda _: None))
@@ -75,7 +76,28 @@ def admission(tmp_path, monkeypatch):
         return json.loads(conn.close())
 
     return SimpleNamespace(
-        runner=runner, engine=engine, ctx=ctx, manager=manager, statuses=statuses, abort=abort, sites=sites
+        runner=runner,
+        engine=engine,
+        ctx=ctx,
+        manager=manager,
+        statuses=statuses,
+        abort=abort,
+        sites=sites,
+        job=job,
+        deploy_job=deploy_job,
+    )
+
+
+def test_admission_deploys_the_scheduled_job_with_the_runner_settings(admission):
+    a = admission
+    a.runner.run(a.ctx)
+    a.deploy_job.assert_called_once_with(
+        a.job,
+        a.sites,
+        a.ctx,
+        workspace_root=a.runner.workspace_root,
+        job_cert_valid_days=a.runner.job_cert_valid_days,
+        fire_event=a.runner.fire_event,
     )
 
 
@@ -97,13 +119,13 @@ def test_abort_wins_prevents_launch(admission, window):
         a.runner._check_job_status = check
     if window in ("deploy", "deploy_error"):
 
-        def deploy(*args):
+        def deploy(*args, **kwargs):
             responses.append(a.abort())
             if window == "deploy_error":
                 raise RuntimeError("deployment failed")
             return "job-1", []
 
-        a.runner._deploy_job.side_effect = deploy
+        a.deploy_job.side_effect = deploy
     a.runner.run(a.ctx)
     if window == "control":
         assert a.statuses["job-1"] == RunStatus.RUNNING
@@ -130,7 +152,7 @@ def test_abort_while_slow_operation_is_outstanding(admission, stage, secure_logg
         assert release.wait(5)
         return "job-1", []
 
-    operation = {"deploy": a.runner._deploy_job, "metadata": a.manager.update_meta, "start": a.runner._start_run}[stage]
+    operation = {"deploy": a.deploy_job, "metadata": a.manager.update_meta, "start": a.runner._start_run}[stage]
     operation.side_effect = gated
     thread = threading.Thread(target=a.runner.run, args=(a.ctx,))
     thread.start()
@@ -159,7 +181,7 @@ def test_abort_while_slow_operation_is_outstanding(admission, stage, secure_logg
 def test_failure_releases_start_claim_and_preserves_abort(admission, failure):
     a = admission
     if failure == "deploy":
-        a.runner._deploy_job.side_effect = RuntimeError("deploy failed")
+        a.deploy_job.side_effect = RuntimeError("deploy failed")
     else:
         a.runner._start_run.side_effect = RuntimeError("start failed")
         if failure == "stop":

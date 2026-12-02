@@ -12,29 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
 import glob
-import json
 import os
-import shlex
 import shutil
 import tempfile
 import threading
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
 from typing import Dict, List, Optional, Tuple
 
-from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.client import Client
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import (
     AdminCommandNames,
     ConfigVarName,
-    ConnPropKey,
     FLContextKey,
     MachineStatus,
     RunProcessKey,
@@ -47,7 +41,6 @@ from nvflare.apis.fl_context import FLContext
 from nvflare.apis.fl_snapshot import RunSnapshot
 from nvflare.apis.impl.job_def_manager import JobDefManagerSpec
 from nvflare.apis.job_def import Job
-from nvflare.apis.job_launcher_spec import JobLauncherSpec, JobProcessArgs
 from nvflare.apis.shareable import ReturnCode, Shareable, make_reply
 from nvflare.apis.streaming import ConsumerFactory, ObjectProducer, StreamableEngine, StreamContext
 from nvflare.apis.utils.fl_context_utils import gen_new_peer_ctx
@@ -64,23 +57,10 @@ from nvflare.fuel.utils.config_service import ConfigService
 from nvflare.fuel.utils.log_utils import get_obj_logger
 from nvflare.private.admin_defs import Message, MsgHeader
 from nvflare.private.aux_runner import AuxMsgTarget
-from nvflare.private.defs import (
-    AUTH_CLIENT_NAME_FOR_SJ,
-    CellChannel,
-    CellMessageHeaderKeys,
-    RequestHeader,
-    TrainingTopic,
-    new_cell_message,
-)
-from nvflare.private.fed.resource_stats.handoff import LAUNCH_GENERATION_OPTION
+from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, RequestHeader, TrainingTopic, new_cell_message
 from nvflare.private.fed.server.server_json_config import ServerJsonConfigurator
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
-from nvflare.private.fed.utils.fed_utils import (
-    get_job_launcher,
-    get_return_code,
-    security_close,
-    set_message_security_data,
-)
+from nvflare.private.fed.utils.fed_utils import get_return_code, security_close, set_message_security_data
 from nvflare.private.scheduler_constants import ShareableHeader
 from nvflare.security.logging import secure_format_exception
 from nvflare.widgets.info_collector import InfoCollector
@@ -88,6 +68,7 @@ from nvflare.widgets.widget import Widget, WidgetID
 
 from .admin import check_client_replies
 from .client_manager import ClientManager
+from .job_admission import launch_server_job
 from .job_roster import SUSPECT_MIN_GRACE, JobRoster
 from .job_runner import JobRunner
 from .message_send import ClientReply
@@ -203,14 +184,23 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
 
         if job.job_id in self.run_processes.keys():
             return f"Server run: {job.job_id} already started."
-        else:
-            workspace = Workspace(root_dir=self.args.workspace, site_name=SiteType.SERVER)
-            app_root = workspace.get_app_dir(job.job_id)
-            if not os.path.exists(app_root):
-                return "Server app does not exist. Please deploy the server app before starting."
 
-            self._start_runner_process(job, job_clients, fl_ctx)
-            return ""
+        workspace = Workspace(root_dir=self.args.workspace, site_name=SiteType.SERVER)
+        app_root = workspace.get_app_dir(job.job_id)
+        if not os.path.exists(app_root):
+            return "Server app does not exist. Please deploy the server app before starting."
+
+        job_handle, generation = launch_server_job(job, fl_ctx)
+        self.job_runner.bind_server_resource_generation(job.job_id, generation)
+        with self.lock:
+            self.run_processes[job.job_id] = {
+                RunProcessKey.JOB_HANDLE: job_handle,
+                RunProcessKey.JOB_ID: job.job_id,
+                RunProcessKey.PARTICIPANTS: job_clients or self.client_manager.clients,
+            }
+
+        threading.Thread(target=self.wait_for_complete, args=[self.args.workspace, job.job_id, job_handle]).start()
+        return ""
 
     def remove_exception_process(self, job_id):
         with self.lock:
@@ -253,106 +243,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
                         run_process_info[RunProcessKey.PROCESS_RETURN_CODE] = return_code
                         self.exception_run_processes[job_id] = run_process_info
                 self.run_processes.pop(job_id, None)
-
-    def _start_runner_process(self, job, job_clients, fl_ctx: FLContext):
-        workspace_obj: Workspace = fl_ctx.get_prop(FLContextKey.WORKSPACE_OBJECT)
-        job_id = job.job_id
-        meta_file = workspace_obj.get_job_meta_path(job_id)
-        if not os.path.exists(meta_file):
-            raise RuntimeError(f"missing deployed job metadata file for server job '{job_id}': {meta_file}")
-        with open(meta_file) as f:
-            deployed_job_meta = json.load(f)
-
-        # AppDeployer records the site-local authorization decision only in the
-        # deployed metadata. Keep the persisted job-store metadata immutable and
-        # pass the locally derived BYOC marker to launcher selection and launch.
-        job_meta = copy.deepcopy(job.meta)
-        if deployed_job_meta.get(AppValidationKey.BYOC) is True:
-            job_meta[AppValidationKey.BYOC] = True
-        else:
-            job_meta.pop(AppValidationKey.BYOC, None)
-
-        job_launcher: JobLauncherSpec = get_job_launcher(job_meta, fl_ctx)
-
-        # Job process args are the same for all job launchers! Letting each job launcher compute the job
-        # args would be error-prone and would require access to internal server components (
-        # e.g. cell, self.server, etc.), which violates component layering.
-        #
-        # We prepare job process args here and save the prepared result in the fl_ctx.
-        # This way, the job launcher won't need to compute these args again.
-        # The job launcher will only need to use the args properly to launch the job process!
-        #
-        # Each arg is a tuple of (arg_option, arg_value).
-        # Note that the arg_option is fixed for each arg, and is not launcher specific!
-        # use a copy of args; otherwise the args will keep adding command options!
-        parent_args = fl_ctx.get_prop(FLContextKey.ARGS)
-        args = copy.deepcopy(parent_args)
-        args.set = [option for option in args.set if not option.startswith(f"{LAUNCH_GENERATION_OPTION}=")]
-        generation = uuid.uuid4().hex
-        args.set.append(f"{LAUNCH_GENERATION_OPTION}={generation}")
-        server = fl_ctx.get_prop(FLContextKey.SITE_OBJ)
-        app_root = workspace_obj.get_app_dir(job_id)
-        cell = server.cell
-        args.set.append("print_conf=True")
-        command_options = shlex.join(args.set)
-
-        # create token and signature for SJ
-        token = job_id  # use the run_number as the auth token
-        client_name = AUTH_CLIENT_NAME_FOR_SJ
-        signature = self.server.sign_auth_token(client_name, token)
-
-        job_args = {
-            JobProcessArgs.JOB_ID: ("-n", job_id),
-            JobProcessArgs.EXE_MODULE: ("-m", "nvflare.private.fed.app.server.runner_process"),
-            JobProcessArgs.WORKSPACE: ("-m", args.workspace),
-            JobProcessArgs.STARTUP_CONFIG_FILE: ("-s", "fed_server.json"),
-            JobProcessArgs.APP_ROOT: ("-r", app_root),
-            JobProcessArgs.AUTH_TOKEN: ("-t", token),
-            JobProcessArgs.TOKEN_SIGNATURE: ("-ts", signature),
-            JobProcessArgs.PARENT_URL: ("-p", str(cell.get_internal_listener_url())),
-            JobProcessArgs.ROOT_URL: ("-u", str(cell.get_root_url_for_child())),
-            JobProcessArgs.SSID: ("--ssid", str(server.ssid)),
-            JobProcessArgs.OPTIONS: ("--set", command_options),
-        }
-
-        # Pass the parent's listener connection-security mode through to the
-        # launched runner so its short-lived bootstrap CellNet child can connect
-        # back with the same transport/security settings before the normal job
-        # cell is created.
-        params = cell.get_internal_listener_params()
-        if params:
-            parent_conn_sec = params.get(ConnPropKey.CONNECTION_SECURITY)
-            if parent_conn_sec:
-                job_args[JobProcessArgs.PARENT_CONN_SEC] = ("--parent_conn_sec", parent_conn_sec)
-
-        fl_ctx.set_prop(key=FLContextKey.JOB_PROCESS_ARGS, value=job_args, private=True, sticky=False)
-        self.job_runner.bind_server_resource_generation(job_id, generation)
-        # Override only this context, leaving the parent's sticky arguments intact.
-        fl_ctx.remove_prop(FLContextKey.ARGS, force_removal=True)
-        fl_ctx.set_prop(FLContextKey.ARGS, args, private=True, sticky=False)
-        try:
-            job_handle = job_launcher.launch_job(job_meta, fl_ctx)
-            if job_handle is None:
-                raise RuntimeError(f"job launcher returned no job handle for job '{job_id}'")
-        except BaseException:
-            self.job_runner.discard_server_resource_generation(job_id, generation)
-            raise
-        finally:
-            fl_ctx.set_prop(FLContextKey.ARGS, parent_args, private=True, sticky=False)
-        self.logger.info(f"Launch job_id: {job.job_id}  with job launcher: {type(job_launcher)} ")
-
-        if not job_clients:
-            job_clients = self.client_manager.clients
-
-        with self.lock:
-            self.run_processes[job.job_id] = {
-                RunProcessKey.JOB_HANDLE: job_handle,
-                RunProcessKey.JOB_ID: job.job_id,
-                RunProcessKey.PARTICIPANTS: job_clients,
-            }
-
-        threading.Thread(target=self.wait_for_complete, args=[args.workspace, job.job_id, job_handle]).start()
-        return job_handle
 
     def get_job_clients(self, client_sites):
         job_clients = {}

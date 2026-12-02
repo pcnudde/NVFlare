@@ -1640,17 +1640,6 @@ def test_server_handoff_is_bound_and_accepted_before_finalization(tmp_path, traf
     assert not hasattr(runner, "f3_counters")
 
 
-def test_server_generation_discards_only_matching_failed_launch(tmp_path):
-    runner = JobRunner(workspace_root=str(tmp_path))
-    runner.bind_server_resource_generation("job-1", "old-launch")
-    runner.discard_server_resource_generation("job-1", "old-launch")
-    assert runner._server_resource_generations == {}
-
-    runner.bind_server_resource_generation("job-1", "new-launch")
-    runner.discard_server_resource_generation("job-1", "old-launch")
-    assert runner._server_resource_generations == {"job-1": "new-launch"}
-
-
 @pytest.mark.parametrize("bound_generation", [None, "new-launch"])
 def test_server_missing_generation_or_report_never_uses_old_or_unbound_file(tmp_path, bound_generation):
     runner = JobRunner(workspace_root=str(tmp_path))

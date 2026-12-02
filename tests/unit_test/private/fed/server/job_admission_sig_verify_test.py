@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for job_runner.py signature verification logic.
+"""Unit tests for the signature verification of job_admission.deploy_job.
 
-Tests cover the _deploy_job server-side signature verification path that replaced
+Tests cover the server-side signature verification path that replaced
 the old secure_train-based logic.
 """
 
@@ -25,7 +25,10 @@ import pytest
 from nvflare.apis.fl_constant import FLContextKey, SiteType
 from nvflare.apis.job_def import Job
 from nvflare.private.admin_defs import Message, MsgHeader, ReturnCode
-from nvflare.private.fed.server.job_runner import JobRunner
+from nvflare.private.fed.server.job_admission import deploy_job
+from nvflare.private.fed.utils.job_cert_utils import JOB_CERT_VALID_DAYS
+
+_ADMISSION = "nvflare.private.fed.server.job_admission"
 
 # ---------------------------------------------------------------------------
 # Helpers shared across tests
@@ -39,16 +42,10 @@ def _ok_reply():
 
 
 def _build_server_deploy_ctx(job_meta=None, *, app_dir=None, startup_dir=None):
-    """Build runner, fl_ctx, engine, job, and workspace for server-only deploy.
+    """Build fl_ctx, engine, job, and workspace for server-only deploy.
 
     Sets up a job that deploys to the SERVER participant only (no clients).
     """
-    runner = JobRunner(workspace_root="/tmp")
-    runner.log_info = MagicMock()
-    runner.log_warning = MagicMock()
-    runner.log_error = MagicMock()
-    runner.fire_event = MagicMock()
-
     if job_meta is None:
         job_meta = {}
 
@@ -72,6 +69,7 @@ def _build_server_deploy_ctx(job_meta=None, *, app_dir=None, startup_dir=None):
 
     fl_ctx = MagicMock()
     fl_ctx.get_engine.return_value = engine
+    fl_ctx.get_peer_context.return_value = None
     deploy_detail = []
 
     def _get_prop(key, *args, **kwargs):
@@ -91,19 +89,26 @@ def _build_server_deploy_ctx(job_meta=None, *, app_dir=None, startup_dir=None):
     workspace_mock.get_app_dir.return_value = app_dir or "/fake/app"
     workspace_mock.get_startup_kit_dir.return_value = startup_dir or "/fake/startup"
 
-    return runner, fl_ctx, engine, job, workspace_mock, deploy_detail
+    return fl_ctx, engine, job, workspace_mock, deploy_detail
 
 
-def _run_deploy_with_workspace(runner, job, fl_ctx, workspace_mock):
-    """Run _deploy_job with Workspace patched to workspace_mock and AppDeployer returning no error."""
+def _run_deploy_with_workspace(job, fl_ctx, workspace_mock):
+    """Run deploy_job with Workspace patched to workspace_mock and AppDeployer returning no error."""
     with (
-        patch("nvflare.private.fed.server.job_runner.Workspace", return_value=workspace_mock),
-        patch("nvflare.private.fed.server.job_runner.AppDeployer") as mock_deployer_cls,
+        patch(f"{_ADMISSION}.Workspace", return_value=workspace_mock),
+        patch(f"{_ADMISSION}.AppDeployer") as mock_deployer_cls,
     ):
         mock_deployer = MagicMock()
         mock_deployer.deploy.return_value = ""  # no error
         mock_deployer_cls.return_value = mock_deployer
-        return runner._deploy_job(job, {SiteType.SERVER: MagicMock()}, fl_ctx)
+        return deploy_job(
+            job,
+            {SiteType.SERVER: MagicMock()},
+            fl_ctx,
+            workspace_root="/tmp",
+            job_cert_valid_days=JOB_CERT_VALID_DAYS,
+            fire_event=MagicMock(),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -117,12 +122,12 @@ class TestSignedJobValid:
         sig_file = tmp_path / ".__nvfl_sig.json"
         sig_file.write_text('{"sig": "abc"}')
 
-        runner, fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
+        fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
             app_dir=str(tmp_path), startup_dir=str(tmp_path)
         )
 
-        with patch("nvflare.private.fed.server.job_runner.verify_folder_signature", return_value=True):
-            job_id, failed = _run_deploy_with_workspace(runner, job, fl_ctx, ws)
+        with patch(f"{_ADMISSION}.verify_folder_signature", return_value=True):
+            job_id, failed = _run_deploy_with_workspace(job, fl_ctx, ws)
 
         assert job_id == "test-job-1"
         assert failed == []
@@ -139,13 +144,13 @@ class TestSignedJobNoRootCA:
         sig_file = tmp_path / ".__nvfl_sig.json"
         sig_file.write_text('{"sig": "abc"}')
 
-        runner, fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
+        fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
             app_dir=str(tmp_path), startup_dir=str(tmp_path)
         )
 
-        with patch("nvflare.private.fed.server.job_runner.verify_folder_signature", return_value=False):
+        with patch(f"{_ADMISSION}.verify_folder_signature", return_value=False):
             with pytest.raises(RuntimeError, match="Failed to verify app"):
-                _run_deploy_with_workspace(runner, job, fl_ctx, ws)
+                _run_deploy_with_workspace(job, fl_ctx, ws)
 
 
 # ---------------------------------------------------------------------------
@@ -160,19 +165,19 @@ class TestUnsignedJobPolicyOn:
         root_ca = tmp_path / "rootCA.pem"
         root_ca.write_text("FAKECERT")
 
-        runner, fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
+        fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
             app_dir=str(tmp_path), startup_dir=str(tmp_path)
         )
 
         with pytest.raises(RuntimeError, match="UNSIGNED_JOB_REJECTED"):
-            _run_deploy_with_workspace(runner, job, fl_ctx, ws)
+            _run_deploy_with_workspace(job, fl_ctx, ws)
 
     def test_unsigned_job_error_message_in_deploy_detail(self, tmp_path):
         """The deploy_detail list must contain the rejection reason."""
         root_ca = tmp_path / "rootCA.pem"
         root_ca.write_text("FAKECERT")
 
-        runner, fl_ctx, engine, job, ws, captured_detail = _build_server_deploy_ctx(
+        fl_ctx, engine, job, ws, captured_detail = _build_server_deploy_ctx(
             app_dir=str(tmp_path), startup_dir=str(tmp_path)
         )
 
@@ -180,7 +185,7 @@ class TestUnsignedJobPolicyOn:
         detail_ref = []
         fl_ctx.set_prop.side_effect = lambda key, val, **kw: None
 
-        # Patch fl_ctx to track the detail list that _deploy_job writes to
+        # Patch fl_ctx to track the detail list that deploy_job writes to
         real_detail = []
         fl_ctx.get_prop.side_effect = lambda key, *a, **kw: (
             real_detail if key == FLContextKey.JOB_DEPLOY_DETAIL else None
@@ -188,7 +193,7 @@ class TestUnsignedJobPolicyOn:
         fl_ctx.set_prop.side_effect = lambda key, val, *a, **kw: real_detail.__class__  # no-op
 
         with pytest.raises(RuntimeError, match="UNSIGNED_JOB_REJECTED"):
-            _run_deploy_with_workspace(runner, job, fl_ctx, ws)
+            _run_deploy_with_workspace(job, fl_ctx, ws)
 
 
 # ---------------------------------------------------------------------------
@@ -204,11 +209,11 @@ class TestUnsignedJobPolicyOff:
         fed_server = tmp_path / "fed_server.json"
         fed_server.write_text(json.dumps({"require_signed_jobs": False}))
 
-        runner, fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
+        fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
             app_dir=str(tmp_path), startup_dir=str(tmp_path)
         )
 
-        job_id, failed = _run_deploy_with_workspace(runner, job, fl_ctx, ws)
+        job_id, failed = _run_deploy_with_workspace(job, fl_ctx, ws)
 
         assert job_id == "test-job-1"
         assert failed == []
@@ -224,11 +229,11 @@ class TestUnsignedJobSimulator:
         """No .__nvfl_sig.json, no rootCA.pem, no config → policy inferred False → deploy succeeds."""
         # tmp_path has neither rootCA.pem nor fed_server.json
 
-        runner, fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
+        fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
             app_dir=str(tmp_path), startup_dir=str(tmp_path)
         )
 
-        job_id, failed = _run_deploy_with_workspace(runner, job, fl_ctx, ws)
+        job_id, failed = _run_deploy_with_workspace(job, fl_ctx, ws)
 
         assert job_id == "test-job-1"
         assert failed == []
@@ -245,26 +250,26 @@ class TestTamperedSignature:
         sig_file = tmp_path / ".__nvfl_sig.json"
         sig_file.write_text('{"sig": "tampered"}')
 
-        runner, fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
+        fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
             app_dir=str(tmp_path), startup_dir=str(tmp_path)
         )
 
-        with patch("nvflare.private.fed.server.job_runner.verify_folder_signature", return_value=False):
+        with patch(f"{_ADMISSION}.verify_folder_signature", return_value=False):
             with pytest.raises(RuntimeError, match="Failed to verify app"):
-                _run_deploy_with_workspace(runner, job, fl_ctx, ws)
+                _run_deploy_with_workspace(job, fl_ctx, ws)
 
     def test_tampered_error_message_correct(self, tmp_path):
         """Error message must say 'signature verification failed', not 'UNSIGNED_JOB_REJECTED'."""
         sig_file = tmp_path / ".__nvfl_sig.json"
         sig_file.write_text('{"sig": "tampered"}')
 
-        runner, fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
+        fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
             app_dir=str(tmp_path), startup_dir=str(tmp_path)
         )
 
-        with patch("nvflare.private.fed.server.job_runner.verify_folder_signature", return_value=False):
+        with patch(f"{_ADMISSION}.verify_folder_signature", return_value=False):
             with pytest.raises(RuntimeError) as exc_info:
-                _run_deploy_with_workspace(runner, job, fl_ctx, ws)
+                _run_deploy_with_workspace(job, fl_ctx, ws)
 
         assert "signature verification failed" in str(exc_info.value)
         assert "UNSIGNED_JOB_REJECTED" not in str(exc_info.value)
@@ -281,24 +286,24 @@ class TestSecurityRegression:
         sig_file = tmp_path / ".__nvfl_sig.json"
         sig_file.write_text('{"sig": "bad"}')
 
-        runner, fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
+        fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
             app_dir=str(tmp_path), startup_dir=str(tmp_path)
         )
 
-        with patch("nvflare.private.fed.server.job_runner.verify_folder_signature", return_value=False):
+        with patch(f"{_ADMISSION}.verify_folder_signature", return_value=False):
             with pytest.raises(RuntimeError):
-                _run_deploy_with_workspace(runner, job, fl_ctx, ws)
+                _run_deploy_with_workspace(job, fl_ctx, ws)
 
     def test_good_sig_not_rejected(self, tmp_path):
         """Regression: a valid signature must not be rejected."""
         sig_file = tmp_path / ".__nvfl_sig.json"
         sig_file.write_text('{"sig": "valid"}')
 
-        runner, fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
+        fl_ctx, engine, job, ws, deploy_detail = _build_server_deploy_ctx(
             app_dir=str(tmp_path), startup_dir=str(tmp_path)
         )
 
-        with patch("nvflare.private.fed.server.job_runner.verify_folder_signature", return_value=True):
-            job_id, _ = _run_deploy_with_workspace(runner, job, fl_ctx, ws)
+        with patch(f"{_ADMISSION}.verify_folder_signature", return_value=True):
+            job_id, _ = _run_deploy_with_workspace(job, fl_ctx, ws)
 
         assert job_id == "test-job-1"

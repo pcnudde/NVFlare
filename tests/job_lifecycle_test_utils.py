@@ -767,6 +767,31 @@ class _AdminServer:
             return []
         return [ClientReply(token, site, requests[token], replies[site]) for token, site in connected.items()]
 
+    def deploy_to_sites(self, job, sites, fl_ctx):
+        """The ``deploy`` step of a job's start: no app is unpacked on the server, the client sites are asked.
+
+        As ``job_admission.deploy_job``, it returns the sites that refuse, and
+        fails when they break the site policy of the job.
+        """
+        self._process.at("deploy")
+        clients, _ = self.sai.validate_targets([site for site in sites if site != SiteType.SERVER])
+        requests = {}
+        for client in clients:
+            requests[client.token] = Message(topic=TrainingTopic.DEPLOY, body=b"")
+            requests[client.token].set_header(RequestHeader.JOB_ID, job.job_id)
+        replies = self.send_requests(requests, fl_ctx, timeout_secs=self.timeout)
+        refused = {
+            reply.client_name: reply.reply.body
+            for reply in replies
+            if reply.reply.get_header(MsgHeader.RETURN_CODE) != AdminReturnCode.OK
+        }
+        detail = [f"{reply.client_name}: {refused.get(reply.client_name, 'OK')}" for reply in replies]
+        fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, detail)
+        too_few = job.min_sites and len(replies) - len(refused) < job.min_sites
+        if too_few or set(refused).intersection(job.required_sites or ()):
+            raise RuntimeError("deploy failure", detail)
+        return job.job_id, list(refused)
+
 
 class _JobStore:
     """The job manager as one server process reaches it.
@@ -814,6 +839,11 @@ class _JobStore:
         elif is_terminal_job_status(status):
             self._process.at("publish")
         self._process.require_alive()
+
+
+def _deploy_job(job, sites, fl_ctx, **_):
+    """In place of ``job_admission.deploy_job``, as the job runner calls it with the engine of its process."""
+    return fl_ctx.get_engine().server.admin_server.deploy_to_sites(job, sites, fl_ctx)
 
 
 def _archive_workspace(job_manager, workspace, job_id, client_names, fl_ctx):
@@ -885,7 +915,6 @@ class _ServerProcess:
         self.server._stop_event = _SweepStop()
         self.sweep = self.server._stop_event.loop
         runner, engine, as_worker = self.runner, self.engine, threads.as_worker
-        runner._deploy_job = self._deploy
         runner._job_complete_process = as_worker("finalizer", runner._job_complete_process, self, loop=self.finalizer)
         runner.stop = self._waking(runner.stop)
         runner.stop_all_runs = self._waking(runner.stop_all_runs)
@@ -967,32 +996,6 @@ class _ServerProcess:
             fl_shutdown()
 
         return stop
-
-    def _deploy(self, job, sites, fl_ctx):
-        """In place of ``JobRunner._deploy_job``: no app is unpacked on the server, the client sites are asked.
-
-        As there, sites that refuse are returned, and the deploy fails when
-        they break the site policy of the job.
-        """
-        self.at("deploy")
-        clients, _ = self.engine.validate_targets([site for site in sites if site != SiteType.SERVER])
-        requests = {}
-        for client in clients:
-            requests[client.token] = Message(topic=TrainingTopic.DEPLOY, body=b"")
-            requests[client.token].set_header(RequestHeader.JOB_ID, job.job_id)
-        admin_server = self.server.admin_server
-        replies = admin_server.send_requests(requests, fl_ctx, timeout_secs=admin_server.timeout)
-        refused = {
-            reply.client_name: reply.reply.body
-            for reply in replies
-            if reply.reply.get_header(MsgHeader.RETURN_CODE) != AdminReturnCode.OK
-        }
-        detail = [f"{reply.client_name}: {refused.get(reply.client_name, 'OK')}" for reply in replies]
-        fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, detail)
-        too_few = job.min_sites and len(replies) - len(refused) < job.min_sites
-        if too_few or set(refused).intersection(job.required_sites or ()):
-            raise RuntimeError("deploy failure", detail)
-        return job.job_id, list(refused)
 
     def _launch_server_job(self, fl_ctx, job=None, job_clients=None):
         """In place of ``ServerEngine.start_app_on_server``: a fake server job, watched by the real exit watcher."""
@@ -1080,6 +1083,7 @@ class SPScenario:
         self._tokens = {}
         # The audit service belongs to the test process, not to the server that a scenario stops.
         monkeypatch.setattr(server_engine_module, "security_close", lambda: None)
+        monkeypatch.setattr(job_runner_module, "deploy_job", _deploy_job)
         monkeypatch.setattr(job_runner_module, "archive_workspace", _archive_workspace)
         self._server = self._new_server()
         try:

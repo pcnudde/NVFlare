@@ -182,10 +182,11 @@ Slurm flags remain site/study-owned.
 
 ### 3.3 Server Side (`ServerEngine`)
 
-Location: `nvflare/private/fed/server/server_engine.py`
+Location: `nvflare/private/fed/server/job_admission.py` (steps 1 to 4), called by
+`ServerEngine.start_app_on_server` in `nvflare/private/fed/server/server_engine.py` (steps 5 and 6)
 
 ```
-_start_runner_process(job, job_clients, fl_ctx)
+launch_server_job(job, fl_ctx)
 │
 ├─ 1. job_launcher = get_job_launcher(job.meta, fl_ctx)
 │     (fires BEFORE_JOB_LAUNCH; JOB_PROCESS_ARGS not yet set)

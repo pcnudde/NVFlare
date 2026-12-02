@@ -12,38 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 import threading
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 from nvflare.apis.client import Client
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
-    AdminCommandNames,
     ConfigVarName,
     FLContextKey,
     RunProcessKey,
-    SecureTrainConst,
     SiteType,
     SystemComponents,
     SystemConfigs,
 )
 from nvflare.apis.fl_context import FLContext
-from nvflare.apis.job_def import ALL_SITES, Job, JobMetaKey, RunStatus
+from nvflare.apis.job_def import Job, JobMetaKey, RunStatus
 from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.apis.job_scheduler_spec import DispatchInfo
-from nvflare.apis.workspace import Workspace
 from nvflare.fuel.common.exit_codes import ProcessExitCode
-from nvflare.fuel.f3.cellnet.fqcn import FQCN
-from nvflare.fuel.f3.cellnet.identity import get_cert_common_name_from_file
 from nvflare.fuel.utils.archive_source import ArchivePlatformUnsupported
 from nvflare.fuel.utils.config_service import ConfigService
-from nvflare.lighter.tool_consts import NVFLARE_SIG_FILE
-from nvflare.lighter.utils import verify_folder_signature
-from nvflare.private.admin_defs import Message, MsgHeader, ReturnCode
+from nvflare.private.admin_defs import Message
 from nvflare.private.defs import RequestHeader, TrainingTopic
 from nvflare.private.fed.resource_stats.collector import assemble_participant_summary
 from nvflare.private.fed.resource_stats.coordinator import (
@@ -58,21 +50,14 @@ from nvflare.private.fed.resource_stats.handoff import (
 )
 from nvflare.private.fed.resource_stats.message_traffic import retire_job_traffic
 from nvflare.private.fed.server.admin import check_client_replies
+from nvflare.private.fed.server.job_admission import deploy_job
 from nvflare.private.fed.server.job_archive import (
     ArchiveState,
     archive_workspace,
     job_client_names,
     remove_archive_sources,
 )
-from nvflare.private.fed.utils.app_deployer import AppDeployer
-from nvflare.private.fed.utils.fed_utils import extract_participants, require_signed_jobs, set_message_security_data
-from nvflare.private.fed.utils.job_cert_utils import (
-    JOB_CERT_VALID_DAYS,
-    JobCertError,
-    load_job_cert_issuer,
-    pack_job_cert_header,
-    write_job_cert,
-)
+from nvflare.private.fed.utils.job_cert_utils import JOB_CERT_VALID_DAYS
 from nvflare.security.logging import secure_format_exception
 
 WORKSPACE_SAVE_RETRY_GRACE_TIME = 60
@@ -188,11 +173,6 @@ class JobRunner(FLComponent):
         with self.lock:
             self._server_resource_generations[job_id] = generation
 
-    def discard_server_resource_generation(self, job_id: str, generation: str) -> None:
-        with self.lock:
-            if self._server_resource_generations.get(job_id) == generation:
-                self._server_resource_generations.pop(job_id, None)
-
     def _accept_server_resource_report(self, job_id: str, fl_ctx: FLContext) -> None:
         """Use the parent-owned launch generation to consume the server-child report."""
 
@@ -230,185 +210,6 @@ class JobRunner(FLComponent):
             self.scheduler = engine.get_component(SystemComponents.JOB_SCHEDULER)
         elif event_type == EventType.SYSTEM_END:
             self.stop()
-
-    @staticmethod
-    def _make_deploy_message(job: Job, app_data, app_name, fl_ctx):
-        message = Message(topic=TrainingTopic.DEPLOY, body=app_data)
-        message.set_header(RequestHeader.REQUIRE_AUTHZ, "true")
-
-        message.set_header(RequestHeader.ADMIN_COMMAND, AdminCommandNames.SUBMIT_JOB)
-        message.set_header(RequestHeader.JOB_ID, job.job_id)
-        message.set_header(RequestHeader.APP_NAME, app_name)
-
-        set_message_security_data(message, job, fl_ctx)
-        return message
-
-    def _deploy_job(self, job: Job, sites: dict, fl_ctx: FLContext) -> Tuple[str, list]:
-        """Deploy the application to the list of participants
-
-        Args:
-            job: job to be deployed
-            sites: participating sites
-            fl_ctx: FLContext
-
-        Returns:  job id, failed_clients
-
-        """
-        fl_ctx.remove_prop(FLContextKey.JOB_RUN_NUMBER)
-        fl_ctx.remove_prop(FLContextKey.JOB_DEPLOY_DETAIL)
-        engine = fl_ctx.get_engine()
-        run_number = job.job_id
-        fl_ctx.set_prop(FLContextKey.JOB_RUN_NUMBER, run_number)
-        workspace = Workspace(root_dir=self.workspace_root, site_name=SiteType.SERVER)
-
-        client_deploy_requests = {}
-        client_token_to_name = {}
-        client_token_to_reply = {}
-        deploy_detail = []
-        fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, deploy_detail)
-
-        job_cert_issuer = None
-        if fl_ctx.get_prop(FLContextKey.SECURE_MODE, False):
-            # secure jobs run only on per-job credentials: a missing or expiring job CA fails the deploy
-            try:
-                job_cert_issuer = load_job_cert_issuer(workspace.get_startup_kit_dir())
-            except JobCertError as e:
-                deploy_detail.append(f"server: {e}")
-                raise RuntimeError(f"cannot issue job credentials: {e}") from e
-
-        for app_name, participants in job.get_deployment().items():
-            app_data = job.get_application(app_name, fl_ctx)
-            participants = extract_participants(participants)
-
-            if len(participants) == 1 and participants[0].upper() == ALL_SITES:
-                participants = [SiteType.SERVER]
-                participants.extend([client.name for client in engine.get_clients()])
-
-            client_sites = []
-            for p in participants:
-                if p == SiteType.SERVER:
-                    self.fire_event(EventType.DEPLOY_JOB_TO_SERVER, fl_ctx)
-                    app_deployer = AppDeployer()
-                    err = app_deployer.deploy(
-                        app_name=app_name,
-                        workspace=workspace,
-                        job_id=job.job_id,
-                        job_meta=job.meta,
-                        app_data=app_data,
-                        fl_ctx=fl_ctx,
-                    )
-                    if err:
-                        deploy_detail.append(f"server: {err}")
-                        raise RuntimeError(f"Failed to deploy app '{app_name}': {err}")
-
-                    app_path = workspace.get_app_dir(job.job_id)
-                    root_ca_path = os.path.join(workspace.get_startup_kit_dir(), "rootCA.pem")
-                    sig_file = os.path.join(app_path, NVFLARE_SIG_FILE)
-                    if os.path.exists(sig_file):
-                        if not verify_folder_signature(app_path, root_ca_path):
-                            err = "job signature verification failed"
-                            deploy_detail.append(f"server: {err}")
-                            raise RuntimeError(f"Failed to verify app '{app_name}': {err}")
-                    elif require_signed_jobs(workspace):
-                        err = "unsigned job rejected — require_signed_jobs is enabled"
-                        deploy_detail.append(f"server: {err}")
-                        raise RuntimeError(f"UNSIGNED_JOB_REJECTED: {err}")
-
-                    self.log_info(
-                        fl_ctx, f"Application {app_name} deployed to the server for job: {run_number}", fire_event=False
-                    )
-                    deploy_detail.append("server: OK")
-                else:
-                    if p in sites:
-                        client_sites.append(p)
-
-            if client_sites:
-                self.fire_event(EventType.DEPLOY_JOB_TO_CLIENT, fl_ctx)
-                clients, invalid_inputs = engine.validate_targets(client_sites)
-
-                if invalid_inputs:
-                    deploy_detail.append("invalid_clients: {}".format(",".join(invalid_inputs)))
-                    raise RuntimeError(f"unknown clients: {invalid_inputs}.")
-
-                # each site receives only its own job credential, so the deploy message is per site
-                # (the app bytes stay shared). c.name equals the CN of the client's registered
-                # cert (registration enforces CN == client name)
-                job_creds = {}
-                if job_cert_issuer:
-                    site_owners = {c.name: c.get_fqcn() or c.name for c in clients}
-                    job_creds = job_cert_issuer.issue_many(site_owners, job.job_id, self.job_cert_valid_days)
-
-                for c in clients:
-                    assert isinstance(c, Client)
-                    client_token_to_name[c.token] = c.name
-                    client_request = self._make_deploy_message(job, app_data, app_name, fl_ctx)
-                    if c.name in job_creds:
-                        client_request.set_header(RequestHeader.JOB_CERT, pack_job_cert_header(*job_creds[c.name]))
-                    client_deploy_requests[c.token] = client_request
-                    client_token_to_reply[c.token] = None
-
-                display_sites = ",".join(client_sites)
-                self.log_info(
-                    fl_ctx,
-                    f"App {app_name} to be deployed to the clients: {display_sites} for run: {run_number}",
-                    fire_event=False,
-                )
-
-        if job_cert_issuer:
-            # write the SJ credential only after all apps are deployed: AppDeployer wipes the
-            # run dir. The SJ cert must present the CN of the site's server cert — that is the
-            # identity peers expect for server FQCNs (fl_ctx.get_identity_name() is the literal
-            # "server")
-            server_cert_path = fl_ctx.get_prop(FLContextKey.SERVER_CONFIG)[0][SecureTrainConst.SSL_CERT]
-            server_cn = get_cert_common_name_from_file(server_cert_path)
-            cert_pem, key_pem = job_cert_issuer.issue(server_cn, job.job_id, FQCN.ROOT_SERVER, self.job_cert_valid_days)
-            write_job_cert(workspace.get_run_dir(job.job_id), cert_pem, key_pem)
-
-        abort_job = False
-        failed_clients = []
-        if client_deploy_requests:
-            engine = fl_ctx.get_engine()
-            admin_server = engine.server.admin_server
-            client_token_to_reply = admin_server.send_requests_and_get_reply_dict(
-                client_deploy_requests, timeout_secs=admin_server.timeout
-            )
-
-            # check replies and see whether required clients are okay
-            for client_token, reply in client_token_to_reply.items():
-                client_name = client_token_to_name[client_token]
-                if reply:
-                    assert isinstance(reply, Message)
-                    rc = reply.get_header(MsgHeader.RETURN_CODE, ReturnCode.OK)
-                    if rc != ReturnCode.OK:
-                        failed_clients.append(client_name)
-                        deploy_detail.append(f"{client_name}: {reply.body}")
-                    else:
-                        deploy_detail.append(f"{client_name}: OK")
-                else:
-                    # No reply means the client timed out during deployment.
-                    # Count this as a failure so the min_sites / required_sites check
-                    # can decide whether to abort, rather than silently treating a
-                    # timed-out client as successfully deployed.
-                    failed_clients.append(client_name)
-                    deploy_detail.append(f"{client_name}: no reply (deployment timeout)")
-
-            # see whether any of the failed clients are required
-            if failed_clients:
-                num_ok_sites = len(client_deploy_requests) - len(failed_clients)
-                if job.min_sites and num_ok_sites < job.min_sites:
-                    abort_job = True
-                    deploy_detail.append(f"num_ok_sites {num_ok_sites} < required_min_sites {job.min_sites}")
-                elif job.required_sites:
-                    for c in failed_clients:
-                        if c in job.required_sites:
-                            abort_job = True
-                            deploy_detail.append(f"failed to deploy to required client {c}")
-
-        if abort_job:
-            raise RuntimeError("deploy failure", deploy_detail)
-
-        self.fire_event(EventType.JOB_DEPLOYED, fl_ctx)
-        return run_number, failed_clients
 
     def _start_run(
         self,
@@ -799,7 +600,14 @@ class JobRunner(FLComponent):
                         try:
                             self.log_info(fl_ctx, f"Got the job: {ready_job.job_id} from the scheduler to run")
                             fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, ready_job.job_id, sticky=False)
-                            job_id, failed_clients = self._deploy_job(ready_job, sites, fl_ctx)
+                            job_id, failed_clients = deploy_job(
+                                ready_job,
+                                sites,
+                                fl_ctx,
+                                workspace_root=self.workspace_root,
+                                job_cert_valid_days=self.job_cert_valid_days,
+                                fire_event=self.fire_event,
+                            )
                             # Claim start atomically with pre-run abort. Once claimed, abort
                             # returns busy until startup finishes; deployment and launch stay unlocked.
                             with self._start_lock:

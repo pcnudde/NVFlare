@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 import json
 import shlex
 import tempfile
@@ -33,6 +34,7 @@ from nvflare.apis.fl_constant import (
     SystemConfigs,
 )
 from nvflare.apis.fl_context import FLContext, FLContextManager
+from nvflare.apis.job_def import Job
 from nvflare.apis.job_launcher_spec import JobProcessArgs, JobReturnCode
 from nvflare.apis.shareable import ReturnCode, Shareable
 from nvflare.apis.workspace import Workspace
@@ -47,6 +49,7 @@ from nvflare.private.defs import CellChannel
 from nvflare.private.fed.app.server.runner_process import parse_arguments as parse_server_job_arguments
 from nvflare.private.fed.server import server_engine
 from nvflare.private.fed.server.client_manager import ClientManager
+from nvflare.private.fed.server.job_admission import launch_server_job
 from nvflare.private.fed.server.job_roster import SUSPECT_MIN_GRACE, JobRoster, RosterReason, SiteStatus
 from nvflare.private.fed.server.job_runner import JobRunner
 from nvflare.private.fed.server.message_send import ClientReply
@@ -56,12 +59,12 @@ from nvflare.utils.job_launcher_utils import generate_server_command, get_creden
 
 
 def _make_server_job_launch(tmp_path, job_meta=None, deployed_job_meta=None, options=()):
-    """Builds the engine, job and context that ``ServerEngine._start_runner_process`` launches a server job from."""
-    job = SimpleNamespace(job_id="job-1", meta=job_meta or {})
+    """Builds the job and context that ``job_admission.launch_server_job`` launches a server job from."""
+    job = Job(job_id="job-1", resource_spec={}, deploy_map={}, meta=job_meta or {})
     tmp_path.joinpath("startup").mkdir()
     tmp_path.joinpath("local").mkdir()
     workspace = Workspace(str(tmp_path), site_name=SiteType.SERVER)
-    Path(workspace.get_run_dir(job.job_id)).mkdir(parents=True)
+    Path(workspace.get_app_dir(job.job_id)).mkdir(parents=True)
     with open(workspace.get_job_meta_path(job.job_id), "w") as f:
         json.dump(deployed_job_meta or {}, f)
 
@@ -70,35 +73,20 @@ def _make_server_job_launch(tmp_path, job_meta=None, deployed_job_meta=None, opt
     cell.get_internal_listener_url.return_value = "tcp://server:8002"
     cell.get_root_url_for_child.return_value = "tcp://server:8003"
     cell.get_internal_listener_params.return_value = {}
-    site = SimpleNamespace(cell=cell, ssid="ssid")
+    site = SimpleNamespace(cell=cell, ssid="ssid", sign_auth_token=MagicMock(return_value="signature"))
     context_manager = FLContextManager(private_stickers={FLContextKey.ARGS: args})
     fl_ctx = context_manager.new_context()
     fl_ctx.set_prop(FLContextKey.WORKSPACE_OBJECT, workspace, private=True, sticky=False)
     fl_ctx.set_prop(FLContextKey.SITE_OBJ, site, private=True, sticky=False)
-
-    engine = ServerEngine.__new__(ServerEngine)
-    engine.server = MagicMock()
-    engine.server.sign_auth_token.return_value = "signature"
-    engine.job_runner = JobRunner(str(tmp_path))
-    engine.job_runner.bind_server_resource_generation = MagicMock(
-        wraps=engine.job_runner.bind_server_resource_generation
-    )
-    engine.job_runner.discard_server_resource_generation = MagicMock(
-        wraps=engine.job_runner.discard_server_resource_generation
-    )
-    engine.client_manager = SimpleNamespace(clients={})
-    engine.lock = threading.Lock()
-    engine.run_processes = {}
-    engine.logger = MagicMock()
-    return SimpleNamespace(engine=engine, job=job, args=args, context_manager=context_manager, fl_ctx=fl_ctx)
+    return SimpleNamespace(job=job, args=args, context_manager=context_manager, fl_ctx=fl_ctx)
 
 
 @pytest.mark.parametrize(
     ("stored_byoc", "deployed_byoc", "expected_byoc"),
     [(None, True, True), (True, False, False)],
 )
-@pytest.mark.parametrize("launch_failure", [None, "error", "stale-error", "no-handle"])
-def test_start_runner_process_uses_deployed_byoc_decision(
+@pytest.mark.parametrize("launch_failure", [None, "error", "no-handle"])
+def test_launch_server_job_uses_deployed_byoc_decision(
     tmp_path, stored_byoc, deployed_byoc, expected_byoc, launch_failure
 ):
     job_meta = {"launcher_spec": {"default": {"docker": {"entrypoint": "/bin/sh"}}}}
@@ -111,68 +99,48 @@ def test_start_runner_process_uses_deployed_byoc_decision(
         r"path=C:\data",
     ]
     launch = _make_server_job_launch(tmp_path, job_meta, {AppValidationKey.BYOC: deployed_byoc}, original_options)
-    engine, job, args, context_manager, fl_ctx = (
-        launch.engine,
-        launch.job,
-        launch.args,
-        launch.context_manager,
-        launch.fl_ctx,
-    )
-    job_id = job.job_id
+    job, args, context_manager, fl_ctx = launch.job, launch.args, launch.context_manager, launch.fl_ctx
+    stored_job_meta = copy.deepcopy(job.meta)
 
     launcher = MagicMock()
     launcher.launch_job.return_value = MagicMock()
+    launch_options = []
 
-    def check_generation_binding(*_):
-        engine.job_runner.bind_server_resource_generation.assert_called_once()
-        _, generation = engine.job_runner.bind_server_resource_generation.call_args.args
-        assert f"resource_launch_generation={generation}" in fl_ctx.get_prop(FLContextKey.ARGS).set
-        assert "resource_launch_generation=stale" not in fl_ctx.get_prop(FLContextKey.ARGS).set
+    def check_launch_context(*_):
+        launch_options.extend(fl_ctx.get_prop(FLContextKey.ARGS).set)
         assert context_manager.new_context().get_prop(FLContextKey.ARGS) is args
-        if launch_failure == "stale-error":
-            engine.job_runner.bind_server_resource_generation(job_id, "newer-launch")
-        if launch_failure in {"error", "stale-error"}:
+        if launch_failure == "error":
             raise RuntimeError("launch failed")
         if launch_failure == "no-handle":
             return None
         return launcher.launch_job.return_value
 
-    launcher.launch_job.side_effect = check_generation_binding
-    with (
-        patch("nvflare.private.fed.server.server_engine.get_job_launcher", return_value=launcher) as get_launcher,
-        patch("nvflare.private.fed.server.server_engine.threading.Thread") as thread_cls,
-    ):
+    launcher.launch_job.side_effect = check_launch_context
+    with patch("nvflare.private.fed.server.job_admission.get_job_launcher", return_value=launcher) as get_launcher:
         if launch_failure:
             message = "no job handle" if launch_failure == "no-handle" else "launch failed"
             with pytest.raises(RuntimeError, match=message):
-                engine._start_runner_process(job, {}, fl_ctx)
+                launch_server_job(job, fl_ctx)
         else:
-            engine._start_runner_process(job, {}, fl_ctx)
+            job_handle, generation = launch_server_job(job, fl_ctx)
 
     assert context_manager.new_context().get_prop(FLContextKey.ARGS) is args
     assert fl_ctx.get_prop(FLContextKey.ARGS) is args
     assert args.set == original_options
+    assert "resource_launch_generation=stale" not in launch_options
+    assert len([option for option in launch_options if option.startswith("resource_launch_generation=")]) == 1
     if launch_failure:
-        bound_job, generation = engine.job_runner.bind_server_resource_generation.call_args_list[0].args
-        engine.job_runner.discard_server_resource_generation.assert_called_once_with(bound_job, generation)
-        assert engine.job_runner._server_resource_generations == (
-            {job_id: "newer-launch"} if launch_failure == "stale-error" else {}
-        )
-        assert engine.run_processes == {}
-        thread_cls.return_value.start.assert_not_called()
         return
-    engine.job_runner.discard_server_resource_generation.assert_not_called()
+    assert job_handle is launcher.launch_job.return_value
+    assert f"resource_launch_generation={generation}" in launch_options
     launch_meta = launcher.launch_job.call_args.args[0]
     assert launch_meta.get(AppValidationKey.BYOC, False) is expected_byoc
     assert get_launcher.call_args.args[0] == launch_meta
-    assert job.meta == job_meta
-    thread_cls.return_value.start.assert_called_once()
+    assert job.meta == stored_job_meta
     job_args = fl_ctx.get_prop(FLContextKey.JOB_PROCESS_ARGS)
     options = job_args[JobProcessArgs.OPTIONS][1]
     assert shlex.split(options, comments=False)[:3] == original_options[1:]
     assert "resource_prior_attempt_incomplete" not in options
-    bound_job, generation = engine.job_runner.bind_server_resource_generation.call_args.args
-    assert bound_job == job_id
     assert f"resource_launch_generation={generation}" in options
     assert "resource_launch_generation=stale" not in options
 
@@ -180,11 +148,8 @@ def test_start_runner_process_uses_deployed_byoc_decision(
 def test_server_job_args_have_no_service_host_or_port(tmp_path, monkeypatch):
     launch = _make_server_job_launch(tmp_path)
 
-    with (
-        patch("nvflare.private.fed.server.server_engine.get_job_launcher", return_value=MagicMock()),
-        patch("nvflare.private.fed.server.server_engine.threading.Thread"),
-    ):
-        launch.engine._start_runner_process(launch.job, {}, launch.fl_ctx)
+    with patch("nvflare.private.fed.server.job_admission.get_job_launcher", return_value=MagicMock()):
+        launch_server_job(launch.job, launch.fl_ctx)
 
     job_args = launch.fl_ctx.get_prop(FLContextKey.JOB_PROCESS_ARGS)
     assert "service_host" not in job_args
@@ -202,14 +167,11 @@ def test_server_job_args_have_no_service_host_or_port(tmp_path, monkeypatch):
     assert (parsed.job_id, parsed.ssid, parsed.token_signature) == ("job-1", "ssid", "signature")
 
 
-def test_start_runner_process_emits_no_snapshot_options(tmp_path):
+def test_launch_server_job_emits_no_snapshot_options(tmp_path):
     launch = _make_server_job_launch(tmp_path, options=["data_dir=/data"])
 
-    with (
-        patch("nvflare.private.fed.server.server_engine.get_job_launcher", return_value=MagicMock()),
-        patch("nvflare.private.fed.server.server_engine.threading.Thread"),
-    ):
-        launch.engine._start_runner_process(launch.job, {}, launch.fl_ctx)
+    with patch("nvflare.private.fed.server.job_admission.get_job_launcher", return_value=MagicMock()):
+        launch_server_job(launch.job, launch.fl_ctx)
 
     job_args = launch.fl_ctx.get_prop(FLContextKey.JOB_PROCESS_ARGS)
     options = parse_vars(shlex.split(job_args[JobProcessArgs.OPTIONS][1]))
@@ -218,7 +180,7 @@ def test_start_runner_process_emits_no_snapshot_options(tmp_path):
     assert "resource_prior_attempt_incomplete" not in options
 
 
-def test_start_runner_process_requires_deployed_job_metadata(tmp_path):
+def test_launch_server_job_requires_deployed_job_metadata(tmp_path):
     tmp_path.joinpath("startup").mkdir()
     tmp_path.joinpath("local").mkdir()
     workspace = Workspace(str(tmp_path), site_name=SiteType.SERVER)
@@ -226,9 +188,66 @@ def test_start_runner_process_requires_deployed_job_metadata(tmp_path):
     fl_ctx.set_prop(FLContextKey.WORKSPACE_OBJECT, workspace, private=True, sticky=False)
     job = SimpleNamespace(job_id="job-1", meta={})
 
-    engine = ServerEngine.__new__(ServerEngine)
     with pytest.raises(RuntimeError, match="missing deployed job metadata file for server job 'job-1'"):
-        engine._start_runner_process(job, {}, fl_ctx)
+        launch_server_job(job, fl_ctx)
+
+
+def _make_server_job_start(tmp_path):
+    """Builds the engine that ``ServerEngine.start_app_on_server`` starts the deployed server job of ``job`` on."""
+    launch = _make_server_job_launch(tmp_path)
+    engine = ServerEngine.__new__(ServerEngine)
+    engine.args = launch.args
+    engine.job_runner = JobRunner(str(tmp_path))
+    engine.client_manager = SimpleNamespace(clients={"token-1": MagicMock()})
+    engine.lock = threading.Lock()
+    engine.run_processes = {}
+    return SimpleNamespace(engine=engine, job=launch.job, fl_ctx=launch.fl_ctx)
+
+
+def test_start_app_on_server_tracks_the_launched_server_job(tmp_path):
+    start = _make_server_job_start(tmp_path)
+    engine, job = start.engine, start.job
+    job_handle = MagicMock()
+
+    with (
+        patch(
+            "nvflare.private.fed.server.server_engine.launch_server_job", return_value=(job_handle, "launch-1")
+        ) as launch,
+        patch("nvflare.private.fed.server.server_engine.threading.Thread") as thread_cls,
+    ):
+        error = engine.start_app_on_server(start.fl_ctx, job=job, job_clients={})
+
+    assert error == ""
+    launch.assert_called_once_with(job, start.fl_ctx)
+    assert engine.job_runner._server_resource_generations == {job.job_id: "launch-1"}
+    assert engine.run_processes == {
+        job.job_id: {
+            RunProcessKey.JOB_HANDLE: job_handle,
+            RunProcessKey.JOB_ID: job.job_id,
+            RunProcessKey.PARTICIPANTS: engine.client_manager.clients,
+        }
+    }
+    assert thread_cls.call_args.kwargs == {
+        "target": engine.wait_for_complete,
+        "args": [str(tmp_path), job.job_id, job_handle],
+    }
+    thread_cls.return_value.start.assert_called_once()
+
+
+def test_start_app_on_server_tracks_nothing_when_the_launch_fails(tmp_path):
+    start = _make_server_job_start(tmp_path)
+    engine = start.engine
+
+    with (
+        patch("nvflare.private.fed.server.server_engine.launch_server_job", side_effect=RuntimeError("launch failed")),
+        patch("nvflare.private.fed.server.server_engine.threading.Thread") as thread_cls,
+        pytest.raises(RuntimeError, match="launch failed"),
+    ):
+        engine.start_app_on_server(start.fl_ctx, job=start.job, job_clients={})
+
+    assert engine.job_runner._server_resource_generations == {}
+    assert engine.run_processes == {}
+    thread_cls.assert_not_called()
 
 
 def _make_cancel_resource_reply(reply=None):
