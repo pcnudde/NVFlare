@@ -49,7 +49,6 @@ from .task_manager import TaskCheckStatus, TaskManager
 
 _TASK_KEY_ENGINE = "___engine"
 _TASK_KEY_MANAGER = "___mgr"
-_TASK_KEY_DONE = "___done"
 # threading.Event in task.props, set when the task has fully left the communicator
 _TASK_KEY_RETIRED = "___retired"
 _CLIENT_TASK_RESULT_RECEIVED = "___result_received"
@@ -1613,30 +1612,27 @@ class WFCommServer(FLComponent, WFCommSpec):
 
         return dead_clients
 
-    @staticmethod
-    def _process_finished_task(task, func):
-        def wrap(*args, **kwargs):
-            if func:
-                func(*args, **kwargs)
-            task.props[_TASK_KEY_DONE] = True
-
-        return wrap
-
     def wait_for_task(self, task: Task, abort_signal: Signal):
-        task.props[_TASK_KEY_DONE] = False
-        task.task_done_cb = self._process_finished_task(task=task, func=task.task_done_cb)
-        while True:
-            if task.completion_status is not None:
-                break
+        """Block until the task has fully left the communicator.
 
+        The task monitor retires a task only after its task_done_cb has returned, so a caller that is released
+        by the end of the task sees everything the callback did.
+
+        The wait also ends when abort_signal is triggered or the run is finalized, whether or not task_done_cb
+        has run. An abort gives a task that has no completion status the status ABORTED.
+
+        Args:
+            task (Task): the task to wait for
+            abort_signal (Signal): when triggered, this method returns. May be None.
+        """
+        retired = self._retired_event(task)
+        while not retired.is_set():
             if abort_signal and abort_signal.triggered:
                 self._complete_task(task, TaskCompletionStatus.ABORTED)
-                break
-
-            task_done = task.props.get(_TASK_KEY_DONE, False)
-            if task_done:
-                break
-            time.sleep(self._task_check_period)
+                return
+            if self._stopped.is_set():
+                return
+            retired.wait(self._task_check_period)
 
     def _job_policy_violated(self):
         if not self._engine:

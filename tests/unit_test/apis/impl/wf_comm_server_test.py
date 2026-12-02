@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -36,10 +38,12 @@ from nvflare.app_common.workflows.cross_site_model_eval import CrossSiteModelEva
 from nvflare.app_common.workflows.fedavg import FedAvg
 from nvflare.app_common.workflows.scatter_and_gather import ScatterAndGather
 from nvflare.security.logging import SECURE_LOGGING_VAR_NAME
-from tests.timing_utils import ManualClock, join_thread, wait_for
+from tests.timing_utils import ManualClock, ThreadGroup, join_thread, wait_for
 
 # A monitor tick no test waits out: a monitor that is stopped promptly was woken, not timed out.
 _TICK_BEYOND_ANY_TEST = 60.0
+# How long a waiter is watched to show that it stays blocked while nothing can release it.
+_BLOCKED_WAITER_OBSERVATION = 0.1
 
 
 def _make_wf_comm(clients, dead_names, min_sites=1, required_sites=None):
@@ -1146,6 +1150,132 @@ def test_finalize_run_is_idempotent_and_joins_monitor(monitored_system):
     not_initialized.wf.finalize_run(not_initialized.new_context())
     assert pending.completion_status == TaskCompletionStatus.CANCELLED
     assert not_initialized.wf.get_num_standing_tasks() == 0
+
+
+class _WatchedSignal(Signal):
+    """An abort signal that counts how often a waiter looked at it."""
+
+    def __init__(self):
+        super().__init__()
+        self.reads = 0
+
+    @property
+    def triggered(self):
+        self.reads += 1
+        return super().triggered
+
+
+@contextmanager
+def _waiters_released_by_the_run(end_leftover):
+    """Runs wait_for_task calls that the run under test has to release.
+
+    The waiters are joined first, so that one the run left blocked fails the test; end_leftover then ends it.
+    """
+    with ThreadGroup() as waiters:
+        try:
+            yield waiters
+            for waiter in waiters.threads:
+                join_thread(waiter)
+        finally:
+            end_leftover()
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_wait_for_task_returns_after_finalize(cleanup_fails, monitored_system, monkeypatch):
+    system = monitored_system(task_check_period=_TICK_BEYOND_ANY_TEST)
+    wf, (c0, c1, _) = system.wf, system.clients
+    first, second = system.task("first"), system.task("second")
+    wf.broadcast(first, system.new_context(), targets=[c0])
+    wf.broadcast(second, system.new_context(), targets=[c1])
+    if cleanup_fails:
+        monkeypatch.setattr(wf, "_release_task_resources", Mock(side_effect=RuntimeError("release failed")))
+    system.start_monitor()
+    never_aborted = [_WatchedSignal(), _WatchedSignal()]
+    # finalize_run clears the props of a task it releases, so the events the waiters hold are taken before it
+    retired_events = [wf._retired_event(task) for task in (first, second)]
+
+    def end_waiters():
+        for signal, retired in zip(never_aborted, retired_events):
+            signal.trigger(True)
+            retired.set()
+
+    with _waiters_released_by_the_run(end_waiters) as waiters:
+        for task, signal in zip((first, second), never_aborted):
+            waiters.start(wf.wait_for_task, task, signal)
+        wait_for(lambda: all(signal.reads for signal in never_aborted), message="the waiters did not start to wait")
+
+        if cleanup_fails:
+            with pytest.raises(RuntimeError, match="release failed"):
+                wf.finalize_run(system.new_context())
+        else:
+            wf.finalize_run(system.new_context())
+
+    # The cleanup that failed for the first task never reached the second one, whose waiter is released all the same.
+    assert first.completion_status == TaskCompletionStatus.CANCELLED
+    assert second.completion_status == (None if cleanup_fails else TaskCompletionStatus.CANCELLED)
+
+    def end_late_waiters():
+        for task in (first, second):
+            wf._retired_event(task).set()
+
+    # A wait that starts after the run was finalized does not block either.
+    with _waiters_released_by_the_run(end_late_waiters) as late_waiters:
+        for task in (first, second):
+            late_waiters.start(wf.wait_for_task, task, None)
+
+
+def test_abort_releases_waiter_and_ends_standing_task(monitored_system):
+    system = monitored_system()
+    wf, (c0, _, _) = system.wf, system.clients
+    standing = system.task("standing")
+    wf.broadcast(standing, system.new_context(), targets=[c0])
+    aborted = Signal()
+    aborted.trigger(True)
+
+    with ThreadGroup() as waiters:
+        waiters.start(wf.wait_for_task, standing, aborted)
+
+    assert standing.completion_status == TaskCompletionStatus.ABORTED
+    # The waiter does not wait for task_done_cb, which the next monitor pass still delivers.
+    assert system.events == []
+    wf.check_tasks()
+    assert system.events == [("standing", TaskCompletionStatus.ABORTED)]
+
+
+def test_failing_task_releases_waiter_without_abort_signal(monitored_system):
+    system = monitored_system()
+    wf, (c0, _, _) = system.wf, system.clients
+    failing = system.task("failing")
+    wf._schedule_task(failing, system.new_context(), _FailingManager(RuntimeError("exit check failed")), targets=[c0])
+    panic_started, finish_panic = threading.Event(), threading.Event()
+    record_panic = wf._engine.fire_event.side_effect
+
+    def held_panic(event_type, fl_ctx):
+        if event_type == EventType.FATAL_SYSTEM_ERROR:
+            panic_started.set()
+            finish_panic.wait()
+        record_panic(event_type, fl_ctx)
+
+    wf._engine.fire_event.side_effect = held_panic
+
+    def wait_without_abort_signal():
+        wf.wait_for_task(failing, None)
+        system.events.append("waiter released")
+
+    with ThreadGroup(finish_panic) as threads:
+        waiter = threads.start(wait_without_abort_signal)
+        system.start_monitor()
+        wait_for(panic_started.is_set, message="the task monitor did not panic")
+        assert failing.completion_status == TaskCompletionStatus.ERROR
+
+        # The task is retired by the monitor pass that follows the panic, so its waiter cannot return before.
+        waiter.join(_BLOCKED_WAITER_OBSERVATION)
+        assert system.events == []
+
+        finish_panic.set()
+        join_thread(waiter)
+
+    assert system.events == ["panic", ("failing", TaskCompletionStatus.ERROR), "waiter released"]
 
 
 @pytest.mark.parametrize("forwarded_header", [False, True])

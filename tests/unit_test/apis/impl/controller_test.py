@@ -2782,3 +2782,124 @@ class TestRelayWithoutTargets(TestController):
         assert task.completion_status == TaskCompletionStatus.OK
         join_thread(launch_thread)
         self.teardown_system(controller, fl_ctx)
+
+
+class _WatchedSignal(Signal):
+    """An abort signal that counts how often it is looked at; a waiter that keeps looking at it is still waiting."""
+
+    def __init__(self):
+        super().__init__()
+        self.reads = 0
+
+    @property
+    def triggered(self):
+        self.reads += 1
+        return super().triggered
+
+
+class _AndWaitCall:
+    """One *_and_wait call on a task whose task_done_cb blocks until the test releases it."""
+
+    def __init__(self, method):
+        self.controller, _, self.fl_ctx, (self.client,) = _setup_system()
+        # what happened, in the order it happened
+        self.events = []
+        self.abort_signal = _WatchedSignal()
+        self.callback_entered = threading.Event()
+        self.release_callback = threading.Event()
+        self.task = create_task("__test_task", task_done_cb=self._task_done_cb)
+        self.caller = CheckedThread(target=self._call, args=(method,), name=method)
+
+    def _task_done_cb(self, task, fl_ctx):
+        self.events.append("task_done_cb entered")
+        self.callback_entered.set()
+        self.release_callback.wait()
+        self.events.append("task_done_cb returned")
+
+    def _call(self, method):
+        kwargs = {"targets": [self.client], "abort_signal": self.abort_signal}
+        launch_task(self.controller, method, self.task, self.fl_ctx, kwargs)
+        self.events.append("and_wait returned")
+
+    def run_until_task_done_cb(self):
+        """Start the call and answer its task; returns while task_done_cb is running and the call still waits."""
+        communicator = self.controller.communicator
+        self.caller.start()
+        task_name, task_id, _ = _wait_for_task(communicator, self.client, self.fl_ctx)
+        _submit_result(
+            communicator,
+            client=self.client,
+            task_name=task_name,
+            task_id=task_id,
+            fl_ctx=self.fl_ctx,
+            result=Shareable(),
+        )
+        wait_for(self.callback_entered.is_set, message="task_done_cb was not called")
+
+        reads = self.abort_signal.reads
+        wait_for(
+            lambda: self.abort_signal.reads >= reads + 2 or not self.caller.is_alive(),
+            message="the call neither returned nor kept watching its abort signal",
+        )
+        assert self.events == ["task_done_cb entered"]
+
+    def close(self):
+        self.release_callback.set()
+        try:
+            self.controller.communicator.finalize_run(fl_ctx=self.fl_ctx)
+        finally:
+            if self.caller.ident is not None:
+                join_thread(self.caller)
+
+
+@pytest.fixture
+def and_wait_call():
+    """Builds *_and_wait calls; each is released and its run finalized when the test ends."""
+    calls = []
+
+    def build(method):
+        call = _AndWaitCall(method)
+        calls.append(call)
+        return call
+
+    yield build
+    errors = []
+    for call in calls:
+        try:
+            call.close()
+        except Exception as error:
+            errors.append(error)
+    if errors:
+        raise errors[0]
+
+
+_AND_WAIT_METHODS = ["broadcast_and_wait", "send_and_wait", "relay_and_wait"]
+
+
+@pytest.mark.parametrize("method", _AND_WAIT_METHODS)
+def test_and_wait_returns_after_task_done_cb(method, and_wait_call):
+    call = and_wait_call(method)
+    call.run_until_task_done_cb()
+
+    call.release_callback.set()
+    join_thread(call.caller)
+
+    assert call.events == ["task_done_cb entered", "task_done_cb returned", "and_wait returned"]
+    assert call.task.completion_status == TaskCompletionStatus.OK
+
+
+@pytest.mark.parametrize("method", _AND_WAIT_METHODS)
+def test_and_wait_returns_on_abort_while_task_done_cb_runs(method, and_wait_call):
+    call = and_wait_call(method)
+    call.run_until_task_done_cb()
+
+    call.abort_signal.trigger(True)
+    join_thread(call.caller)
+
+    # The abort ends the wait, not the callback, and it leaves the status of a task that has ended.
+    assert call.events == ["task_done_cb entered", "and_wait returned"]
+    assert call.task.completion_status == TaskCompletionStatus.OK
+
+    call.release_callback.set()
+    wait_for(lambda: len(call.events) == 3, message="task_done_cb did not return")
+    assert call.events[-1] == "task_done_cb returned"
