@@ -380,7 +380,11 @@ class ControllerSpec(ABC):
         """This is the blocking version of the 'broadcast' method.
 
         First, the task is scheduled for broadcast (see the broadcast method);
-        It then waits until the task is completed.
+        It then waits until the task is completed and its task_done CB (if specified) has returned.
+        If the abort signal is triggered first, it returns without waiting for the task_done CB.
+
+        Do not call this method from a task callback: no task is completed while a task callback is
+        running, so the call would return only when the abort signal is triggered.
 
         Args:
             task: the task to be sent
@@ -460,7 +464,12 @@ class ControllerSpec(ABC):
         """This is the blocking version of the 'send' method.
 
         First, the task is scheduled for send (see the 'send' method);
-        It then waits until the task is completed and returns the task completion status and collected result.
+        It then waits until the task is completed and its task_done CB (if specified) has returned.
+        The completion status and the result are then found in the task.
+        If the abort signal is triggered first, it returns without waiting for the task_done CB.
+
+        Do not call this method from a task callback: no task is completed while a task callback is
+        running, so the call would return only when the abort signal is triggered.
 
         Args:
             task: the task to be performed by each client
@@ -511,7 +520,15 @@ class ControllerSpec(ABC):
         dynamic_targets: bool = True,
         abort_signal: Signal = None,
     ):
-        """This is the blocking version of 'relay'."""
+        """This is the blocking version of 'relay'.
+
+        First, the task is scheduled for relay (see the 'relay' method);
+        It then waits until the task is completed and its task_done CB (if specified) has returned.
+        If the abort signal is triggered first, it returns without waiting for the task_done CB.
+
+        Do not call this method from a task callback: no task is completed while a task callback is
+        running, so the call would return only when the abort signal is triggered.
+        """
         pass
 
     def get_num_standing_tasks(self) -> int:

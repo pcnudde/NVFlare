@@ -569,9 +569,6 @@ class ConfigVarName:
     # server: wait this long since client death report before treating the client as dead/disconnected
     DEAD_CLIENT_GRACE_PERIOD = "dead_client_grace_period"
 
-    # server: wait this long since job schedule time before starting to check dead/disconnected clients
-    DEAD_CLIENT_CHECK_LEAD_TIME = "dead_client_check_lead_time"
-
     # server: require all start-job replies to be non-timeout and OK before considering the run started
     STRICT_START_JOB_REPLY_CHECK = "strict_start_job_reply_check"
 

@@ -231,6 +231,25 @@ def test_monitor_retirement_fact_precedes_later_done_callback_error(audit_file, 
     task.task_done_cb.assert_called_once()
 
 
+def test_assignment_history_failure_does_not_lose_the_retirement_fact(audit_file, monkeypatch):
+    path, _, _ = audit_file
+    wf, assigned, _, _ = _assigned(audit_file)
+    task = assigned.task
+    task.client_tasks.append(assigned)
+    task.completion_status = TaskCompletionStatus.OK
+    wf._tasks = [task]
+    failure = RuntimeError("private-history-error")
+    monkeypatch.setattr(wf, "_remember_completed_client_task", Mock(side_effect=failure))
+
+    with pytest.raises(RuntimeError) as raised:
+        wf.check_tasks()
+
+    assert raised.value is failure
+    (event,) = _records(path)
+    assert event["action"] == "task.retired" and "status=ok" in event["message"]
+    assert not wf._tasks
+
+
 def test_actual_timeout_removal_is_recorded_without_callback_success_claim(audit_file, monkeypatch):
     path, _, _ = audit_file
     wf, assigned, _, _ = _assigned(audit_file)

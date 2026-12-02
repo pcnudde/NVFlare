@@ -49,9 +49,6 @@ logger.setLevel(logging.DEBUG)
 
 _real_sleep = time.sleep
 
-# How long a client that was reported dead is still taken to be alive.
-_DEAD_CLIENT_GRACE_PERIOD = 60.0
-
 # Production modules whose `time` reference is replaced with a FakeClock-backed namespace.
 # Each module imports `time` at the top, so we patch the module-level attribute.
 _TIME_PATCHED_MODULES = (
@@ -338,12 +335,7 @@ class TestController:
         self._systems.remove((controller, fl_ctx))
 
     def lose_client(self, controller, client):
-        """Make the engine answer that the client is lost, a grace period after the tasks that stand now.
-
-        The grace period is longer than the time a task must have been scheduled before it is judged for
-        lost clients, so the next monitor pass judges every task that is standing now.
-        """
-        self.clock.advance(_DEAD_CLIENT_GRACE_PERIOD)
+        """Make the engine answer that the client is lost."""
         self._disconnect_times[controller][client.name] = self.clock.time()
 
 
@@ -2311,6 +2303,11 @@ class TestRelayBehavior(TestController):
                         client_tasks_and_results[task_id] = (c, task_name, client_result)
                     assert c == targets[expected_client_index]
 
+            if not client_tasks_and_results:
+                # Every target has answered: give the monitor the controller lock so that it retires the task.
+                _real_sleep(0.001)
+                continue
+
             for task_id in client_tasks_and_results.keys():
                 c, task_name, client_result = client_tasks_and_results[task_id]
                 task.data["result"] += client_result["result"]
@@ -2618,7 +2615,7 @@ class TestRelayBehavior(TestController):
         self.teardown_system(controller, fl_ctx)
 
     def test_relay_overdue_assignee_passes_the_wait_to_the_next_target(self, method):
-        task_result_timeout = int(2 * _DEAD_CLIENT_GRACE_PERIOD)
+        task_result_timeout = 10
         controller, fl_ctx, clients = self.setup_system(3)
         communicator = controller.communicator
         assignee, next_target, _ = clients
@@ -2649,7 +2646,7 @@ class TestRelayBehavior(TestController):
         assert controller.get_num_standing_tasks() == 1
 
         # Once the assignee is overdue the relay only waits for the next target to take the task.
-        self.clock.advance(task_result_timeout)
+        self.clock.advance(task_result_timeout + 1)
         communicator.check_tasks()
         assert task.completion_status == TaskCompletionStatus.CLIENT_DEAD
         assert controller.get_num_standing_tasks() == 0
@@ -2937,6 +2934,34 @@ class TestSendBehavior(TestController):
         assert communicator.process_task_request(second_target, fl_ctx) == ("", "", None)
         self.lose_client(controller, first_target)
         communicator.check_tasks()
+        assert task.completion_status == TaskCompletionStatus.CLIENT_DEAD
+        assert controller.get_num_standing_tasks() == 0
+
+        join_thread(launch_thread)
+        self.teardown_system(controller, fl_ctx)
+
+    def test_client_dead_does_not_wait_for_task_age(self, method):
+        controller, fl_ctx, clients = self.setup_system(2)
+        communicator = controller.communicator
+        lost_target = clients[0]
+        self.lose_client(controller, lost_target)
+        scheduled_at = self.clock.time()
+        task = create_task("__test_task")
+        launch_thread = self.make_thread(
+            target=launch_task,
+            kwargs={
+                "controller": controller,
+                "task": task,
+                "method": method,
+                "fl_ctx": fl_ctx,
+                "kwargs": {"targets": [lost_target]},
+            },
+        )
+        get_ready(launch_thread, controller, task)
+
+        # The only target was lost before the task was scheduled: the first monitor pass ends the task.
+        communicator.check_tasks()
+        assert self.clock.time() == scheduled_at
         assert task.completion_status == TaskCompletionStatus.CLIENT_DEAD
         assert controller.get_num_standing_tasks() == 0
 

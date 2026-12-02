@@ -898,6 +898,9 @@ class WFCommServer(FLComponent, WFCommSpec):
         The task is scheduled into a task list.  Clients can request tasks and controller will dispatch the task
         to eligible clients.
 
+        The call returns when the task has ended and its task_done_cb has returned, or when abort_signal is
+        triggered (see wait_for_task). Do not make it from a task callback: no task ends while one is running.
+
         Args:
             task (Task): the task to be scheduled
             fl_ctx (FLContext): FLContext associated with this task
@@ -1016,6 +1019,9 @@ class WFCommServer(FLComponent, WFCommSpec):
 
         The task is scheduled into a task list.  Clients can request tasks and controller will dispatch the task
         to eligible clients based on the send_order.
+
+        The call returns when the task has ended and its task_done_cb has returned, or when abort_signal is
+        triggered (see wait_for_task). Do not make it from a task callback: no task ends while one is running.
 
         Args:
             task (Task): the task to be scheduled
@@ -1316,6 +1322,9 @@ class WFCommServer(FLComponent, WFCommSpec):
         The task is scheduled into a task list.  Clients can request tasks and controller will dispatch the task
         to eligible clients based on the send_order.
 
+        The call returns when the task has ended and its task_done_cb has returned, or when abort_signal is
+        triggered (see wait_for_task). Do not make it from a task callback: no task ends while one is running.
+
         Args:
             task (Task): the task to be scheduled
             fl_ctx (FLContext): FLContext associated with this task
@@ -1452,13 +1461,6 @@ class WFCommServer(FLComponent, WFCommSpec):
             # only its manager knows which clients a task is waiting for
             return
 
-        lead_time = ConfigService.get_float_var(
-            name=ConfigVarName.DEAD_CLIENT_CHECK_LEAD_TIME, conf=SystemConfigs.APPLICATION_CONF, default=30.0
-        )
-        if now - task.schedule_time < lead_time:
-            # which clients are lost may not have settled yet right after the task is scheduled
-            return
-
         blocking_clients = manager.get_blocking_clients(task)
         if blocking_clients and all(self.get_client_disconnect_time(name) for name in blocking_clients):
             self.logger.info(f"clients {blocking_clients} are lost - task {task.name} ends with CLIENT_DEAD")
@@ -1469,11 +1471,11 @@ class WFCommServer(FLComponent, WFCommSpec):
         task.is_standing = False
         self.logger.debug("Removing task={}, completion_status={}".format(task, task.completion_status))
         self._tasks.remove(task)
+        prepare(lambda: retirement_contexts.setdefault(id(task), self._audit_retirement(task, "monitor")))
         for client_task in task.client_tasks:
             self.logger.debug("Removing client_task with id={}".format(client_task.id))
             self._remember_completed_client_task(client_task)
             self._client_task_map.pop(client_task.id, None)
-        prepare(lambda: retirement_contexts.setdefault(id(task), self._audit_retirement(task, "monitor")))
 
     def _run_task_exit(self, task: Task, fl_ctx: FLContext, retirement_contexts: dict):
         """Do the exit processing of a removed task: drop its download transactions and call task_done_cb."""
