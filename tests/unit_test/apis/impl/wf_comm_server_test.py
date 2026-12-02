@@ -23,7 +23,8 @@ from nvflare.apis.dxo import DXO, DataKind, from_file
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import FLContextKey, ReservedKey, ReturnCode, TaskResultReceipt
 from nvflare.apis.fl_context import FLContextManager
-from nvflare.apis.impl.task_manager import TaskCheckStatus
+from nvflare.apis.impl import wf_comm_server as subject
+from nvflare.apis.impl.task_manager import TaskCheckStatus, TaskManager
 from nvflare.apis.impl.wf_comm_server import WFCommServer, _DeadClientStatus
 from nvflare.apis.job_def import JobMetaKey
 from nvflare.apis.server_engine_spec import ServerEngineSpec
@@ -34,6 +35,11 @@ from nvflare.app_common.app_constant import AppConstants
 from nvflare.app_common.workflows.cross_site_model_eval import CrossSiteModelEval
 from nvflare.app_common.workflows.fedavg import FedAvg
 from nvflare.app_common.workflows.scatter_and_gather import ScatterAndGather
+from nvflare.security.logging import SECURE_LOGGING_VAR_NAME
+from tests.timing_utils import ManualClock, join_thread, wait_for
+
+# A monitor tick no test waits out: a monitor that is stopped promptly was woken, not timed out.
+_TICK_BEYOND_ANY_TEST = 60.0
 
 
 def _make_wf_comm(clients, dead_names, min_sites=1, required_sites=None):
@@ -830,6 +836,316 @@ def test_callback_error_does_not_change_status_set_by_its_own_cancel(callback):
         _submit_result(wf, c0, task_name, task_id, data)
 
     assert task.completion_status == TaskCompletionStatus.CANCELLED
+
+
+def _retired_event(task):
+    return task.props.get("___retired")
+
+
+class _FailingManager(TaskManager):
+    """A task manager whose exit check raises, as a manager defect or corrupted task state makes it."""
+
+    def __init__(self, failure: Exception):
+        super().__init__()
+        self._failure = failure
+
+    def check_task_exit(self, task):
+        raise self._failure
+
+
+class _MonitoredSystem:
+    """A WFCommServer whose engine and tasks record what its task monitor does."""
+
+    def __init__(self, task_check_period):
+        self.clients = [Client(f"site-{i}", f"token-{i}") for i in range(3)]
+        # "panic" per FATAL_SYSTEM_ERROR and (task name, completion status) per task_done_cb, in the order they happened
+        self.events = []
+        self.panic_reasons = []
+        self.tensor_cleanup = Mock()
+        engine = Mock(spec=ServerEngineSpec)
+        # the job tolerates the loss of all sites but one, so a partly reported loss is not a policy violation
+        self._contexts = FLContextManager(
+            engine=engine,
+            identity_name="server",
+            job_id="job-1",
+            private_stickers={FLContextKey.JOB_META: {JobMetaKey.MIN_CLIENTS: 1}},
+        )
+        engine.new_context.side_effect = self._contexts.new_context
+        engine.get_clients.return_value = self.clients
+        engine.fire_event.side_effect = self._record_panic
+        self.wf = WFCommServer(task_check_period=task_check_period)
+        self.wf._engine = engine
+        self.wf._cleanup_inflight_tensor_downloads = self.tensor_cleanup
+
+    def new_context(self):
+        return self._contexts.new_context()
+
+    def _record_panic(self, event_type, fl_ctx):
+        if event_type == EventType.FATAL_SYSTEM_ERROR:
+            self.panic_reasons.append(fl_ctx.get_prop(FLContextKey.EVENT_DATA))
+            self.events.append("panic")
+
+    def task(self, name, **kwargs):
+        def task_done_cb(task, fl_ctx):
+            self.events.append((task.name, task.completion_status))
+
+        return Task(name, Shareable(), task_done_cb=task_done_cb, **kwargs)
+
+    def cancelled_task(self, name, target):
+        task = self.task(name)
+        self.wf.broadcast(task, self.new_context(), targets=[target])
+        self.wf.cancel_task(task)
+        return task
+
+    def start_monitor(self):
+        self.wf.initialize_run(self.new_context())
+
+    def wait_for_event(self, event):
+        monitor = self.wf._task_monitor
+        wait_for(lambda: event in self.events or not monitor.is_alive(), message=f"{event} did not happen")
+        assert event in self.events, f"the task monitor ended before {event}"
+
+    def stop(self):
+        monitor = self.wf._task_monitor
+        self.wf.finalize_run(self.new_context())
+        if monitor.ident is not None:
+            join_thread(monitor)
+
+
+@pytest.fixture
+def monitored_system():
+    """Builds monitored systems; a task monitor that a test starts is stopped when the test ends."""
+    systems = []
+
+    def build(task_check_period=0.005):
+        system = _MonitoredSystem(task_check_period)
+        systems.append(system)
+        return system
+
+    yield build
+    errors = []
+    for system in systems:
+        try:
+            system.stop()
+        except Exception as error:
+            errors.append(error)
+    if errors:
+        raise errors[0]
+
+
+@pytest.mark.parametrize("failing_task_first", [True, False])
+def test_monitor_failure_panics_once_and_keeps_retiring(failing_task_first, monitored_system, monkeypatch):
+    system = monitored_system()
+    wf, (c0, c1, c2) = system.wf, system.clients
+    clock = ManualClock()
+    monkeypatch.setattr(subject, "time", clock)
+    failure = RuntimeError("exit check failed")
+    failing = system.task("failing")
+
+    def schedule_failing():
+        wf._schedule_task(failing, system.new_context(), _FailingManager(failure), targets=[c0])
+
+    if failing_task_first:
+        schedule_failing()
+    system.cancelled_task("cancelled", c1)
+    if not failing_task_first:
+        schedule_failing()
+
+    system.start_monitor()
+    system.wait_for_event(("failing", TaskCompletionStatus.ERROR))
+
+    # The pass that fails still retires the other task; the failing task is released only after the panic.
+    assert system.events == [
+        ("cancelled", TaskCompletionStatus.CANCELLED),
+        "panic",
+        ("failing", TaskCompletionStatus.ERROR),
+    ]
+    assert failing.exception is failure
+    assert "exit check failed" in system.panic_reasons[0]
+
+    also_failing = system.task("also_failing")
+    wf._schedule_task(
+        also_failing, system.new_context(), _FailingManager(RuntimeError("exit check failed again")), targets=[c0]
+    )
+    timed = system.task("timed", timeout=10)
+    wf.broadcast(timed, system.new_context(), targets=[c2])
+    system.wait_for_event(("also_failing", TaskCompletionStatus.ERROR))
+    assert timed.completion_status is None
+
+    clock.advance(11)
+    system.wait_for_event(("timed", TaskCompletionStatus.TIMEOUT))
+
+    assert system.events.count("panic") == 1
+    assert wf._task_monitor.is_alive()
+    assert wf.get_num_standing_tasks() == 0
+
+
+class _ErrorWithoutText(RuntimeError):
+    def __str__(self):
+        raise ValueError("no text for this error")
+
+
+def test_monitor_failure_without_text_still_panics_and_keeps_retiring(monitored_system, monkeypatch):
+    # the text of an error is read only when secure logging is off
+    monkeypatch.delenv(SECURE_LOGGING_VAR_NAME, raising=False)
+    system = monitored_system()
+    wf, (c0, c1, _) = system.wf, system.clients
+    failing = system.task("failing")
+    wf._schedule_task(failing, system.new_context(), _FailingManager(_ErrorWithoutText()), targets=[c0])
+
+    system.start_monitor()
+    system.wait_for_event(("failing", TaskCompletionStatus.ERROR))
+    system.cancelled_task("cancelled", c1)
+    system.wait_for_event(("cancelled", TaskCompletionStatus.CANCELLED))
+
+    assert system.events == [
+        "panic",
+        ("failing", TaskCompletionStatus.ERROR),
+        ("cancelled", TaskCompletionStatus.CANCELLED),
+    ]
+    assert system.panic_reasons == ["task monitor failed: _ErrorWithoutText"]
+    assert wf._task_monitor.is_alive()
+
+
+def test_task_exit_failure_still_releases_every_retired_task(monitored_system, monkeypatch):
+    system = monitored_system()
+    wf, (c0, c1, _) = system.wf, system.clients
+    first = Task("first", Shareable(), task_done_cb=Mock(side_effect=RuntimeError("done callback failed")))
+    wf.broadcast(first, system.new_context(), targets=[c0])
+    wf.cancel_task(first)
+    second = system.cancelled_task("second", c1)
+    # Reporting the failed callback fails too, so the exit processing of the first task raises.
+    failure = RuntimeError("could not log the done callback failure")
+    monkeypatch.setattr(wf, "log_exception", Mock(side_effect=failure))
+
+    with pytest.raises(RuntimeError) as raised:
+        wf.check_tasks()
+
+    assert raised.value is failure
+    assert system.events == [("second", TaskCompletionStatus.CANCELLED)]
+    assert wf.get_num_standing_tasks() == 0
+    assert _retired_event(first).is_set()
+    assert _retired_event(second).is_set()
+
+
+def test_task_removal_failure_still_releases_waiters(monitored_system, monkeypatch):
+    system = monitored_system()
+    wf, (c0, c1, _) = system.wf, system.clients
+    first, second = system.task("first"), system.task("second")
+    wf.broadcast(first, system.new_context(), targets=[c0])
+    wf.broadcast(second, system.new_context(), targets=[c1])
+    assert _request_task(wf, c0)[0] == "first"
+    assert _request_task(wf, c1)[0] == "second"
+    wf.cancel_all_tasks()
+    failure = RuntimeError("assignment history failed")
+    remember = wf._remember_completed_client_task
+
+    def fail_for_first_task(client_task):
+        if client_task.task is first:
+            raise failure
+        return remember(client_task)
+
+    monkeypatch.setattr(wf, "_remember_completed_client_task", fail_for_first_task)
+
+    with pytest.raises(RuntimeError) as raised:
+        wf.check_tasks()
+
+    assert raised.value is failure
+    assert wf.get_num_standing_tasks() == 0
+    assert system.events == [
+        ("first", TaskCompletionStatus.CANCELLED),
+        ("second", TaskCompletionStatus.CANCELLED),
+    ]
+    assert _retired_event(first).is_set()
+    assert _retired_event(second).is_set()
+
+
+@pytest.mark.parametrize("liveness", ["dead_client_check_raises", "policy_check_raises", "policy_violated"])
+def test_monitor_survives_liveness_check_failure(liveness, monitored_system, monkeypatch):
+    system = monitored_system()
+    wf, (c0, _, _) = system.wf, system.clients
+    monitor = wf._task_monitor
+
+    if liveness == "policy_violated":
+        system.start_monitor()
+        wf._dead_client_grace = 0.0
+        for client in system.clients:
+            wf.process_dead_client_report(client.name, system.new_context())
+        system.wait_for_event("panic")
+
+        # Each retirement needs a monitor pass of its own after the panic.
+        for name in ("after_panic_1", "after_panic_2", "after_panic_3"):
+            system.cancelled_task(name, c0)
+            system.wait_for_event((name, TaskCompletionStatus.CANCELLED))
+        assert system.panic_reasons == ["Aborting job due to deployment policy violation"]
+        return
+
+    failing_check = "_check_dead_clients" if liveness == "dead_client_check_raises" else "_job_policy_violated"
+    check = Mock(side_effect=RuntimeError("liveness check failed"))
+    monkeypatch.setattr(wf, failing_check, check)
+    failed_checks_at_retirement = []
+    cancelled = Task(
+        "cancelled",
+        Shareable(),
+        task_done_cb=lambda task, fl_ctx: failed_checks_at_retirement.append(check.call_count),
+    )
+    wf.broadcast(cancelled, system.new_context(), targets=[c0])
+    wf.cancel_task(cancelled)
+
+    system.start_monitor()
+    wait_for(lambda: check.call_count >= 3 or not monitor.is_alive(), message="the liveness check was not repeated")
+
+    assert monitor.is_alive()
+    # The task is retired by the first pass, the one whose liveness check failed for the first time.
+    assert failed_checks_at_retirement == [1]
+    assert len(system.panic_reasons) == 1
+    assert "liveness check failed" in system.panic_reasons[0]
+
+
+def test_finalize_run_stops_monitor_when_cleanup_raises(monitored_system, monkeypatch):
+    system = monitored_system(task_check_period=_TICK_BEYOND_ANY_TEST)
+    wf, (c0, _, _) = system.wf, system.clients
+    first, second = system.task("first"), system.task("second")
+    for task in (first, second):
+        wf.broadcast(task, system.new_context(), targets=[c0])
+    monkeypatch.setattr(wf, "_release_task_resources", Mock(side_effect=RuntimeError("release failed")))
+    system.start_monitor()
+
+    with pytest.raises(RuntimeError, match="release failed"):
+        wf.finalize_run(system.new_context())
+
+    assert not wf._task_monitor.is_alive()
+    assert wf.get_num_standing_tasks() == 0
+    assert _retired_event(first).is_set()
+    assert _retired_event(second).is_set()
+
+
+def test_finalize_run_is_idempotent_and_joins_monitor(monitored_system):
+    system = monitored_system(task_check_period=_TICK_BEYOND_ANY_TEST)
+    wf, (c0, _, _) = system.wf, system.clients
+    standing = system.task("standing")
+    wf.broadcast(standing, system.new_context(), targets=[c0])
+    retired = _retired_event(standing)
+    system.start_monitor()
+
+    wf.finalize_run(system.new_context())
+
+    assert not wf._task_monitor.is_alive()
+    assert wf.get_num_standing_tasks() == 0
+    assert standing.completion_status == TaskCompletionStatus.CANCELLED
+    assert retired.is_set()
+
+    wf.finalize_run(system.new_context())
+
+    system.tensor_cleanup.assert_called_once()
+
+    # A communicator whose run was never initialized has no monitor to stop and still drops its tasks.
+    not_initialized = monitored_system()
+    pending = not_initialized.task("pending")
+    not_initialized.wf.broadcast(pending, not_initialized.new_context(), targets=[c0])
+    not_initialized.wf.finalize_run(not_initialized.new_context())
+    assert pending.completion_status == TaskCompletionStatus.CANCELLED
+    assert not_initialized.wf.get_num_standing_tasks() == 0
 
 
 @pytest.mark.parametrize("forwarded_header", [False, True])

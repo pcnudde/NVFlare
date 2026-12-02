@@ -50,10 +50,14 @@ from .task_manager import TaskCheckStatus, TaskManager
 _TASK_KEY_ENGINE = "___engine"
 _TASK_KEY_MANAGER = "___mgr"
 _TASK_KEY_DONE = "___done"
+# threading.Event in task.props, set when the task has fully left the communicator
+_TASK_KEY_RETIRED = "___retired"
 _CLIENT_TASK_RESULT_RECEIVED = "___result_received"
 _SUBMISSION_CLAIM = "__submission_claim"
 _CLIENT_TASK_JOB_ID = "___job_id"
 _COMPLETED_CLIENT_TASK_CACHE_SIZE = 10000
+# how long finalize_run waits for the task monitor thread to exit
+_MONITOR_JOIN_TIMEOUT = 5.0
 
 
 def _check_positive_int(name, value):
@@ -120,7 +124,12 @@ class WFCommServer(FLComponent, WFCommSpec):
         self._client_task_map = {}  # client_task_id => client_task
         self._completed_client_task_map = OrderedDict()  # client_task_id => _CompletedClientTaskInfo
         self._completed_client_task_cache_size = _COMPLETED_CLIENT_TASK_CACHE_SIZE
-        self._all_done = False
+        # set first thing by finalize_run: no new monitor pass starts
+        self._stopped = threading.Event()
+        # the monitor reports its first failure only
+        self._monitor_failed = False
+        # the monitor reports a deployment policy violation only once
+        self._policy_panicked = False
         self._task_lock = Lock()
         # guards the first setting of a task's completion status; leaf lock: nothing is called while it is held
         self._status_lock = Lock()
@@ -846,6 +855,7 @@ class WFCommServer(FLComponent, WFCommSpec):
 
         task.props[_TASK_KEY_MANAGER] = manager
         task.props[_TASK_KEY_ENGINE] = self._engine
+        task.props[_TASK_KEY_RETIRED] = threading.Event()
         task.is_standing = True
         task.schedule_time = time.time()
 
@@ -1176,29 +1186,39 @@ class WFCommServer(FLComponent, WFCommSpec):
             self._client_task_map.clear()
             self._completed_client_task_map.clear()
 
-        for index, task in enumerate(exit_tasks):
-            self._complete_task(task, completion_status)
-            task.is_standing = False
-            retired_context = self._audit_retirement(task, "finalization")
-            try:
-                self._release_task_resources(task, fl_ctx)
-            except Exception:
-                prepare(
-                    lambda: record(
-                        "task.cleanup.error",
-                        context=retired_context,
-                        reason="resource_release_error",
+        # releasing a task clears its props, so the events are collected first
+        retired_events = [task.props.get(_TASK_KEY_RETIRED) for task in exit_tasks]
+        try:
+            for index, task in enumerate(exit_tasks):
+                self._complete_task(task, completion_status)
+                task.is_standing = False
+                retired_context = self._audit_retirement(task, "finalization")
+                try:
+                    self._release_task_resources(task, fl_ctx)
+                except Exception:
+                    prepare(
+                        lambda: record(
+                            "task.cleanup.error",
+                            context=retired_context,
+                            reason="resource_release_error",
+                        )
                     )
-                )
-                # All tasks already left the collections. Preserve that fact
-                # for later tasks without changing their interrupted cleanup.
-                for remaining in exit_tasks[index + 1 :]:
-                    self._audit_retirement(remaining, "finalization_interrupted")
-                raise
+                    # All tasks already left the collections. Preserve that fact
+                    # for later tasks without changing their interrupted cleanup.
+                    for remaining in exit_tasks[index + 1 :]:
+                        self._audit_retirement(remaining, "finalization_interrupted")
+                    raise
+        finally:
+            for retired_event in retired_events:
+                if retired_event is not None:
+                    retired_event.set()
 
     @collect_events
     def finalize_run(self, fl_ctx: FLContext):
         """Do cleanup of the coordinator implementation.
+
+        The task monitor is stopped and joined, also when the cleanup raises. Calling it again only makes
+        sure that the task monitor has exited; the cleanup is not repeated.
 
         .. attention::
 
@@ -1207,10 +1227,23 @@ class WFCommServer(FLComponent, WFCommSpec):
         Args:
             fl_ctx (FLContext): FLContext associated with this action
         """
-        with self._controller_lock:
-            self._cleanup_inflight_tensor_downloads(fl_ctx)
-            self._clear_standing_tasks(fl_ctx=fl_ctx)
-            self._all_done = True
+        first_call = not self._stopped.is_set()
+        self._stopped.set()
+        try:
+            if first_call:
+                with self._controller_lock:
+                    self._cleanup_inflight_tensor_downloads(fl_ctx)
+                    self._clear_standing_tasks(fl_ctx=fl_ctx)
+        finally:
+            self._join_monitor()
+
+    def _join_monitor(self):
+        monitor = self._task_monitor
+        if monitor is threading.current_thread() or not monitor.is_alive():
+            return
+        monitor.join(_MONITOR_JOIN_TIMEOUT)
+        if monitor.is_alive():
+            self.logger.error(f"task monitor did not stop within {_MONITOR_JOIN_TIMEOUT} seconds")
 
     def relay(
         self,
@@ -1366,18 +1399,45 @@ class WFCommServer(FLComponent, WFCommSpec):
                     self.fire_event(EventType.CLIENT_DISCONNECTED, fl_ctx)
 
     def _monitor_tasks(self):
-        while not self._all_done:
-            # determine clients are still active or not
-            self._check_dead_clients()
+        while not self._stopped.is_set():
+            # a failing liveness check must not keep the tasks from being checked
+            for step in (self._check_liveness, self.check_tasks):
+                try:
+                    step()
+                except BaseException as e:
+                    self._on_monitor_failure(e)
+            self._stopped.wait(self._task_check_period)
 
-            should_abort_job = self._job_policy_violated()
-            if not should_abort_job:
-                self.check_tasks()
-            else:
-                with self._engine.new_context() as fl_ctx:
-                    self.system_panic("Aborting job due to deployment policy violation", fl_ctx)
-                return
-            time.sleep(self._task_check_period)
+    def _on_monitor_failure(self, error: BaseException):
+        """Panic the job for the first failure of the task monitor; the monitor itself keeps running."""
+        if self._monitor_failed:
+            return
+        self._monitor_failed = True
+        try:
+            reason = self._monitor_failure_reason(error)
+            with self._engine.new_context() as fl_ctx:
+                self.log_exception(fl_ctx, reason)
+                self.system_panic(reason, fl_ctx)
+        except Exception:
+            self.logger.exception("could not report the task monitor failure")
+
+    @staticmethod
+    def _monitor_failure_reason(error: BaseException) -> str:
+        try:
+            detail = secure_format_exception(error)
+        except Exception:
+            # an error whose text cannot be produced is reported by its type
+            detail = type(error).__name__
+        return f"task monitor failed: {detail}"
+
+    def _check_liveness(self):
+        # determine clients are still active or not
+        self._check_dead_clients()
+
+        if not self._policy_panicked and self._job_policy_violated():
+            self._policy_panicked = True
+            with self._engine.new_context() as fl_ctx:
+                self.system_panic("Aborting job due to deployment policy violation", fl_ctx)
 
     @collect_events
     def check_tasks(self):
@@ -1385,111 +1445,141 @@ class WFCommServer(FLComponent, WFCommSpec):
             self._do_check_tasks()
 
     def _do_check_tasks(self):
+        """Run one monitor pass: end the standing tasks that are due and retire every task that has ended.
+
+        A failure in one task does not stop the pass. A task that cannot be evaluated ends with ERROR and
+        is retired by the next pass. Every task that left the task list has its retired event set when the
+        pass returns or raises. The first failure is raised after all tasks have been handled.
+        """
+        now = time.time()
         exit_tasks = []
         retirement_contexts = {}
-        with self._task_lock:
-            for task in self._tasks:
-                if task.completion_status is not None:
-                    exit_tasks.append(task)
-                    continue
-
-                # check the task-specific exit condition
-                manager = task.props[_TASK_KEY_MANAGER]
-                if manager is not None:
-                    if not isinstance(manager, TaskManager):
-                        raise TypeError(
-                            "manager in task must be an instance of TaskManager, but got {}".format(manager)
-                        )
-                    should_exit, exit_status = manager.check_task_exit(task)
-                    self.logger.debug("should_exit: {}, exit_status: {}".format(should_exit, exit_status))
-                    if should_exit:
-                        self._complete_task(task, exit_status)
+        failure = None
+        try:
+            with self._task_lock:
+                for task in self._tasks:
+                    if task.completion_status is None:
+                        try:
+                            self._evaluate_task(task, now)
+                        except Exception as e:
+                            failure = failure or e
+                            self._complete_task(task, TaskCompletionStatus.ERROR, e)
+                            continue
+                    if task.completion_status is not None:
                         exit_tasks.append(task)
-                        continue
 
-                # check if task timeout
-                if task.timeout and time.time() - task.schedule_time >= task.timeout:
-                    self._complete_task(task, TaskCompletionStatus.TIMEOUT)
-                    exit_tasks.append(task)
-                    continue
+                for exit_task in exit_tasks:
+                    try:
+                        self._remove_task(exit_task, retirement_contexts)
+                    except Exception as e:
+                        failure = failure or e
 
-                # check whether clients that the task is waiting are all dead
-                dead_clients = self._get_task_dead_clients(task)
-                if dead_clients:
-                    self.logger.info(f"client {dead_clients} is dead - set task {task.name} to TIMEOUT")
-                    self._complete_task(task, TaskCompletionStatus.CLIENT_DEAD)
-                    exit_tasks.append(task)
-                    continue
-
+            # do the task exit processing outside the lock to minimize the locking time
+            # and to avoid potential deadlock since the CB could schedule another task
+            if exit_tasks:
+                with self._engine.new_context() as fl_ctx:
+                    for exit_task in exit_tasks:
+                        try:
+                            self._run_task_exit(exit_task, fl_ctx, retirement_contexts)
+                        except Exception as e:
+                            failure = failure or e
+                        finally:
+                            self._retired_event(exit_task).set()
+        finally:
             for exit_task in exit_tasks:
-                exit_task.is_standing = False
-                self.logger.debug(
-                    "Removing task={}, completion_status={}".format(exit_task, exit_task.completion_status)
-                )
-                self._tasks.remove(exit_task)
-                for client_task in exit_task.client_tasks:
-                    self.logger.debug("Removing client_task with id={}".format(client_task.id))
-                    self._remember_completed_client_task(client_task)
-                    self._client_task_map.pop(client_task.id, None)
-                prepare(
-                    lambda: retirement_contexts.setdefault(id(exit_task), self._audit_retirement(exit_task, "monitor"))
-                )
+                self._retired_event(exit_task).set()
 
-        # do the task exit processing outside the lock to minimize the locking time
-        # and to avoid potential deadlock since the CB could schedule another task
-        if len(exit_tasks) <= 0:
+        if failure is not None:
+            raise failure
+
+    def _evaluate_task(self, task: Task, now: float):
+        """Set the completion status of a standing task that is due to end. The caller holds the task lock."""
+        # check the task-specific exit condition
+        manager = task.props[_TASK_KEY_MANAGER]
+        if manager is not None:
+            if not isinstance(manager, TaskManager):
+                raise TypeError("manager in task must be an instance of TaskManager, but got {}".format(manager))
+            should_exit, exit_status = manager.check_task_exit(task)
+            self.logger.debug("should_exit: {}, exit_status: {}".format(should_exit, exit_status))
+            if should_exit:
+                self._complete_task(task, exit_status)
+                return
+
+        # check if task timeout
+        if task.timeout and now - task.schedule_time >= task.timeout:
+            self._complete_task(task, TaskCompletionStatus.TIMEOUT)
             return
 
-        with self._engine.new_context() as fl_ctx:
-            for exit_task in exit_tasks:
-                done_context = prepare(lambda: retirement_contexts.get(id(exit_task)))
-                with exit_task.cb_lock:
-                    self.log_info(
-                        fl_ctx, "task {} exit with status {}".format(exit_task.name, exit_task.completion_status)
+        # check whether clients that the task is waiting are all dead
+        dead_clients = self._get_task_dead_clients(task)
+        if dead_clients:
+            self.logger.info(f"client {dead_clients} is dead - set task {task.name} to TIMEOUT")
+            self._complete_task(task, TaskCompletionStatus.CLIENT_DEAD)
+
+    def _remove_task(self, task: Task, retirement_contexts: dict):
+        """Take a task that has ended out of the communicator's collections. The caller holds the task lock."""
+        task.is_standing = False
+        self.logger.debug("Removing task={}, completion_status={}".format(task, task.completion_status))
+        self._tasks.remove(task)
+        for client_task in task.client_tasks:
+            self.logger.debug("Removing client_task with id={}".format(client_task.id))
+            self._remember_completed_client_task(client_task)
+            self._client_task_map.pop(client_task.id, None)
+        prepare(lambda: retirement_contexts.setdefault(id(task), self._audit_retirement(task, "monitor")))
+
+    def _run_task_exit(self, task: Task, fl_ctx: FLContext, retirement_contexts: dict):
+        """Do the exit processing of a removed task: drop its download transactions and call task_done_cb."""
+        done_context = prepare(lambda: retirement_contexts.get(id(task)))
+        with task.cb_lock:
+            self.log_info(fl_ctx, "task {} exit with status {}".format(task.name, task.completion_status))
+
+            # Clean up download transactions for this task
+            try:
+                msg_root_id = task.msg_root_id
+                if msg_root_id:
+                    delete_msg_root(msg_root_id)
+                    self.log_debug(
+                        fl_ctx,
+                        f"Cleaned up download transactions for task {task.name} (msg_root_id={msg_root_id})",
                     )
+            except Exception as e:
+                self.log_exception(
+                    fl_ctx,
+                    "error cleaning up download transactions for task {}: {}".format(
+                        task.name, secure_format_exception(e)
+                    ),
+                )
 
-                    # Clean up download transactions for this task
-                    try:
-                        msg_root_id = exit_task.msg_root_id
-                        if msg_root_id:
-                            delete_msg_root(msg_root_id)
-                            self.log_debug(
-                                fl_ctx,
-                                f"Cleaned up download transactions for task {exit_task.name} (msg_root_id={msg_root_id})",
-                            )
-                    except Exception as e:
-                        self.log_exception(
-                            fl_ctx,
-                            "error cleaning up download transactions for task {}: {}".format(
-                                exit_task.name, secure_format_exception(e)
-                            ),
+            if task.task_done_cb is not None:
+                try:
+                    task.task_done_cb(task=task, fl_ctx=fl_ctx)
+                    prepare(lambda: record("task.done_callback.returned", context=done_context))
+                except Exception as e:
+                    prepare(
+                        lambda: record(
+                            "task.done_callback.error",
+                            context=done_context,
+                            reason="processing_error",
                         )
+                    )
+                    self.log_exception(
+                        fl_ctx,
+                        "processing error in task_done_cb error on task {}: {}".format(
+                            task.name, secure_format_exception(e)
+                        ),
+                    )
+                    # the one change of a status that is set: a failed task_done_cb ends its task with ERROR
+                    task.completion_status = TaskCompletionStatus.ERROR
+                    task.exception = e
 
-                    if exit_task.task_done_cb is not None:
-                        try:
-                            exit_task.task_done_cb(task=exit_task, fl_ctx=fl_ctx)
-                            prepare(lambda: record("task.done_callback.returned", context=done_context))
-                        except Exception as e:
-                            prepare(
-                                lambda: record(
-                                    "task.done_callback.error",
-                                    context=done_context,
-                                    reason="processing_error",
-                                )
-                            )
-                            self.log_exception(
-                                fl_ctx,
-                                "processing error in task_done_cb error on task {}: {}".format(
-                                    exit_task.name, secure_format_exception(e)
-                                ),
-                            )
-                            # the one change of a status that is set: a failed task_done_cb ends its task with ERROR
-                            exit_task.completion_status = TaskCompletionStatus.ERROR
-                            exit_task.exception = e
+            # Clean up broadcast data copy to free memory (important for large models)
+            if hasattr(task, "_broadcast_data"):
+                delattr(task, "_broadcast_data")
 
-                    # Clean up broadcast data copy to free memory (important for large models)
-                    if hasattr(exit_task, "_broadcast_data"):
-                        delattr(exit_task, "_broadcast_data")
+    @staticmethod
+    def _retired_event(task: Task) -> threading.Event:
+        """The event that is set when the task has fully left the communicator, also for a task not scheduled here."""
+        return task.props.setdefault(_TASK_KEY_RETIRED, threading.Event())
 
     def _get_task_dead_clients(self, task: Task):
         """

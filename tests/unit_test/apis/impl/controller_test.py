@@ -270,7 +270,8 @@ def _setup_system(num_clients=1):
 
     controller = DummyController()
     fl_ctx = mock_server_engine.new_context()
-    communicator = WFCommServer()
+    # The monitor waits out its tick in real time; only the task timeouts follow the fake clock.
+    communicator = WFCommServer(task_check_period=0.005)
     controller.set_communicator(communicator)
     controller.initialize(fl_ctx)
     controller.communicator.initialize_run(fl_ctx=fl_ctx)
