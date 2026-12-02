@@ -1023,15 +1023,24 @@ class TestCallback(TestController):
         )
         launch_thread.start()
 
-        task_name_out = ""
-        (task_name_out, _, _) = _wait_for_task(controller.communicator, client, ctx)
+        (task_name_out, client_task_id, data) = _wait_for_task(controller.communicator, client, ctx)
         assert task_name_out == "__test_task"
-        new_task_name_out = ""
+
+        # The client is offered the task scheduled by the callback once it answered its assignment.
+        _submit_result(
+            controller.communicator,
+            client=client,
+            task_name="__test_task",
+            task_id=client_task_id,
+            fl_ctx=ctx,
+            result=data,
+        )
+        controller.communicator.check_tasks()
+        assert task.completion_status == TaskCompletionStatus.OK
+        assert controller.get_num_standing_tasks() == 1
         (new_task_name_out, _, _) = _wait_for_task(controller.communicator, client, ctx)
         assert new_task_name_out == "__new_test_task"
 
-        controller.cancel_task(task)
-        assert task.completion_status == TaskCompletionStatus.CANCELLED
         join_thread(launch_thread)
         self.teardown_system(controller, ctx)
 

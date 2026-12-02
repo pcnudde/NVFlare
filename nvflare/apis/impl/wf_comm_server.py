@@ -238,6 +238,40 @@ class WFCommServer(FLComponent, WFCommSpec):
         with self._controller_lock:
             return self._do_process_task_request(client, fl_ctx)
 
+    def _select_client_task(self, client: Client, fl_ctx: FLContext) -> Tuple[Optional[ClientTask], bool]:
+        """Select the assignment that answers a task request of the client. The caller holds the task lock.
+
+        Standing tasks are scanned in schedule order and the scan stops at the first task that decides:
+        an assignment the client has not answered is sent again, otherwise the task manager sends a new
+        assignment, blocks the tasks behind it, or lets the scan move on to the next task.
+
+        Returns:
+            Tuple[Optional[ClientTask], bool]: the assignment to send and whether it is sent again;
+            (None, False) when there is nothing for this client now.
+        """
+        for task in self._tasks:
+            if task.completion_status is not None:
+                # this task is finished (and waiting for the monitor to exit it)
+                continue
+
+            # the task could be sent to a client multiple times (e.g. in relay): only the last one counts
+            last_client_task = task.last_client_task_map.get(client.name)
+            if last_client_task is not None and last_client_task.result_received_time is None:
+                return last_client_task, True
+
+            manager = task.props[_TASK_KEY_MANAGER]
+            client_task_to_check = last_client_task if last_client_task is not None else ClientTask(client, task)
+            check_status = manager.check_task_send(client_task_to_check, fl_ctx)
+            self.logger.debug(
+                "task {} for client {}: check_task_send returned {}".format(task.name, client.name, check_status)
+            )
+            if check_status == TaskCheckStatus.BLOCK:
+                return None, False
+            if check_status == TaskCheckStatus.SEND:
+                return ClientTask(client, task), False
+
+        return None, False
+
     def _do_process_task_request(self, client: Client, fl_ctx: FLContext) -> Tuple[str, str, Shareable]:
         if not isinstance(client, Client):
             raise TypeError("client must be an instance of Client, but got {}".format(type(client)))
@@ -245,52 +279,8 @@ class WFCommServer(FLComponent, WFCommSpec):
         if not isinstance(fl_ctx, FLContext):
             raise TypeError("fl_ctx must be an instance of FLContext, but got {}".format(type(fl_ctx)))
 
-        client_task_to_send = None
         with self._task_lock:
-            self.logger.debug("self._tasks: {}".format(self._tasks))
-            for task in self._tasks:
-                if task.completion_status is not None:
-                    # this task is finished (and waiting for the monitor to exit it)
-                    continue
-
-                # do we need to send this task to this client?
-                # note: the task could be sent to a client multiple times (e.g. in relay)
-                # we only check the last ClientTask sent to the client
-                client_task_to_check = task.last_client_task_map.get(client.name, None)
-                self.logger.debug("client_task_to_check: {}".format(client_task_to_check))
-                resend_task = False
-
-                if client_task_to_check is not None:
-                    # this client has been sent the task already
-                    if client_task_to_check.result_received_time is None:
-                        # controller has not received result from client
-                        # something wrong happens when client working on this task, so resend the task
-                        resend_task = True
-                        client_task_to_send = client_task_to_check
-                        fl_ctx.set_prop(FLContextKey.IS_CLIENT_TASK_RESEND, True, sticky=False)
-
-                if not resend_task:
-                    # check with the task manager whether to send
-                    manager = task.props[_TASK_KEY_MANAGER]
-                    if client_task_to_check is None:
-                        client_task_to_check = ClientTask(task=task, client=client)
-                    check_status = manager.check_task_send(client_task_to_check, fl_ctx)
-                    self.logger.debug(
-                        "Checking client task: {}, task.client.name: {}".format(
-                            client_task_to_check, client_task_to_check.client.name
-                        )
-                    )
-                    self.logger.debug("Check task send get check_status: {}".format(check_status))
-                    if check_status == TaskCheckStatus.BLOCK:
-                        # do not send this task, and do not check other tasks
-                        return self._try_again()
-                    elif check_status == TaskCheckStatus.NO_BLOCK:
-                        # do not send this task, but continue to check next task
-                        continue
-                    else:
-                        # creates the client_task to be checked for sending
-                        client_task_to_send = ClientTask(client, task)
-                        break
+            client_task_to_send, is_resend = self._select_client_task(client, fl_ctx)
 
         # NOTE: move task sending process outside the task lock
         # This is to minimize the locking time and to avoid potential deadlock:
@@ -299,6 +289,9 @@ class WFCommServer(FLComponent, WFCommSpec):
         if client_task_to_send is None:
             # no task available for this client
             return self._try_again()
+
+        if is_resend:
+            fl_ctx.set_prop(FLContextKey.IS_CLIENT_TASK_RESEND, True, sticky=False)
 
         # try to send the task
         can_send_task = True
@@ -381,7 +374,7 @@ class WFCommServer(FLComponent, WFCommSpec):
             client_task_to_send.task_sent_time = now
             client_task_to_send.task_send_count += 1
 
-            if not resend_task:
+            if not is_resend:
                 client_task_to_send.props[_CLIENT_TASK_JOB_ID] = fl_ctx.get_job_id()
                 task.last_client_task_map[client.name] = client_task_to_send
                 task.client_tasks.append(client_task_to_send)
@@ -1417,7 +1410,7 @@ class WFCommServer(FLComponent, WFCommSpec):
                 for client_task in exit_task.client_tasks:
                     self.logger.debug("Removing client_task with id={}".format(client_task.id))
                     self._remember_completed_client_task(client_task)
-                    self._client_task_map.pop(client_task.id)
+                    self._client_task_map.pop(client_task.id, None)
                 prepare(
                     lambda: retirement_contexts.setdefault(id(exit_task), self._audit_retirement(exit_task, "monitor"))
                 )

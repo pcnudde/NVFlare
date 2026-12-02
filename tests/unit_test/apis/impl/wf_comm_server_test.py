@@ -18,7 +18,7 @@ from unittest.mock import Mock
 import pytest
 
 from nvflare.apis.client import Client
-from nvflare.apis.controller_spec import ClientTask, Task, TaskCompletionStatus
+from nvflare.apis.controller_spec import ClientTask, SendOrder, Task, TaskCompletionStatus
 from nvflare.apis.dxo import DXO, DataKind, from_file
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import FLContextKey, ReservedKey, ReturnCode, TaskResultReceipt
@@ -616,6 +616,113 @@ def test_server_resend_preserves_authority_issued_attempt_identity():
     assert first_data.get_header(ReservedHeaderKey.TASK_ATTEMPT_REQUIRED) is True
     assert first_id != first_data.get_task_attempt_id()
     assert len(client_task.task.client_tasks) == 1
+
+
+def _job_context(peer: Client = None):
+    fl_ctx = FLContextManager(identity_name="server", job_id="job-1").new_context()
+    if peer is not None:
+        fl_ctx.set_peer_context(FLContextManager(identity_name=peer.name, job_id="job-1").new_context())
+    return fl_ctx
+
+
+def _real_manager_system(num_clients=3):
+    """A WFCommServer whose tasks are scheduled through the real task managers; the monitor is not started."""
+    clients = [Client(f"site-{i}", f"token-{i}") for i in range(num_clients)]
+    engine = Mock(spec=ServerEngineSpec)
+    engine.get_clients.return_value = clients
+    engine.new_context.side_effect = _job_context
+    wf = WFCommServer()
+    wf._engine = engine
+    return wf, clients
+
+
+def _request_task(wf, client):
+    fl_ctx = _job_context(peer=client)
+    task_name, task_id, data = wf.process_task_request(client, fl_ctx)
+    return task_name, task_id, data, fl_ctx
+
+
+def _submit_result(wf, client, task_name, task_id, task_data):
+    result = Shareable()
+    result.set_header(ReservedHeaderKey.TASK_ATTEMPT_ID, task_data.get_task_attempt_id())
+    fl_ctx = _job_context(peer=client)
+    wf.process_submission(client, task_name, task_id, result, fl_ctx)
+    assert fl_ctx.get_prop(FLContextKey.TASK_RESULT_RECEIPT) == TaskResultReceipt.RECEIVED
+
+
+def test_resend_with_later_no_block_task_registers_assignment_once():
+    wf, (c0, c1, c2) = _real_manager_system()
+    first = Task("first", Shareable())
+    later = Task("later", Shareable())
+    wf.broadcast(first, _job_context(), targets=[c0, c1], min_responses=2)
+    # c0 is not a target of the later task, so its manager lets the scan pass.
+    wf.send(later, _job_context(), targets=[c2])
+
+    task_name, task_id, data, _ = _request_task(wf, c0)
+    resent_name, resent_id, resent_data, _ = _request_task(wf, c0)
+
+    assert (task_name, resent_name) == ("first", "first")
+    assert resent_id == task_id
+    assert resent_data.get_task_attempt_id() == data.get_task_attempt_id()
+    assert len(first.client_tasks) == 1
+    assert first.client_tasks[0].task_send_count == 2
+    assert not later.client_tasks
+
+    _submit_result(wf, c0, "first", task_id, data)
+    wf.check_tasks()
+
+    # One of the two required responses arrived: the broadcast must keep waiting for c1.
+    assert first.completion_status is None
+    assert wf.get_num_standing_tasks() == 2
+    assert task_id in wf._client_task_map
+
+
+def test_resend_is_not_replaced_by_later_task():
+    wf, (c0, c1, _) = _real_manager_system()
+    first = Task("validate", Shareable())
+    later = Task("validate", Shareable())
+    for task in (first, later):
+        wf.broadcast(task, _job_context(), targets=[c0, c1], min_responses=2)
+
+    _, first_id, first_data, first_ctx = _request_task(wf, c0)
+    _, resent_id, resent_data, resent_ctx = _request_task(wf, c0)
+
+    assert resent_id == first_id
+    assert resent_data.get_task_attempt_id() == first_data.get_task_attempt_id()
+    assert not later.client_tasks
+    assert first_ctx.get_prop(FLContextKey.IS_CLIENT_TASK_RESEND) is None
+    assert resent_ctx.get_prop(FLContextKey.IS_CLIENT_TASK_RESEND) is True
+
+    # Once the first assignment is answered the client is offered the later task as a new assignment.
+    _submit_result(wf, c0, "validate", first_id, first_data)
+    _, later_id, later_data, later_ctx = _request_task(wf, c0)
+
+    assert [client_task.id for client_task in later.client_tasks] == [later_id]
+    assert later_id != first_id
+    assert later_data.get_task_attempt_id() != first_data.get_task_attempt_id()
+    assert later_ctx.get_prop(FLContextKey.IS_CLIENT_TASK_RESEND) is None
+    assert len(first.client_tasks) == 1
+
+
+def test_resend_is_not_dropped_by_later_blocking_task():
+    wf, (c0, c1, _) = _real_manager_system()
+    first = Task("first", Shareable())
+    later = Task("later", Shareable())
+    wf.broadcast(first, _job_context(), targets=[c1], min_responses=1)
+    # c1 is the second target of a sequential send: its manager blocks c1 until c0 was served.
+    wf.send(later, _job_context(), targets=[c0, c1], send_order=SendOrder.SEQUENTIAL)
+
+    _, first_id, first_data, _ = _request_task(wf, c1)
+    resent_name, resent_id, resent_data, _ = _request_task(wf, c1)
+
+    assert (resent_name, resent_id) == ("first", first_id)
+    assert resent_data.get_task_attempt_id() == first_data.get_task_attempt_id()
+    assert len(first.client_tasks) == 1
+
+    # With nothing left to resend, the later task's block applies again.
+    _submit_result(wf, c1, "first", first_id, first_data)
+    assert _request_task(wf, c1)[:3] == ("", "", None)
+    assert not later.client_tasks
 
 
 @pytest.mark.parametrize("forwarded_header", [False, True])
