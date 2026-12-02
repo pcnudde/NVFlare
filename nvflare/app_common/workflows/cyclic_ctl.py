@@ -68,8 +68,8 @@ class CyclicController(Controller):
             task_check_period (float, optional): interval for checking status of tasks. Defaults to 0.5.
             persist_every_n_rounds (int, optional): persist the global model every n rounds. Defaults to 1.
                 If n is 0 then no persist.
-            snapshot_every_n_rounds (int, optional): persist the server state every n rounds. Defaults to 1.
-                If n is 0 then no persist.
+            snapshot_every_n_rounds (int, optional): Deprecated and ignored: the server does not take
+                component snapshots.
             order (Union[str, List[str]], optional): The order of relay.
 
                 - If a string is provided:
@@ -117,7 +117,7 @@ class CyclicController(Controller):
         self.persistor = None
         self.shareable_generator = None
         self._persist_every_n_rounds = persist_every_n_rounds
-        self._snapshot_every_n_rounds = snapshot_every_n_rounds
+        self._snapshot_every_n_rounds = snapshot_every_n_rounds  # not used here; a derived workflow may read it
         check_non_negative_int("memory_gc_rounds", memory_gc_rounds)
         self._memory_gc_rounds = memory_gc_rounds
         self._participating_clients = None
@@ -288,13 +288,6 @@ class CyclicController(Controller):
                     self.persistor.save(self._last_learnable, fl_ctx)
                     self.fire_event(AppEventType.AFTER_LEARNABLE_PERSIST, fl_ctx)
                     self.log_info(fl_ctx, "End persist model on server.")
-
-                if (
-                    self._snapshot_every_n_rounds != 0
-                    and (self._current_round + 1) % self._snapshot_every_n_rounds == 0
-                ):
-                    # Call the self._engine to persist the snapshot of all the FLComponents
-                    self._engine.persist_components(fl_ctx, completed=False)
 
                 if (
                     task.completion_status == TaskCompletionStatus.OK

@@ -151,6 +151,13 @@ argument of that name. The server never starts a server job from a component
 snapshot, so the ``--set`` options of the server job no longer include
 ``restore_snapshot`` and ``resource_prior_attempt_incomplete``.
 
+The ``snapshot_every_n_rounds`` argument of ``ScatterAndGather``,
+``ScatterAndGatherScaffold`` and ``CyclicController`` is still accepted and is
+ignored. It had no effect, because ``persist_components`` of the server engine
+does nothing. A job that sets the argument needs no change. The server runner
+and these three workflows no longer call ``persist_components``; the method
+stays, so a custom workflow that calls it keeps working.
+
 The server code that restored and paused running jobs for a server
 switch-over had no caller left and is removed:
 

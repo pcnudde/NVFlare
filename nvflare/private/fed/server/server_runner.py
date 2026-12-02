@@ -224,7 +224,6 @@ class ServerRunner(TBI):
             self.log_debug(fl_ctx, "firing event EventType.START_RUN")
             fl_ctx.set_prop(ReservedKey.RUN_ABORT_SIGNAL, self.abort_signal, private=True, sticky=True)
             self.fire_event(EventType.START_RUN, fl_ctx)
-            self.engine.persist_components(fl_ctx, completed=False)
 
             # get children clients
             client_dict = self.engine.get_participating_clients()
@@ -256,8 +255,6 @@ class ServerRunner(TBI):
                         optional=True,
                         secure=False,
                     )
-
-                    self.engine.persist_components(fl_ctx, completed=True)
 
                     self.check_end_run_readiness(fl_ctx)
 
@@ -798,10 +795,3 @@ class ServerRunner(TBI):
         self.status = "done"
         self.abort_signal.trigger(value=True)
         self.log_info(fl_ctx, "asked to abort - triggered abort_signal to stop the RUN")
-
-    def get_persist_state(self, fl_ctx: FLContext) -> dict:
-        return {"job_id": str(self.job_id), "current_wf_index": self.current_wf_index}
-
-    def restore(self, state_data: dict, fl_ctx: FLContext):
-        self.job_id = state_data.get("job_id")
-        self.current_wf_index = int(state_data.get("current_wf_index", 0))

@@ -34,9 +34,6 @@ from ..utils.identity_utils import IdentityAsserter
 
 
 class SimulatorServerEngine(ServerEngine):
-    def persist_components(self, fl_ctx: FLContext, completed: bool):
-        pass
-
     def sync_clients_from_main_process(self):
         pass
 

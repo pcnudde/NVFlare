@@ -72,8 +72,8 @@ class ScatterAndGatherScaffold(ScatterAndGather):
             task_check_period (float, optional): interval for checking status of tasks. Defaults to 0.5.
             persist_every_n_rounds (int, optional): persist the global model every n rounds. Defaults to 1.
                 If n is 0 then no persist.
-            snapshot_every_n_rounds (int, optional): persist the server state every n rounds. Defaults to 1.
-                If n is 0 then no persist.
+            snapshot_every_n_rounds (int, optional): Deprecated and ignored: the server does not take
+                component snapshots.
         """
 
         super().__init__(
@@ -220,11 +220,6 @@ class ScatterAndGatherScaffold(ScatterAndGather):
                 self.fire_event(AppEventType.ROUND_DONE, fl_ctx)
                 self.log_info(fl_ctx, f"Round {self._current_round} finished.")
                 self._current_round += 1
-
-                # need to persist snapshot after round increased because the global weights should be set to
-                # the last finished round's result
-                if self._snapshot_every_n_rounds != 0 and self._current_round % self._snapshot_every_n_rounds == 0:
-                    self._engine.persist_components(fl_ctx, completed=False)
 
                 # Reset aggregator state for next round
                 self.aggregator.reset(fl_ctx)
