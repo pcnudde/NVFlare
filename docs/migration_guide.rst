@@ -142,6 +142,12 @@ is unchanged.
 ``RunStatus`` (``nvflare.apis.job_def``) loses ``APPROVED``. No FLARE code
 set or read this status.
 
+``ServerEngineSpec`` (``nvflare.apis.server_engine_spec``) loses the abstract
+method ``get_client_name_from_token``, and ``ServerEngine`` no longer
+implements it. No FLARE code called it. Identify a client by its name: call
+``get_clients()`` and match on ``Client.name``. An engine class that still
+defines the method keeps working.
+
 ``JobProcessArgs`` (``nvflare.apis.job_launcher_spec``) loses ``SERVICE_HOST``
 and ``SERVICE_PORT``, and the server job entry point
 ``nvflare.private.fed.app.server.runner_process`` no longer accepts ``--host``

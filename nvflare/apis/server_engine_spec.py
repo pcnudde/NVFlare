@@ -249,18 +249,6 @@ class ServerEngineSpec(EngineSpec, ABC):
         """
         pass
 
-    @abstractmethod
-    def get_client_name_from_token(self, token: str) -> str:
-        """Gets the client name from client login token.
-
-        Args:
-            token: client login token
-
-        Returns:
-            Client name
-        """
-        pass
-
     def register_app_command(self, topic: str, cmd_func, *args, **kwargs):
         """Register app command handler.
 

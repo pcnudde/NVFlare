@@ -150,9 +150,6 @@ class MockServerEngine(ServerEngineSpec):
                 result[site_name] = self.clients[site_name].resource_manager.check_resources(requirements, fl_ctx)
         return result
 
-    def get_client_name_from_token(self, token):
-        return self.clients.get(token)
-
     def cancel_client_resources(
         self, resource_check_results: dict[str, tuple[bool, str]], resource_reqs: dict[str, dict], fl_ctx: FLContext
     ):

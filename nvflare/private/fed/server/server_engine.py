@@ -452,13 +452,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
     def get_widget(self, widget_id: str) -> Widget:
         return self.widgets.get(widget_id)
 
-    def get_client_name_from_token(self, token: str) -> str:
-        client = self.server.client_manager.clients.get(token)
-        if client:
-            return client.name
-        else:
-            return ""
-
     def get_client_from_name(self, client_name):
         return self.client_manager.get_client_from_name(client_name)
 

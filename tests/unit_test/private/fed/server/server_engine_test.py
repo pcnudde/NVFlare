@@ -617,18 +617,14 @@ def test_client_and_run_manager_accessors_delegate():
     assert not engine.has_relays()
 
 
-def test_widget_token_and_component_accessors():
+def test_widget_and_component_accessors():
     engine = _basic_engine()
     widget = object()
     engine.widgets = {"widget": widget}
-    client = Client("site-1", "token-1")
-    engine.server.client_manager.clients = {"token-1": client}
     engine.server.runner_config = MagicMock()
     engine.run_manager = MagicMock()
 
     assert engine.get_widget("widget") is widget
-    assert engine.get_client_name_from_token("token-1") == "site-1"
-    assert engine.get_client_name_from_token("missing") == ""
     assert engine.get_component("component") is engine.run_manager.get_component.return_value
     engine.add_component("component", widget)
     engine.server.runner_config.add_component.assert_called_once_with("component", widget)
