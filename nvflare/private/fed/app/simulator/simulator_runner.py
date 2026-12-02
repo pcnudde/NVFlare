@@ -35,7 +35,6 @@ from nvflare.apis.fl_constant import (
     JobConstants,
     MachineStatus,
     RunnerTask,
-    RunProcessKey,
     SiteType,
     SystemConfigs,
     SystemVarName,
@@ -543,11 +542,7 @@ class SimulatorRunner(FLComponent):
         if self.setup():
             try:
                 self.create_clients()
-                self.server.engine.run_processes[SimulatorConstants.JOB_NAME] = {
-                    RunProcessKey.JOB_HANDLE: None,
-                    RunProcessKey.JOB_ID: SimulatorConstants.JOB_NAME,
-                    RunProcessKey.PARTICIPANTS: self.server.engine.client_manager.clients,
-                }
+                self.server.job_started(SimulatorConstants.JOB_NAME)
 
                 self.logger.info("Deploy and start the Server App.")
                 args = copy.deepcopy(self.args)

@@ -28,26 +28,54 @@ from unittest.mock import MagicMock, Mock, create_autospec, patch
 
 import pytest
 
+from nvflare.apis.client import Client as FLClient
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
-from nvflare.apis.fl_constant import FLContextKey, MachineStatus, RunnerTask, WorkspaceConstants
+from nvflare.apis.fl_constant import (
+    FLContextKey,
+    MachineStatus,
+    RunnerTask,
+    ServerCommandKey,
+    ServerCommandNames,
+    WorkspaceConstants,
+)
 from nvflare.apis.fl_context import FLContextManager
 from nvflare.apis.fl_exception import NotReadyToEndRun
 from nvflare.apis.job_def import JobMetaKey
 from nvflare.apis.signal import Signal
 from nvflare.apis.simulation_plan import SIMULATION_PLAN_PROP
 from nvflare.apis.utils.event import fire_event_to_components
+from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, MessagePropKey
+from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellReturnCode
+from nvflare.fuel.f3.cellnet.fqcn import FQCN
+from nvflare.fuel.f3.endpoint import Endpoint
 from nvflare.fuel.utils import gpu_utils
+from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, new_cell_message
 from nvflare.private.fed import tbi as tbi_module
 from nvflare.private.fed.app.simulator import simulator_runner as simulator_runner_module
 from nvflare.private.fed.app.simulator import simulator_worker
 from nvflare.private.fed.app.simulator.simulator_runner import SimulatorClientRunner, SimulatorRunner
+from nvflare.private.fed.client import client_runner as client_runner_module
 from nvflare.private.fed.client.client_runner import ClientRunner
+from nvflare.private.fed.server.fed_server import BaseServer
 from nvflare.private.fed.server.server_app_runner import ServerAppRunner
 from nvflare.private.fed.simulator.simulator_const import SimulatorConstants
+from nvflare.private.fed.simulator.simulator_server import SimulatorServer
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
 from nvflare.private.fed.utils.fed_utils import split_gpus
-from tests.timing_utils import CheckedThread, ThreadGroup, isolate_time, join_thread, wait_for
+from tests.timing_utils import (
+    WAIT_TIMEOUT,
+    CheckedThread,
+    ManualClock,
+    ThreadGroup,
+    isolate_time,
+    join_thread,
+    wait_for,
+)
+
+_VALID_JOB = os.path.join(os.path.dirname(__file__), "../../../../data/jobs/valid_job")
+_SITE = "site-1"
+_SITE_TOKEN = "site-1-token"
 
 
 class MockCell:
@@ -764,6 +792,204 @@ def test_simulator_server_app_failure_is_logged_recorded_and_raised(runner_exist
         EndOutcome.EXECUTION_EXCEPTION, reason, "ValueError: no workflow is defined"
     )
     assert "ValueError: no workflow is defined" in runner.logger.error.call_args_list[0].args[0]
+
+
+class _WorkerJobCell:
+    """The job cell of a simulator worker of ``_SITE``: hands its requests to the server's parent listener."""
+
+    def __init__(self, server):
+        self._server = server
+
+    def send_request(self, target, channel, topic, request, timeout, optional):
+        assert (target, channel) == (FQCN.ROOT_SERVER, CellChannel.SERVER_PARENT_LISTENER)
+        origin = FQCN.join([_SITE, SimulatorConstants.JOB_NAME])
+        # The transport stamps the origin and the peer; the worker's auth filter adds its name and token.
+        request.set_header(MessageHeaderKey.ORIGIN, origin)
+        request.set_header(MessageHeaderKey.TOPIC, topic)
+        request.set_header(CellMessageHeaderKeys.CLIENT_NAME, _SITE)
+        request.set_header(CellMessageHeaderKeys.TOKEN, _SITE_TOKEN)
+        request.set_prop(MessagePropKey.ENDPOINT, Endpoint(origin))
+        return self._server._listen_command(request)
+
+
+def _clients_answer_to_worker(server):
+    """Asks the server, as a worker that could not sync does, whether its job still goes on.
+
+    Returns the ``CLIENTS`` value of the reply: ``None`` says that the job has ended.
+    """
+    reply = _WorkerJobCell(server).send_request(
+        target=FQCN.ROOT_SERVER,
+        channel=CellChannel.SERVER_PARENT_LISTENER,
+        topic=ServerCommandNames.GET_CLIENTS,
+        request=new_cell_message({CellMessageHeaderKeys.JOB_ID: SimulatorConstants.JOB_NAME}, {}),
+        timeout=1.0,
+        optional=True,
+    )
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == CellReturnCode.OK
+    return reply.payload[ServerCommandKey.CLIENTS]
+
+
+@pytest.fixture
+def run_simulator(tmp_path, monkeypatch):
+    """Returns ``run(client_side)``: one ``simulator_run_main`` in this process.
+
+    The server, its server app and the supervision of the run are real. Stand-ins: the cells, the workflows
+    (they complete once the client side has run) and the client workers, which are ``client_side(server)``,
+    called while the job runs. ``run`` returns the simulator runner, its run status and the server job cell.
+    """
+    monkeypatch.chdir(tmp_path)  # the server app changes the working directory
+    workspace = str(tmp_path / "workspace")
+    TestSimulatorRunner._write_resources(workspace)
+    job_cell = MagicMock(name="job_cell")
+    monkeypatch.setattr(SimulatorServer, "deploy", Mock())
+    monkeypatch.setattr(SimulatorServer, "create_job_cell", Mock(return_value=job_cell))
+    monkeypatch.setattr(BaseServer, "get_cell", Mock(return_value=MockCell()))
+    monkeypatch.setattr("nvflare.private.fed.app.utils.FedAdminServer", MagicMock())
+    run_started, clients_ran, workflows_done = threading.Event(), threading.Event(), threading.Event()
+    # The simulator polls for the start of the server run: wait for the start itself.
+    isolate_time(monkeypatch, simulator_runner_module).sleep = lambda _seconds: run_started.wait(WAIT_TIMEOUT)
+
+    def run_workflows(server):
+        run_started.set()
+        clients_ran.wait(WAIT_TIMEOUT)
+        server.end_cause.set(EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
+        workflows_done.set()
+
+    monkeypatch.setattr(SimulatorServer, "run_engine", run_workflows)
+
+    def run(client_side):
+        runner = SimulatorRunner(job_folder=_VALID_JOB, workspace=workspace)
+        client_side_errors = []
+        server_threads = []
+
+        def register_site():
+            site = FLClient(_SITE, _SITE_TOKEN)
+            site.set_fqcn(_SITE)
+            runner.server.client_manager.clients[site.token] = site
+
+        def run_clients(*_):
+            try:
+                client_side(runner.server)
+            except BaseException as error:
+                client_side_errors.append(error)
+            finally:
+                clients_ran.set()
+            # As a real worker does, the client side ends when the workflows have ended.
+            workflows_done.wait(WAIT_TIMEOUT)
+
+        start_server_app = runner.start_server_app
+
+        def start_server_app_on_an_owned_thread(args):
+            server_threads.append(threading.current_thread())
+            start_server_app(args)
+
+        runner.create_clients = register_site
+        runner.client_run = run_clients
+        runner.start_server_app = start_server_app_on_an_owned_thread
+        try:
+            run_status = runner.simulator_run_main()
+        finally:
+            clients_ran.set()
+            for thread in server_threads:
+                join_thread(thread)
+        if client_side_errors:
+            raise client_side_errors[0]
+        return runner, run_status, job_cell
+
+    return run
+
+
+def test_simulator_job_is_not_stopped_as_untracked(run_simulator):
+    seen = {}
+
+    def client_side(server):
+        seen["server job table"] = dict(server.engine.run_processes)
+        seen["parent link"] = server.parent_link
+
+    runner, run_status, job_cell = run_simulator(client_side)
+
+    # The server keeps a job table for the jobs that it launches as processes, and stops a server job that asks
+    # about a job that is not in it. The simulator job is not in that table and its server job never asks.
+    assert seen == {"server job table": {}, "parent link": None}
+    requests_to_parent = [
+        request
+        for request in job_cell.mock_calls
+        if CellChannel.SERVER_PARENT_LISTENER in (*request.args, *request.kwargs.values())
+    ]
+    assert requests_to_parent == []
+    assert run_status == 0
+    assert runner.server.end_cause.outcome == EndOutcome.COMPLETED
+
+
+def test_simulator_late_worker_learns_job_ended(run_simulator, monkeypatch):
+    answers_while_job_runs = []
+    runner, _, _ = run_simulator(lambda server: answers_while_job_runs.append(_clients_answer_to_worker(server)))
+    server = runner.server
+    run_events = []
+
+    class RunEvents(FLComponent):
+        def handle_event(self, event_type, fl_ctx):
+            if event_type in (
+                EventType.ABOUT_TO_START_RUN,
+                EventType.START_RUN,
+                EventType.ABOUT_TO_END_RUN,
+                EventType.END_RUN,
+            ):
+                run_events.append(event_type)
+
+    engine = Mock()
+    engine.get_cell.return_value = _WorkerJobCell(server)
+    client_runner = ClientRunner.__new__(ClientRunner)
+    FLComponent.__init__(client_runner)
+    client_runner.engine = engine
+    client_runner.job_id = SimulatorConstants.JOB_NAME
+    client_runner.parent_target = FQCN.ROOT_SERVER
+    client_runner.run_abort_signal = Signal()
+    client_runner.end_cause = ProcessEndCause()
+    client_runner.get_positive_float_var = lambda var_name, default: default
+    manager = FLContextManager(engine=engine, private_stickers={FLContextKey.RUNNER: client_runner})
+    engine.new_context.side_effect = manager.new_context
+    components = [client_runner, RunEvents()]
+    engine.fire_event.side_effect = lambda event, ctx: fire_event_to_components(event, components, ctx)
+
+    sync_clock = ManualClock(now=0.0)
+    monkeypatch.setattr(client_runner_module, "time", sync_clock)
+
+    def server_job_does_not_answer(**_kwargs):
+        sync_clock.advance(3600.0)  # longer than a worker keeps trying to sync
+        return {}
+
+    engine.send_aux_request.side_effect = server_job_does_not_answer
+    monkeypatch.setattr(client_runner_module.DownloadService, "initialize", Mock())
+
+    def create_client_runner(app_root, args, config_folder, client, secure_train):
+        client.run_manager = engine
+        return client_runner
+
+    app_runner = Mock(name="client_app_runner")
+    app_runner.create_client_runner.side_effect = create_client_runner
+    monkeypatch.setattr(simulator_worker, "SimulatorClientAppRunner", lambda: app_runner)
+    client = SimpleNamespace(
+        client_name=_SITE,
+        token=_SITE_TOKEN,
+        app_client_root="/app",
+        args=Namespace(config_folder="config"),
+        cell=engine.get_cell.return_value,
+        run_manager=None,
+    )
+
+    _, stop_run, end_run_client, fatal_error = simulator_worker.ClientTaskWorker().do_one_task(
+        client, Namespace(task_name=RunnerTask.TASK_EXEC)
+    )
+
+    # While the job ran, the server said that it goes on: a worker that cannot sync then is a failure.
+    assert answers_while_job_runs == [{}]
+    # After the run the server says that the job has ended, and the worker ends without a run of its own.
+    assert _clients_answer_to_worker(server) is None
+    assert client_runner.run_abort_signal.triggered
+    assert run_events == []
+    engine.get_task_assignment.assert_not_called()
+    assert (stop_run, end_run_client, fatal_error) == (True, _SITE, False)
 
 
 class TestSimulatorRunner:

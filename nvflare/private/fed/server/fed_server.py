@@ -622,21 +622,20 @@ class FederatedServer(BaseServer):
         is_server_job = peer.name == origin == f"{FQCN.ROOT_SERVER}.{job_id}"
 
         if command == ServerCommandNames.GET_CLIENTS:
-            if not is_server_job:
+            if is_server_job:
+                run_process_info = self.engine.run_processes.get(job_id)
+                clients = None if run_process_info is None else run_process_info.get(RunProcessKey.PARTICIPANTS)
+            else:
                 client_fqcn = self._resolve_client_fqcn_for_auth(
                     request.get_header(CellMessageHeaderKeys.CLIENT_NAME),
                     request.get_header(CellMessageHeaderKeys.TOKEN),
                 )
                 if not client_fqcn or origin != f"{client_fqcn}.{job_id}":
                     return make_cellnet_reply(F3ReturnCode.UNAUTHENTICATED)
-
-            if job_id in self.engine.run_processes:
                 # CJs only need to know whether their SJ still exists during recovery.
-                clients = self.engine.run_processes[job_id].get(RunProcessKey.PARTICIPANTS) if is_server_job else {}
-                return_data = {ServerCommandKey.CLIENTS: clients, ServerCommandKey.JOB_ID: job_id}
-            else:
-                return_data = {ServerCommandKey.CLIENTS: None, ServerCommandKey.JOB_ID: job_id}
+                clients = {} if self._cj_job_exists(job_id) else None
 
+            return_data = {ServerCommandKey.CLIENTS: clients, ServerCommandKey.JOB_ID: job_id}
             return make_cellnet_reply(F3ReturnCode.OK, "", return_data)
         elif command == ServerCommandNames.UPDATE_RUN_STATUS:
             if not is_server_job:
@@ -665,6 +664,10 @@ class FederatedServer(BaseServer):
             return make_cellnet_reply(F3ReturnCode.OK, "", None)
         else:
             return make_cellnet_reply(F3ReturnCode.INVALID_REQUEST, "", None)
+
+    def _cj_job_exists(self, job_id: str) -> bool:
+        """Tells whether a client job of this job still has a server job to sync with."""
+        return job_id in self.engine.run_processes
 
     def _set_job_aborted(self, job_id):
         job_manager = self.engine.get_component(SystemComponents.JOB_MANAGER)

@@ -15,9 +15,9 @@ import os
 from typing import Dict, List, Optional
 
 from nvflare.apis.fl_component import FLComponent
-from nvflare.apis.fl_constant import FLContextKey, ReservedKey, ReservedTopic, ServerCommandKey, SiteType
+from nvflare.apis.fl_constant import FLContextKey, ReservedTopic, SiteType
 from nvflare.apis.fl_context import FLContext
-from nvflare.apis.shareable import ReturnCode, Shareable, make_reply
+from nvflare.apis.shareable import Shareable
 from nvflare.apis.simulation_plan import (
     SIMULATION_PLAN_FILE,
     SIMULATION_PLAN_PROP,
@@ -124,35 +124,18 @@ class SimulatorServer(FederatedServer):
         )
 
         self.job_cell = None
+        self._running_job_id = None
 
-    def _process_task_request(self, client, fl_ctx, shared_fl_ctx: FLContext):
-        fl_ctx.set_peer_context(shared_fl_ctx)
-        server_runner = fl_ctx.get_prop(FLContextKey.RUNNER)
-        taskname, task_id, shareable = server_runner.process_task_request(client, fl_ctx)
+    def job_started(self, job_id: str):
+        """Records that the server app of the job is about to run in this process.
 
-        return shareable, task_id, taskname
+        From this call until ``stop_training``, a client worker that could not sync with the server job is told
+        that the job goes on; before and after, that it has ended.
+        """
+        self._running_job_id = job_id
 
-    def _submit_update(self, data, shared_fl_context):
-        with self.engine.new_context() as fl_ctx:
-            shareable = data.get(ReservedKey.SHAREABLE)
-            shared_fl_ctx = data.get(ReservedKey.SHARED_FL_CONTEXT)
-
-            client = shareable.get_header(ServerCommandKey.FL_CLIENT)
-            fl_ctx.set_peer_context(shared_fl_ctx)
-            contribution_task_name = shareable.get_header(ServerCommandKey.TASK_NAME)
-            task_id = shareable.get_cookie(FLContextKey.TASK_ID)
-            server_runner = fl_ctx.get_prop(FLContextKey.RUNNER)
-            server_runner.process_submission(client, contribution_task_name, task_id, shareable, fl_ctx)
-
-    def _aux_communicate(self, fl_ctx, shareable, shared_fl_context, topic):
-        try:
-            with self.engine.lock:
-                reply = self.engine.dispatch(topic=topic, request=shareable, fl_ctx=fl_ctx)
-        except Exception:
-            self.logger.info("Could not connect to server runner process - asked client to end the run")
-            reply = make_reply(ReturnCode.COMMUNICATION_ERROR)
-
-        return reply
+    def _cj_job_exists(self, job_id: str) -> bool:
+        return job_id == self._running_job_id
 
     def _create_server_engine(self, args):
         return SimulatorServerEngine(server=self, args=args, client_manager=self.client_manager)
@@ -179,7 +162,7 @@ class SimulatorServer(FederatedServer):
         self._register_cellnet_cbs()
 
     def stop_training(self):
-        self.engine.run_processes.clear()
+        self._running_job_id = None
         super().stop_training()
 
     def create_run_manager(self, workspace, job_id):

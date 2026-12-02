@@ -789,33 +789,30 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
     def send_command_to_child_runner_process(
         self, job_id: str, command_name: str, command_data, timeout=5.0, optional=False
     ):
-        with self.lock:
-            fqcn = FQCN.join([FQCN.ROOT_SERVER, job_id])
-            request = new_cell_message({}, command_data)
-            if timeout <= 0.0:
-                self.server.cell.fire_and_forget(
-                    targets=fqcn,
-                    channel=CellChannel.SERVER_COMMAND,
-                    topic=command_name,
-                    message=request,
-                    optional=optional,
-                )
-                return None
-
-            return_data = self.server.cell.send_request(
-                target=fqcn,
+        fqcn = FQCN.join([FQCN.ROOT_SERVER, job_id])
+        request = new_cell_message({}, command_data)
+        if timeout <= 0.0:
+            self.server.cell.fire_and_forget(
+                targets=fqcn,
                 channel=CellChannel.SERVER_COMMAND,
                 topic=command_name,
-                request=request,
-                timeout=timeout,
+                message=request,
                 optional=optional,
             )
-            rc = return_data.get_header(MessageHeaderKey.RETURN_CODE, CellMsgReturnCode.OK)
-            if rc == CellMsgReturnCode.OK:
-                result = return_data.payload
-            else:
-                result = None
-        return result
+            return None
+
+        return_data = self.server.cell.send_request(
+            target=fqcn,
+            channel=CellChannel.SERVER_COMMAND,
+            topic=command_name,
+            request=request,
+            timeout=timeout,
+            optional=optional,
+        )
+        rc = return_data.get_header(MessageHeaderKey.RETURN_CODE, CellMsgReturnCode.OK)
+        if rc == CellMsgReturnCode.OK:
+            return return_data.payload
+        return None
 
     def persist_components(self, fl_ctx: FLContext, completed: bool):
         # Component snapshot persistence has been removed; keep this as a no-op

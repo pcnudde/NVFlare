@@ -18,7 +18,7 @@ import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 
@@ -758,6 +758,14 @@ def test_send_child_command_supports_fire_and_forget_and_request_reply():
         payload={"value": 1},
         get_header=MagicMock(return_value=CellReturnCode.OK),
     )
+    engine_lock_held_while_sending = []
+
+    def send(**kwargs):
+        engine_lock_held_while_sending.append(engine.lock.locked())
+        return DEFAULT
+
+    engine.server.cell.fire_and_forget.side_effect = send
+    engine.server.cell.send_request.side_effect = send
 
     assert engine.send_command_to_child_runner_process("job-1", "command", {}, timeout=0.0, optional=True) is None
     fire_call = engine.server.cell.fire_and_forget.call_args.kwargs
@@ -768,6 +776,9 @@ def test_send_child_command_supports_fire_and_forget_and_request_reply():
     assert engine.send_command_to_child_runner_process("job-1", "command", {"input": 1}) == {"value": 1}
     engine.server.cell.send_request.return_value.get_header.return_value = CellReturnCode.TIMEOUT
     assert engine.send_command_to_child_runner_process("job-1", "command", {}) is None
+
+    # A server job that answers slowly, or not at all, must not hold up the other users of the engine lock.
+    assert engine_lock_held_while_sending == [False, False, False]
 
 
 def test_set_job_participants_takes_the_clients_of_the_hello_reply():

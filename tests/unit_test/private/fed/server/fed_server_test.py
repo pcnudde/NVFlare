@@ -252,6 +252,34 @@ def test_parent_get_clients_preserves_role_and_job_presence(
         assert clients == {}
 
 
+@pytest.mark.parametrize("server_runs_job", [True, False])
+def test_client_job_get_clients_is_answered_by_the_job_lookup_a_server_can_replace(
+    parent_command_server, server_runs_job
+):
+    server = parent_command_server
+    server.client_manager.clients["test-token"].set_fqcn("site-1")
+    # The server job table says the opposite of the lookup: the two origins must not share an answer.
+    if server_runs_job:
+        server.engine.run_processes.clear()
+    server._cj_job_exists = MagicMock(return_value=server_runs_job)
+
+    client_job_reply = server._listen_command(_parent_command("site-1.job-a", "site-1.job-a"))
+
+    assert client_job_reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    assert client_job_reply.payload == {
+        ServerCommandKey.JOB_ID: "job-a",
+        ServerCommandKey.CLIENTS: {} if server_runs_job else None,
+    }
+    server._cj_job_exists.assert_called_once_with("job-a")
+
+    server_job_reply = server._listen_command(_parent_command("server.job-a", "server.job-a"))
+
+    assert server_job_reply.payload[ServerCommandKey.CLIENTS] is (
+        None if server_runs_job else server.client_manager.clients
+    )
+    server._cj_job_exists.assert_called_once()
+
+
 @pytest.mark.parametrize(
     "origin,peer,job_id",
     [
