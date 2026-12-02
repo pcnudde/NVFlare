@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import datetime
+import math
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
@@ -324,20 +325,51 @@ class DefaultJobScheduler(JobSchedulerSpec, FLComponent):
             self.log_exception(fl_ctx, "error scheduling job")
             ready_job, dispatch_info = None, None
 
-        # process failed and blocked jobs
-        try:
-            if failed_jobs:
-                # set the try count
-                for job in failed_jobs:
-                    job_manager.refresh_meta(job, self._get_update_meta_keys(), fl_ctx)
+        schedule_meta_keys = self._get_update_meta_keys()
+        for job in failed_jobs:
+            try:
+                job_manager.refresh_meta(job, schedule_meta_keys, fl_ctx)
+            except Exception:
+                self.log_exception(fl_ctx, f"error updating scheduling info of job {job.job_id} in job store")
 
-            if blocked_jobs:
-                for job in blocked_jobs:
-                    job_manager.refresh_meta(job, self._get_update_meta_keys(), fl_ctx)
-                    job_manager.set_status(job.job_id, RunStatus.FINISHED_CANT_SCHEDULE, fl_ctx)
-        except Exception:
-            self.log_exception(fl_ctx, "error updating scheduling info in job store")
+        for job in blocked_jobs:
+            try:
+                # Only a job that still waits to be scheduled is given up: one that was aborted or deleted
+                # during this pass keeps what its abort or deletion stored.
+                given_up = job_manager.transition_status(
+                    job.job_id,
+                    RunStatus.SUBMITTED,
+                    RunStatus.FINISHED_CANT_SCHEDULE,
+                    fl_ctx,
+                    extra_meta={key: job.meta[key] for key in schedule_meta_keys if key in job.meta},
+                )
+                if not given_up:
+                    self.log_info(fl_ctx, f"job {job.job_id} is no longer waiting to be scheduled")
+            except Exception:
+                self.log_exception(fl_ctx, f"error updating scheduling info of job {job.job_id} in job store")
         return ready_job, dispatch_info
+
+    @staticmethod
+    def _has_valid_schedule_meta(job: Job) -> bool:
+        schedule_count = job.meta.get(JobMetaKey.SCHEDULE_COUNT.value, 0)
+        last_schedule_time = job.meta.get(JobMetaKey.LAST_SCHEDULE_TIME.value, 0.0)
+        schedule_history = job.meta.get(JobMetaKey.SCHEDULE_HISTORY.value)
+        if not isinstance(schedule_count, int) or schedule_count < 0:
+            return False
+        if schedule_history is not None and not isinstance(schedule_history, list):
+            return False
+        if not isinstance(last_schedule_time, (int, float)):
+            return False
+        try:
+            return math.isfinite(last_schedule_time)
+        except OverflowError:
+            return False
+
+    @staticmethod
+    def _reset_schedule_meta(job: Job):
+        job.meta[JobMetaKey.SCHEDULE_COUNT.value] = 0
+        if not isinstance(job.meta.get(JobMetaKey.SCHEDULE_HISTORY.value), list):
+            job.meta[JobMetaKey.SCHEDULE_HISTORY.value] = []
 
     def _get_update_meta_keys(self):
         return [
@@ -373,6 +405,13 @@ class DefaultJobScheduler(JobSchedulerSpec, FLComponent):
         job_candidates.sort(key=lambda j: j.meta.get(JobMetaKey.SUBMIT_TIME.value, 0.0))
         engine = fl_ctx.get_engine()
         for job in job_candidates:
+            if not self._has_valid_schedule_meta(job):
+                self.log_error(fl_ctx, f"skipped job {job.job_id} since its schedule metadata is invalid")
+                blocked_jobs.append(job)
+                self._reset_schedule_meta(job)
+                self._update_schedule_history(job, "invalid job metadata", fl_ctx)
+                continue
+
             schedule_count = job.meta.get(JobMetaKey.SCHEDULE_COUNT.value, 0)
             if schedule_count >= self.max_schedule_count:
                 self.log_info(

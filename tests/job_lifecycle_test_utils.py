@@ -777,13 +777,20 @@ class _JobStore:
         return operation
 
     def set_status(self, jid, status, fl_ctx):
+        self._reach_step_of(status)
+        return self._store.set_status(jid, status, fl_ctx)
+
+    def transition_status(self, jid, expected, new, fl_ctx, extra_meta=None):
+        self._reach_step_of(new)
+        return self._store.transition_status(jid, expected, new, fl_ctx, extra_meta=extra_meta)
+
+    def _reach_step_of(self, status):
         self._process.require_alive()
         if status == RunStatus.RUNNING:
             self._process.at("commit")
         elif is_terminal_job_status(status):
             self._process.at("publish")
         self._process.require_alive()
-        return self._store.set_status(jid, status, fl_ctx)
 
 
 class _JobEvents(FLComponent):

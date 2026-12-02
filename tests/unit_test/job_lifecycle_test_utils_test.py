@@ -686,6 +686,20 @@ def test_scenario_holds_the_end_of_a_job_at_a_step_until_its_gate_is_released(sc
     assert scenario.thread_alive("finalizer")
 
 
+def test_scenario_holds_a_job_that_the_scheduler_gives_up_at_the_publish_step(scenario):
+    job_id = scenario.submit(**{JobMetaKey.DEPLOY_MAP.value: {}})
+    gate = scenario.hold("publish")
+
+    scenario.admit()
+    assert gate.entered.is_set()
+    assert scenario.status(job_id) == RunStatus.SUBMITTED
+
+    gate.release.set()
+    scenario.settle()
+    assert scenario.history(job_id) == [RunStatus.SUBMITTED, RunStatus.FINISHED_CANT_SCHEDULE]
+    assert scenario.thread_alive("admission")
+
+
 def test_scenario_holds_the_server_stop_of_an_accepted_shutdown(scenario):
     gate = scenario.hold("server_stop")
 
