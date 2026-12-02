@@ -15,7 +15,6 @@ from nvflare.apis.fl_constant import FLContextKey
 from nvflare.apis.workspace import Workspace
 from nvflare.private.fed.client.client_app_runner import ClientAppRunner
 from nvflare.private.fed.client.client_run_manager import ClientRunManager
-from nvflare.private.fed.server.server_app_runner import ServerAppRunner
 from nvflare.private.fed.utils.fed_utils import get_job_meta_from_workspace
 
 
@@ -39,11 +38,3 @@ class SimulatorClientAppRunner(ClientAppRunner):
         with run_manager.new_context() as fl_ctx:
             fl_ctx.set_prop(FLContextKey.SIMULATE_MODE, True, private=True, sticky=True)
         return run_manager
-
-
-class SimulatorServerAppRunner(ServerAppRunner):
-    def __init__(self, server) -> None:
-        super().__init__(server)
-
-    def update_job_run_status(self):
-        pass

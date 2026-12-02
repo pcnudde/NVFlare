@@ -90,11 +90,14 @@ class _Parent:
     def __init__(self, end_cause):
         self._end_cause = end_cause
         self.asked = []
+        self.reports = []
         self.answer = lambda cause_was_set: None
 
     def send_request(self, target, channel, topic, request, timeout, optional):
         asked = _Asked(topic, self._end_cause.is_set())
         self.asked.append(asked)
+        if topic == ServerCommandNames.UPDATE_RUN_STATUS:
+            self.reports.append(request.payload)
         return make_reply(ReturnCode.OK, "", self.answer(asked.cause_was_set))
 
     def asked_before_the_cause(self):
@@ -116,6 +119,7 @@ class _ServerJob:
         self.controller = Mock(name="controller")
         self.workflow_entered = threading.Event()
         self.release_workflow = threading.Event()
+        self.release_end_sequence = threading.Event()
         self.run_thread_awaited = run_thread_awaited = threading.Event()
         self.run_threads = run_threads = []
         self.waits_for_run_thread = waits_for_run_thread = []
@@ -179,6 +183,10 @@ class _ServerJob:
         """Makes the end sequence last until the supervision waits for the run thread."""
         self.engine.send_aux_request.side_effect = lambda **request: self.run_thread_awaited.wait()
 
+    def hold_end_sequence(self):
+        """Makes the end sequence last until the test releases it."""
+        self.engine.send_aux_request.side_effect = lambda **request: self.release_end_sequence.wait()
+
     @contextmanager
     def supervised(self):
         """Runs ``start_run`` on a thread, as the main thread of the process does.
@@ -187,7 +195,7 @@ class _ServerJob:
         was left behind is released and joined.
         """
         try:
-            with _DaemonThreads(self.release_workflow, self.run_thread_awaited) as threads:
+            with _DaemonThreads(self.release_workflow, self.release_end_sequence, self.run_thread_awaited) as threads:
                 try:
                     yield threads.start(self.server.start_run, JOB_ID, "run-root", Mock(), Mock())
                 finally:
@@ -384,3 +392,22 @@ def test_not_tracked_reply_during_end_arms_the_grace(probing_server_job):
     assert job.server.parent_link.owner_gone.is_set()
     assert parent.asked_after_the_cause() == [(ServerCommandNames.HEARTBEAT, True)]
     assert job.cause() == STOPPED_BY_ADMIN
+
+
+def test_report_is_sent_when_cause_is_set_not_on_a_tick(server_job):
+    parent = server_job.connect_parent()
+    server_job.hold_end_sequence()
+
+    with server_job.supervised() as main:
+        wait_for(lambda: parent.reports, message="the parent was not told the outcome when the workflows returned")
+        assert server_job.run_thread_is_alive(), "the end sequence was over before the report: nothing was held"
+        assert main.is_alive()
+        assert parent.asked_before_the_cause() == [], "the probe period must not have elapsed"
+
+        server_job.release_end_sequence.set()
+        _wait_for_return(main)
+
+    (report,) = parent.reports
+    assert (report["outcome"], report["reason"]) == (EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
+    assert parent.asked_after_the_cause() == [(ServerCommandNames.UPDATE_RUN_STATUS, True)]
+    assert server_job.aux_topics() == [ReservedTopic.END_RUN]

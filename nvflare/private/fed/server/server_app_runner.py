@@ -14,17 +14,15 @@
 
 import os
 
-from nvflare.apis.fl_constant import FLContextKey, MachineStatus
+from nvflare.apis.fl_constant import FLContextKey
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.workspace import Workspace
 from nvflare.private.fed.app.fl_conf import create_privacy_manager
 from nvflare.private.fed.runner import Runner
 from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.server.server_json_config import ServerJsonConfigurator
-from nvflare.private.fed.server.server_status import ServerStatus
 from nvflare.private.fed.utils.fed_utils import authorize_build_component
 from nvflare.private.privacy_manager import PrivacyService
-from nvflare.security.logging import secure_format_exception
 
 
 def _set_up_run_config(workspace: Workspace, server, conf):
@@ -51,6 +49,10 @@ class ServerAppRunner(Runner):
         self.server = server
 
     def start_server_app(self, workspace: Workspace, args, app_root, job_id, logger, kv_list=None, event_handlers=None):
+        """Configures the job and runs it; returns when the run is over, or when there must be no run.
+
+        A failure is raised to the caller, which owns the end cause of the process and records it there.
+        """
         try:
             server_config_file_name = os.path.join(app_root, args.server_config)
 
@@ -87,19 +89,8 @@ class ServerAppRunner(Runner):
                 self.server.engine.set_job_participants(participants)
 
             self.server.start_run(job_id, app_root, conf, args)
-        except Exception as e:
-            with self.server.engine.new_context() as fl_ctx:
-                fl_ctx.set_prop(key=FLContextKey.FATAL_SYSTEM_ERROR, value=True, private=True, sticky=True)
-            logger.exception(f"FL server execution exception: {secure_format_exception(e)}")
-            raise e
         finally:
-            self.update_job_run_status()
-            self.server.status = ServerStatus.STOPPED
-            self.server.engine.engine_info.status = MachineStatus.STOPPED
             self.server.stop_training()
-
-    def update_job_run_status(self):
-        self.server.engine.update_job_run_status()
 
     def stop(self):
         """Stops the run because the parent process is gone."""

@@ -147,6 +147,7 @@ def test_job_samples_actual_cell_before_existing_archive(module, callbacks_drain
         config.deployer.create_fl_server.return_value = ({}, server)
         monkeypatch.setattr(module, "ServerAppRunner", lambda _: app_runner)
         monkeypatch.setattr(module, "ParentLink", MagicMock())
+        module.ParentLink.return_value.report_until_done.side_effect = lambda: events.append("report")
         monkeypatch.setattr(module, "set_add_auth_headers_filters", MagicMock())
         server.command_agent.shutdown.side_effect = lambda: events.append("stop_commands")
         server.command_agent.wait_for_callbacks.side_effect = drain
@@ -155,11 +156,13 @@ def test_job_samples_actual_cell_before_existing_archive(module, callbacks_drain
 
     module.main(args)
 
+    expected = ["stop_commands", "callbacks", "snapshot", "stats", "upload", "streams", "cell"]
     if module is runner_process:
         assert server.ssid == args.ssid
         module.ParentLink.assert_called_once_with(server.cell, args.job_id, server.end_cause, server.stop_run)
         assert server.parent_link is module.ParentLink.return_value
-    expected = ["stop_commands", "callbacks", "snapshot", "stats", "upload", "streams", "cell"]
+        # The parent is told the outcome while the process still takes commands and has its cell.
+        expected.insert(0, "report")
     if not callbacks_drained:
         collector.mark_cpu_consumption_incomplete.assert_called_once_with()
     expected += ["callbacks", "security"]

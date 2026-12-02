@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import copy
+import inspect
 import json
 import os
 import shutil
@@ -23,7 +24,7 @@ from argparse import Namespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, create_autospec, patch
 
 import pytest
 
@@ -42,6 +43,8 @@ from nvflare.private.fed.app.simulator import simulator_runner as simulator_runn
 from nvflare.private.fed.app.simulator import simulator_worker
 from nvflare.private.fed.app.simulator.simulator_runner import SimulatorClientRunner, SimulatorRunner
 from nvflare.private.fed.client.client_runner import ClientRunner
+from nvflare.private.fed.server.server_app_runner import ServerAppRunner
+from nvflare.private.fed.simulator.simulator_const import SimulatorConstants
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
 from nvflare.private.fed.utils.fed_utils import split_gpus
 from tests.timing_utils import CheckedThread, ThreadGroup, isolate_time, join_thread, wait_for
@@ -710,6 +713,59 @@ def test_simulator_gpu_setup_preserves_available_inventory_validation(
         runner.deployer.create_fl_server.assert_not_called()
 
 
+@pytest.fixture
+def simulator_server_app(tmp_path, monkeypatch):
+    """A simulator whose server and server app runner are stand-ins; its ``start_server_app`` is real."""
+    monkeypatch.chdir(tmp_path)  # start_server_app changes the working directory
+    (tmp_path / "server").mkdir()
+    runner = SimulatorRunner(job_folder="", workspace="")
+    runner.simulator_root = str(tmp_path)
+    runner.server = MagicMock(name="server", secure_train=False, server_runner=None)
+    runner.logger = Mock(name="logger")
+    monkeypatch.setattr(runner, "dump_stats", Mock(name="dump_stats"))
+    app_runner_class = create_autospec(ServerAppRunner)
+    monkeypatch.setattr(simulator_runner_module, "ServerAppRunner", app_runner_class)
+    return runner, app_runner_class
+
+
+def test_simulator_start_server_app_signature(simulator_server_app, tmp_path):
+    runner, app_runner_class = simulator_server_app
+    args = Namespace(job_id=SimulatorConstants.JOB_NAME)
+
+    runner.start_server_app(args)
+
+    app_runner_class.assert_called_once_with(runner.server)
+    call = app_runner_class.return_value.start_server_app.call_args
+    passed = inspect.signature(ServerAppRunner.start_server_app).bind(None, *call.args, **call.kwargs).arguments
+    server_root = os.path.join(str(tmp_path), "server")
+    assert passed["workspace"].get_root_dir() == server_root
+    assert passed["args"] is args
+    assert passed["app_root"] == os.path.join(server_root, SimulatorConstants.JOB_NAME, "app_server")
+    assert passed["job_id"] == SimulatorConstants.JOB_NAME
+    assert passed["logger"] is runner.logger
+    assert passed["kv_list"] == ["secure_train=False"]
+    assert "event_handlers" not in passed
+    runner.server.stop_run.assert_not_called()
+
+
+@pytest.mark.parametrize("runner_exists, reason", [(False, EndReason.BOOT_FAILED), (True, EndReason.RUNNER_FAILED)])
+def test_simulator_server_app_failure_is_logged_recorded_and_raised(runner_exists, reason, simulator_server_app):
+    runner, app_runner_class = simulator_server_app
+    if runner_exists:
+        runner.server.server_runner = Mock(name="server_runner")
+    error = ValueError("no workflow is defined")
+    app_runner_class.return_value.start_server_app.side_effect = error
+
+    with pytest.raises(ValueError) as raised:
+        runner.start_server_app(Namespace(job_id=SimulatorConstants.JOB_NAME))
+
+    assert raised.value is error
+    runner.server.stop_run.assert_called_once_with(
+        EndOutcome.EXECUTION_EXCEPTION, reason, "ValueError: no workflow is defined"
+    )
+    assert "ValueError: no workflow is defined" in runner.logger.error.call_args_list[0].args[0]
+
+
 class TestSimulatorRunner:
     @staticmethod
     def _write_resources(workspace):
@@ -780,10 +836,15 @@ class TestSimulatorRunner:
         split_names = runner.split_clients(client_names, gpus)
         assert sorted(split_names) == sorted(expected_split_names)
 
-    @pytest.mark.parametrize("execution_error,expected_status", [(False, 0), (True, 2)])
-    def test_server_fatal_error_sets_simulator_status(self, execution_error, expected_status):
+    @pytest.mark.parametrize(
+        "execution_error,end_cause_failed,expected_status",
+        [(False, False, 0), (True, False, 2), (False, True, 2)],
+        ids=["no_failure", "fatal_error_flag", "failure_in_the_end_cause"],
+    )
+    def test_server_fatal_error_sets_simulator_status(self, execution_error, end_cause_failed, expected_status):
         runner = SimulatorRunner(job_folder="", workspace="")
         runner.server = MagicMock()
+        runner.server.end_cause.failed = end_cause_failed
         fl_ctx = runner.server.engine.new_context.return_value.__enter__.return_value
         fl_ctx.get_prop.side_effect = lambda key, default=None: (
             execution_error if key == FLContextKey.FATAL_SYSTEM_ERROR else None
@@ -798,6 +859,7 @@ class TestSimulatorRunner:
     def test_client_fatal_error_sets_simulator_status(self, server_workflow_done, expected_status):
         runner = SimulatorRunner(job_folder="", workspace="")
         runner.server = MagicMock()
+        runner.server.end_cause.failed = False
         fl_ctx = runner.server.engine.new_context.return_value.__enter__.return_value
         fl_ctx.get_prop.side_effect = lambda key, default=None: (
             False if key == FLContextKey.FATAL_SYSTEM_ERROR else None

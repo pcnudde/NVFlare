@@ -67,7 +67,7 @@ from nvflare.private.fed.app.deployer.simulator_deployer import SimulatorDeploye
 from nvflare.private.fed.app.utils import init_security_content_service, kill_child_processes
 from nvflare.private.fed.client.client_status import ClientStatus
 from nvflare.private.fed.server.job_meta_validator import JobMetaValidator
-from nvflare.private.fed.simulator.simulator_app_runner import SimulatorServerAppRunner
+from nvflare.private.fed.server.server_app_runner import ServerAppRunner
 from nvflare.private.fed.simulator.simulator_audit import SimulatorAuditor
 from nvflare.private.fed.simulator.simulator_const import SimulatorConstants
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
@@ -596,7 +596,8 @@ class SimulatorRunner(FLComponent):
 
     def _get_server_run_status(self):
         with self.server.engine.new_context() as fl_ctx:
-            execution_error = fl_ctx.get_prop(FLContextKey.FATAL_SYSTEM_ERROR, False)
+            # The end cause also knows of the failures that set no flag, such as one outside a workflow.
+            execution_error = fl_ctx.get_prop(FLContextKey.FATAL_SYSTEM_ERROR, False) or self.server.end_cause.failed
             plan_runtime = fl_ctx.get_prop(SIMULATION_PLAN_PROP)
             if plan_runtime is not None:
                 try:
@@ -643,9 +644,19 @@ class SimulatorRunner(FLComponent):
             None,
         )
         self.server.engine.set_cell(self.server.job_cell)
-        server_app_runner = SimulatorServerAppRunner(self.server)
+        server_app_runner = ServerAppRunner(self.server)
         kv_list = [f"secure_train={self.server.secure_train}"]
-        server_app_runner.start_server_app(workspace, args, app_server_root, args.job_id, self.logger, kv_list=kv_list)
+        try:
+            server_app_runner.start_server_app(
+                workspace, args, app_server_root, args.job_id, self.logger, kv_list=kv_list
+            )
+        except BaseException as e:
+            detail = secure_format_exception(e)
+            self.logger.error(f"FL server execution exception: {detail}")
+            secure_log_traceback(self.logger)
+            reason = EndReason.BOOT_FAILED if self.server.server_runner is None else EndReason.RUNNER_FAILED
+            self.server.stop_run(EndOutcome.EXECUTION_EXCEPTION, reason, detail)
+            raise
 
         # start = time.time()
         # while self.services.engine.client_manager.clients:

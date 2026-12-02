@@ -33,6 +33,10 @@ from tests.timing_utils import WAIT_TIMEOUT, ManualClock, ThreadGroup
 JOB_ID = "job-1"
 ROSTER = {"version": 8, "sites": {"site-1": {"state": "lost"}}}
 PARTICIPANTS = {ServerCommandKey.JOB_ID: JOB_ID, ServerCommandKey.CLIENTS: {"token-1": "site-1"}}
+PROBE = ServerCommandNames.HEARTBEAT
+REPORT = ServerCommandNames.UPDATE_RUN_STATUS
+FAILED_RUN = (EndOutcome.EXECUTION_EXCEPTION, EndReason.FATAL_SYSTEM_ERROR, "fatal system error reported by site-1")
+PROBE_PERIOD = 3.0
 
 
 def _stop(code, detail=None):
@@ -105,6 +109,27 @@ class _EndCause(ProcessEndCause):
         return self.is_set()
 
 
+class _OwnerGone(threading.Event):
+    """The loss of the owner of the process; a wait for it is noted and handed to the test instead of being spent.
+
+    No wait takes real time, so a loop that does not end is failed by the number of its waits.
+    """
+
+    MAX_WAITS = 50
+
+    def __init__(self):
+        super().__init__()
+        self.waits = []
+        self.on_wait = None
+
+    def wait(self, timeout=None):
+        assert len(self.waits) < self.MAX_WAITS, "the wait for the loss of the owner is repeated without end"
+        self.waits.append(timeout)
+        if self.on_wait is not None:
+            self.on_wait(timeout)
+        return self.is_set()
+
+
 class _JobProcess:
     """The link of a job process to a scripted parent, with the end cause and the stop requests of the process."""
 
@@ -113,6 +138,7 @@ class _JobProcess:
         self.end_cause = _EndCause()
         self.stops = []
         self.link = ParentLink(self.parent, JOB_ID, self.end_cause, self._stop_run)
+        self.link.owner_gone = self.owner_gone = _OwnerGone()
 
     def _stop_run(self, outcome, reason, detail):
         self.stops.append((outcome, reason, detail))
@@ -120,6 +146,13 @@ class _JobProcess:
 
     def cause(self):
         return self.end_cause.outcome, self.end_cause.reason, self.end_cause.detail
+
+    def asked(self):
+        return [request["topic"] for request in self.parent.requests]
+
+    def parent_has_answered_before(self):
+        self.link.probe()
+        assert self.asked() == [PROBE]
 
 
 @pytest.fixture
@@ -249,9 +282,9 @@ def test_probe_sends_roster_version_and_hands_roster_to_hook(process):
 def test_contact_during_the_end_sequence_probes_and_is_due_again_after_the_period(process):
     process.end_cause.set(EndOutcome.ABORTED, EndReason.STOP_REQUESTED, "aborted by admin")
 
-    assert process.link.contact(3.0) == 3.0
+    assert process.link.contact(PROBE_PERIOD) == PROBE_PERIOD
 
-    assert [request["topic"] for request in process.parent.requests] == [ServerCommandNames.HEARTBEAT]
+    assert process.asked() == [PROBE]
 
 
 @pytest.mark.parametrize("run_already_ended", [False, True])
@@ -476,3 +509,222 @@ def test_stop_directive_at_hello_means_no_run(directive, expected_stop, owner_go
     assert process.cause() == expected_stop
     assert process.link.owner_gone.is_set() is owner_gone
     assert len(process.parent.requests) == 1
+
+
+def test_report_is_retried_until_acknowledged(process, monkeypatch):
+    clock = ManualClock()
+    monkeypatch.setattr(parent_link, "time", clock)
+    link, parent = process.link, process.parent
+    parent.script = [
+        _unanswered(ReturnCode.TIMEOUT),
+        _unanswered(ReturnCode.SERVICE_UNAVAILABLE),
+        RuntimeError("the cell is closed"),
+    ]
+    process.end_cause.set(*FAILED_RUN)
+
+    next_contact = link.contact(PROBE_PERIOD)
+
+    assert process.asked() == [REPORT], "the end cause of the run must go to the parent as a request"
+    assert next_contact == pytest.approx(ParentLink.REPORT_RETRY_INTERVAL)
+    request = dict(parent.requests[0])
+    message = request.pop("request")
+    assert request == {
+        "target": FQCN.ROOT_SERVER,
+        "channel": CellChannel.SERVER_PARENT_LISTENER,
+        "topic": REPORT,
+        "timeout": ParentLink.REPORT_TIMEOUT,
+        "optional": True,
+    }
+    assert message.headers == {CellMessageHeaderKeys.JOB_ID: JOB_ID}
+    assert message.payload == {
+        "outcome": EndOutcome.EXECUTION_EXCEPTION,
+        "reason": EndReason.FATAL_SYSTEM_ERROR,
+        "detail": "fatal system error reported by site-1",
+        "time": process.end_cause.time,
+        "execution_error": True,
+    }
+
+    assert link.contact(PROBE_PERIOD) == pytest.approx(ParentLink.REPORT_RETRY_INTERVAL)
+    assert process.asked() == [REPORT], "an unanswered report must not be repeated before the retry interval"
+
+    for attempts in (2, 3):
+        clock.advance(ParentLink.REPORT_RETRY_INTERVAL)
+        assert link.contact(PROBE_PERIOD) == pytest.approx(ParentLink.REPORT_RETRY_INTERVAL)
+        assert process.asked() == [REPORT] * attempts
+        assert link.report_owed()
+
+    clock.advance(ParentLink.REPORT_RETRY_INTERVAL)
+    assert link.contact(PROBE_PERIOD) == PROBE_PERIOD
+    assert process.asked() == [REPORT] * 4
+    assert not link.report_owed()
+
+    assert link.contact(PROBE_PERIOD) == PROBE_PERIOD
+    assert link.report_until_done()
+    assert process.asked() == [REPORT] * 4 + [PROBE], "an acknowledged report must not be sent again"
+    assert process.stops == []
+    assert process.cause() == FAILED_RUN
+
+
+@pytest.mark.parametrize(
+    "outcome, reason, failed",
+    [
+        (EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE, False),
+        (EndOutcome.EXECUTION_EXCEPTION, EndReason.SITE_POLICY_VIOLATED, True),
+        (EndOutcome.EXECUTION_EXCEPTION, EndReason.RUNNER_FAILED, True),
+    ],
+)
+def test_every_cause_that_the_parent_cannot_know_is_reported(outcome, reason, failed, process):
+    process.end_cause.set(outcome, reason, "")
+
+    assert process.link.report_owed()
+    process.link.report_once()
+
+    (request,) = process.parent.requests
+    assert request["topic"] == REPORT
+    payload = request["request"].payload
+    assert (payload["outcome"], payload["reason"], payload["execution_error"]) == (outcome, reason, failed)
+    assert not process.link.report_owed()
+
+
+def test_report_uses_job_id_from_arguments(process):
+    # A process that fails before it has a run has no run to take the job from.
+    boot_failure = (EndOutcome.EXECUTION_EXCEPTION, EndReason.BOOT_FAILED, "ConfigError: no workflow is defined")
+    process.end_cause.set(*boot_failure)
+
+    assert process.link.report_until_done()
+
+    (request,) = process.parent.requests
+    assert request["topic"] == REPORT
+    message = request["request"]
+    assert message.get_header(CellMessageHeaderKeys.JOB_ID) == JOB_ID
+    assert (message.payload["outcome"], message.payload["reason"], message.payload["detail"]) == boot_failure
+    assert process.owner_gone.waits == []
+
+
+def test_no_report_is_owed_before_the_run_has_an_end_cause(process):
+    assert not process.link.report_owed()
+    process.link.report_once()
+    assert process.link.report_until_done()
+
+    assert process.link.contact(PROBE_PERIOD) == PROBE_PERIOD
+    assert process.asked() == [PROBE]
+
+
+@pytest.mark.parametrize("reason", EndReason.PARENT_KNOWN)
+def test_parent_requested_stop_is_not_reported(reason, process):
+    process.end_cause.set(EndOutcome.ABORTED, reason, "the parent ended the job")
+
+    assert not process.link.report_owed()
+    process.link.report_once()
+    assert process.link.contact(PROBE_PERIOD) == PROBE_PERIOD
+    assert process.link.report_until_done()
+
+    assert process.asked() == [PROBE], "the parent must not be told of an end that it caused itself"
+    assert process.owner_gone.waits == []
+
+
+def test_unacknowledged_report_is_given_up_after_the_budget(process, monkeypatch):
+    clock = ManualClock()
+    monkeypatch.setattr(parent_link, "time", clock)
+    link, parent = process.link, process.parent
+    process.parent_has_answered_before()
+    parent.reply = _unanswered()
+    parent.on_request = lambda: clock.advance(parent.requests[-1]["timeout"])
+    process.owner_gone.on_wait = clock.advance
+    process.end_cause.set(*FAILED_RUN)
+    start = clock.monotonic()
+
+    assert not link.report_until_done()
+
+    assert link.report_owed()
+    assert process.asked()[1:] == [REPORT] * 5
+    assert process.owner_gone.waits == pytest.approx([ParentLink.REPORT_RETRY_INTERVAL] * 4)
+    last_attempt_started = clock.monotonic() - start - ParentLink.REPORT_TIMEOUT
+    assert last_attempt_started < ParentLink.REPORT_BUDGET, "no attempt may start after the budget"
+
+
+def test_wait_for_the_next_report_attempt_ends_with_the_budget(process, monkeypatch):
+    clock = ManualClock()
+    monkeypatch.setattr(parent_link, "time", clock)
+    link, parent = process.link, process.parent
+    process.parent_has_answered_before()
+    parent.reply = _unanswered()
+    process.owner_gone.on_wait = clock.advance
+    process.end_cause.set(*FAILED_RUN)
+
+    assert not link.report_until_done(budget=ParentLink.REPORT_RETRY_INTERVAL / 2)
+
+    assert process.asked()[1:] == [REPORT]
+    assert process.owner_gone.waits == pytest.approx([ParentLink.REPORT_RETRY_INTERVAL / 2])
+
+
+@pytest.mark.parametrize("lost", ["before_the_report", "between_attempts"])
+def test_report_budget_ends_on_parent_loss(lost, process, monkeypatch):
+    clock = ManualClock()
+    monkeypatch.setattr(parent_link, "time", clock)
+    link, parent = process.link, process.parent
+    process.parent_has_answered_before()
+    parent.reply = _unanswered()
+    process.end_cause.set(*FAILED_RUN)
+    if lost == "before_the_report":
+        link.parent_lost()
+    else:
+        process.owner_gone.on_wait = lambda _: link.parent_lost()
+
+    assert link.report_until_done(), "a report is no longer owed to a parent that is gone"
+
+    assert not link.report_owed()
+    if lost == "before_the_report":
+        assert process.asked()[1:] == []
+        assert process.owner_gone.waits == []
+    else:
+        assert process.asked()[1:] == [REPORT]
+        assert process.owner_gone.waits == pytest.approx([ParentLink.REPORT_RETRY_INTERVAL])
+    assert process.cause() == FAILED_RUN
+
+
+def test_report_gets_one_attempt_when_the_parent_never_answered(process):
+    process.parent.reply = _unanswered()
+    process.end_cause.set(EndOutcome.EXECUTION_EXCEPTION, EndReason.BOOT_FAILED, "the parent did not answer the hello")
+
+    assert not process.link.report_until_done()
+
+    assert process.asked() == [REPORT]
+    assert process.owner_gone.waits == []
+
+
+@pytest.mark.parametrize("request_kind", ["hello", "probe", "report"])
+def test_not_tracked_at_hello_probe_and_report(request_kind, process):
+    link, parent = process.link, process.parent
+    not_tracked = (EndOutcome.ABORTED, EndReason.NOT_TRACKED, "no such job")
+    parent.answer(_stop(EndReason.NOT_TRACKED, "no such job"))
+
+    if request_kind == "hello":
+        assert link.hello() is None
+    elif request_kind == "probe":
+        link.probe()
+    else:
+        process.end_cause.set(*FAILED_RUN)
+        link.report_once()
+
+    assert link.owner_gone.is_set()
+    assert process.stops == [not_tracked]
+    assert process.cause() == (FAILED_RUN if request_kind == "report" else not_tracked)
+    assert len(parent.requests) == 1
+
+    assert not link.report_owed()
+    assert link.report_until_done()
+    assert len(parent.requests) == 1, "a parent that does not own the job must not be told how the run ended"
+
+
+def test_stop_directive_in_the_answer_to_the_report_stops_the_run_again(process):
+    stop = (EndOutcome.ABORTED, EndReason.STOP_REQUESTED, "aborted by admin")
+    process.parent.answer(_stop(EndReason.STOP_REQUESTED, "aborted by admin"))
+    process.end_cause.set(EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
+
+    process.link.report_once()
+
+    assert process.stops == [stop], "the stop must reach a run that is in its end sequence"
+    assert process.cause() == (EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE, "")
+    assert not process.link.report_owed()
+    assert not process.link.owner_gone.is_set()

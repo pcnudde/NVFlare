@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What a server job process asks of its parent, the server process that owns the job.
+"""What a server job process asks of and tells its parent, the server process that owns the job.
 
 The parent answers every request with what it wants from the job process: nothing, or a stop of the run. A job
-process whose parent is gone, or does not own it any more, stops its run.
+process whose parent is gone, or does not own it any more, stops its run. How the run ended is told to the
+parent until the parent has acknowledged it.
 """
 
 import threading
@@ -40,6 +41,9 @@ class ParentLink:
 
     ``parent_lost`` is called by the thread that watches the parent process; everything else runs on the main
     thread. Only ``hello`` raises: any other request that fails counts as one that got no answer.
+
+    The terminal report tells the parent the end cause of the run. It is owed for every cause that the parent
+    did not create itself, as soon as the cause is set and until the parent acknowledges it or is gone.
     """
 
     # The hello has one budget for the wait for the connection to the parent and for all its attempts.
@@ -51,6 +55,10 @@ class ParentLink:
     HELLO_RETRY_MIN = 0.1
     HELLO_RETRY_MAX = 1.0
     PROBE_TIMEOUT = 2.0
+    REPORT_TIMEOUT = 5.0
+    REPORT_RETRY_INTERVAL = 2.0
+    # How long the process goes on reporting after its run thread ended, before it exits without an acknowledgement.
+    REPORT_BUDGET = 30.0
 
     def __init__(self, cell: Cell, job_id: str, end_cause: ProcessEndCause, stop_run: Callable[[str, str, str], bool]):
         """Creates the link.
@@ -74,6 +82,10 @@ class ParentLink:
         # probe, and the receiver of a roster that the parent sends back. The receiver must not block.
         self.roster_version: Optional[Callable[[], int]] = None
         self.on_roster: Optional[Callable[[dict], bool]] = None
+
+        self._parent_answered = False
+        self._report_acknowledged = False
+        self._next_report_attempt = 0.0
 
     def hello(self) -> Optional[dict]:
         """Tells the parent the version of this job process and asks it for the participants of the job.
@@ -153,13 +165,77 @@ class ParentLink:
     def contact(self, period: float) -> float:
         """Talks to the parent once while the run is in its end sequence.
 
+        It sends the terminal report while one is owed, and a probe otherwise.
+
         Args:
             period: the probe period
 
         Returns: seconds until the next contact is due
         """
-        self.probe()
+        if not self.report_owed():
+            self.probe()
+            return period
+
+        self.report_once()
+        if self.report_owed():
+            return max(0.0, self._next_report_attempt - time.monotonic())
+        # The answer that acknowledged the report also said what the parent wants, as the answer to a probe does.
         return period
+
+    def report_owed(self) -> bool:
+        """Whether the parent still has to be told how the run ended."""
+        cause = self._end_cause
+        return (
+            cause.is_set()
+            and cause.reason not in EndReason.PARENT_KNOWN
+            and not self._report_acknowledged
+            and not self.owner_gone.is_set()
+        )
+
+    def report_once(self) -> None:
+        """Sends the terminal report, unless none is owed or the last unanswered attempt is too recent.
+
+        An answer acknowledges the report, and a stop in it is applied: the run may still be in its end sequence.
+        """
+        if not self.report_owed() or time.monotonic() < self._next_report_attempt:
+            return
+
+        cause = self._end_cause
+        report = cause.to_dict()
+        # The parent also reads the outcome as this flag.
+        report["execution_error"] = cause.outcome == EndOutcome.EXECUTION_EXCEPTION
+        reply = self._request(ServerCommandNames.UPDATE_RUN_STATUS, self.REPORT_TIMEOUT, payload=report)
+        if not self._answered(reply):
+            self._next_report_attempt = time.monotonic() + self.REPORT_RETRY_INTERVAL
+            return
+
+        self._report_acknowledged = True
+        self._logger.info(f"the parent acknowledged the end of job {self._job_id}: {cause.outcome} ({cause.reason})")
+        self._apply_directive(reply.payload)
+
+    def report_until_done(self, budget: float = REPORT_BUDGET) -> bool:
+        """Repeats the terminal report until the parent acknowledges it or the budget is spent.
+
+        It is called before the process stops its cell. The wait between two attempts ends at once when the
+        parent is lost. A parent that has never answered a request of this process gets one attempt.
+
+        Args:
+            budget: seconds after which no further attempt is made
+
+        Returns: whether no report is owed any more
+        """
+        deadline = time.monotonic() + budget
+        while self.report_owed():
+            self.report_once()
+            remaining = deadline - time.monotonic()
+            if not self.report_owed() or remaining <= 0 or not self._parent_answered:
+                break
+            self.owner_gone.wait(min(max(0.0, self._next_report_attempt - time.monotonic()), remaining))
+
+        owed = self.report_owed()
+        if owed:
+            self._logger.warning(f"the parent did not acknowledge the end of job {self._job_id}")
+        return not owed
 
     def parent_lost(self) -> None:
         """Stops the run because the parent process is gone."""
@@ -186,12 +262,14 @@ class ParentLink:
         self._stop_run(EndOutcome.ABORTED, code, detail)
         return code
 
-    def _request(self, topic: str, timeout: float, headers: Optional[dict] = None) -> Optional[Message]:
+    def _request(
+        self, topic: str, timeout: float, headers: Optional[dict] = None, payload: Optional[dict] = None
+    ) -> Optional[Message]:
         """Sends a request to the parent.
 
         Returns: the reply, None when the request could not be sent
         """
-        request = new_cell_message({CellMessageHeaderKeys.JOB_ID: self._job_id, **(headers or {})}, {})
+        request = new_cell_message({CellMessageHeaderKeys.JOB_ID: self._job_id, **(headers or {})}, payload or {})
         try:
             return self._cell.send_request(
                 target=FQCN.ROOT_SERVER,
@@ -205,6 +283,8 @@ class ParentLink:
             self._logger.debug(f"cannot send {topic} to the parent: {secure_format_exception(e)}")
             return None
 
-    @staticmethod
-    def _answered(reply: Optional[Message]) -> bool:
-        return reply is not None and reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
+    def _answered(self, reply: Optional[Message]) -> bool:
+        answered = reply is not None and reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
+        if answered:
+            self._parent_answered = True
+        return answered

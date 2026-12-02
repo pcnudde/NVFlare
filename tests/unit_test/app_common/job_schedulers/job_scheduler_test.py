@@ -166,9 +166,6 @@ class MockServerEngine(ServerEngineSpec):
                     resource_requirement=resource_reqs[site_name], token=token, fl_ctx=fl_ctx
                 )
 
-    def update_job_run_status(self):
-        pass
-
 
 class _FakeStudyRegistry:
     def __init__(self, sites=None):

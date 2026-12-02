@@ -24,6 +24,7 @@ from nvflare.apis.job_launcher_spec import JobProcessEnv, pop_credential_env
 from nvflare.apis.workspace import Workspace
 from nvflare.app_opt.job_launcher.workspace_cell_transfer import download_workspace, upload_results_on_shutdown
 from nvflare.fuel.common.excepts import ConfigError
+from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.mpm import MainProcessMonitor as mpm
 from nvflare.fuel.sec.authn import set_add_auth_headers_filters
 from nvflare.fuel.utils.argument_utils import parse_vars
@@ -38,6 +39,7 @@ from nvflare.private.fed.resource_stats.handoff import launch_generation_from_op
 from nvflare.private.fed.resource_stats.message_traffic import snapshot_message_traffic
 from nvflare.private.fed.server.parent_link import ParentLink
 from nvflare.private.fed.server.server_app_runner import ServerAppRunner
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
 from nvflare.private.fed.utils.fed_utils import (
     create_stats_pool_files_for_job,
     fobs_initialize,
@@ -138,9 +140,19 @@ def main(args):
             server_app_runner.start_server_app(
                 workspace, args, args.app_root, args.job_id, logger, args.set, event_handlers=event_handlers
             )
+        except BaseException as e:
+            detail = secure_format_exception(e)
+            logger.error(f"FL server execution exception: {detail}")
+            secure_log_traceback(logger)
+            if server is not None:
+                reason = EndReason.BOOT_FAILED if server.server_runner is None else EndReason.RUNNER_FAILED
+                # A run that is still going on is stopped, not left behind.
+                server.stop_run(EndOutcome.EXECUTION_EXCEPTION, reason, detail)
+            raise
         finally:
             command_agent = getattr(server, "command_agent", None)
             cell = getattr(server, "cell", None)
+            parent_link = getattr(server, "parent_link", None)
 
             def _archive_results():
                 if resource_collector:
@@ -169,6 +181,9 @@ def main(args):
                     resource_collector.mark_cpu_consumption_incomplete()
 
             try:
+                # The parent must know how the run ended before the cell that tells it is stopped.
+                if parent_link is not None:
+                    parent_link.report_until_done()
                 shutdown_job_process_runtime(
                     stop_command_admission=command_agent.shutdown if command_agent else None,
                     wait_for_command_callbacks=command_agent.wait_for_callbacks if command_agent else None,
@@ -187,6 +202,10 @@ def main(args):
         logger.exception(f"ConfigError: {secure_format_exception(e)}")
         secure_log_traceback(logger)
         raise e
+
+    # A failure of the run, or one after the run completed, also shows in the exit code: it is all that the parent
+    # has when no report reached it.
+    return ProcessExitCode.EXCEPTION if server.end_cause.failed else 0
 
 
 def parse_arguments():

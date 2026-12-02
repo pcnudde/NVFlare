@@ -35,11 +35,6 @@ class ServerEngineSpec(EngineSpec, ABC):
         pass
 
     @abstractmethod
-    def update_job_run_status(self):
-        """To update the job run status to parent process."""
-        pass
-
-    @abstractmethod
     def new_context(self) -> FLContext:
         # the engine must use FLContextManager to create a new context!
         pass

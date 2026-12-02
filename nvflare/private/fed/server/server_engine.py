@@ -838,19 +838,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
         # called from server's job cell
         return self.client_manager.clients
 
-    def update_job_run_status(self):
-        with self.new_context() as fl_ctx:
-            execution_error = fl_ctx.get_prop(FLContextKey.FATAL_SYSTEM_ERROR, False)
-            data = {"execution_error": execution_error}
-            job_id = fl_ctx.get_job_id()
-            request = new_cell_message({CellMessageHeaderKeys.JOB_ID: job_id}, data)
-            self.server.cell.fire_and_forget(
-                targets=FQCN.ROOT_SERVER,
-                channel=CellChannel.SERVER_PARENT_LISTENER,
-                topic=ServerCommandNames.UPDATE_RUN_STATUS,
-                message=request,
-            )
-
     def notify_dead_job(self, job_id: str, client_name: str, reason: str):
         shareable = Shareable()
         shareable.set_header(ServerCommandKey.FL_CLIENT, client_name)

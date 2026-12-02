@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The boot of a server job process, from its arguments to the start of the run."""
+"""The main function of a server job process: its boot, what it tells its parent at the end, and its exit code."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -20,19 +20,29 @@ from unittest.mock import MagicMock
 import pytest
 
 from nvflare.apis.fl_constant import ServerCommandKey, ServerCommandNames
+from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.defs import ReturnCode
 from nvflare.fuel.f3.cellnet.utils import make_reply
-from nvflare.private.defs import JobProcessReplyKey
+from nvflare.private.defs import CellMessageHeaderKeys, JobProcessReplyKey
 from nvflare.private.fed.app.server import runner_process
 from nvflare.private.fed.server import server_app_runner
 from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
 
 JOB_ID = "job-1"
+PARTICIPANTS = {ServerCommandKey.JOB_ID: JOB_ID, ServerCommandKey.CLIENTS: {"token-1": "site-1"}}
+HELLO = ServerCommandNames.GET_CLIENTS
+REPORT = ServerCommandNames.UPDATE_RUN_STATUS
+RUNTIME_SHUTDOWN = "runtime_shutdown"
+COMPLETED = (EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE, "")
+PANIC = (EndOutcome.EXECUTION_EXCEPTION, EndReason.FATAL_SYSTEM_ERROR, "fatal system error reported by site-1")
 
 
 class _JobProcess:
-    """A server job process whose parent, configuration and runtime are stand-ins; the boot sequence is real."""
+    """A server job process whose parent, configuration, run and runtime are stand-ins.
+
+    The main function, the server app runner and the link to the parent are real.
+    """
 
     def __init__(self, tmp_path, monkeypatch):
         self.args = SimpleNamespace(
@@ -45,16 +55,22 @@ class _JobProcess:
             root_url="root",
             parent_url="parent",
         )
+        # What the process does that others can see, in order: its requests to the parent and its runtime shutdown.
+        self.steps = []
+        self.reply = make_reply(ReturnCode.OK, "", None)
         self.parent = MagicMock(name="job_cell")
         self.parent.core_cell.is_cell_connected.return_value = True
+        self.parent.send_request.side_effect = self._answer
         self.end_cause = ProcessEndCause()
         self.server = MagicMock(name="server")
         self.server.end_cause = self.end_cause
+        self.server.server_runner = None
         self.server.stop_run.side_effect = lambda outcome, reason, detail="": self.end_cause.set(
             outcome, reason, detail or ""
         )
         self.server.engine = MagicMock(spec=ServerEngine, engine_info=MagicMock(name="engine_info"))
         self.server.create_job_cell.return_value = self.parent
+        self.job_config = MagicMock(name="job_config")
 
         config = MagicMock(name="starter_config")
         config.deployer.create_fl_server.return_value = ({}, self.server)
@@ -76,20 +92,50 @@ class _JobProcess:
             "get_script_logger",
             "register_ext_decomposers",
             "set_add_auth_headers_filters",
-            "shutdown_job_process_runtime",
         ):
             monkeypatch.setattr(runner_process, name, MagicMock(name=name))
-        monkeypatch.setattr(server_app_runner, "ServerJsonConfigurator", MagicMock(name="job_config"))
+        monkeypatch.setattr(
+            runner_process,
+            "shutdown_job_process_runtime",
+            MagicMock(side_effect=lambda **_: self.steps.append(RUNTIME_SHUTDOWN)),
+        )
+        monkeypatch.setattr(server_app_runner, "ServerJsonConfigurator", self.job_config)
         monkeypatch.setattr(server_app_runner, "_set_up_run_config", MagicMock(name="run_config"))
 
+    def _answer(self, **request):
+        self.steps.append(request["topic"])
+        return self.reply
+
     def parent_answers(self, payload, return_code=ReturnCode.OK):
-        self.parent.send_request.return_value = make_reply(return_code, "", payload)
+        self.reply = make_reply(return_code, "", payload)
+
+    def run_ends_with(self, *causes):
+        """Makes the run publish its runner and end with the given causes, recorded in that order."""
+
+        def run(*_):
+            self.server.server_runner = MagicMock(name="server_runner")
+            for cause in causes:
+                self.end_cause.set(*cause)
+
+        self.server.start_run.side_effect = run
 
     def run(self):
         return runner_process.main(self.args)
 
     def requests_to_parent(self):
         return [call.kwargs["topic"] for call in self.parent.send_request.call_args_list]
+
+    def reports(self):
+        """Returns the job and the payload of each terminal report that was sent to the parent."""
+        requests = [call.kwargs for call in self.parent.send_request.call_args_list]
+        return [
+            (request["request"].get_header(CellMessageHeaderKeys.JOB_ID), request["request"].payload)
+            for request in requests
+            if request["topic"] == REPORT
+        ]
+
+    def cause(self):
+        return self.end_cause.outcome, self.end_cause.reason, self.end_cause.detail
 
 
 @pytest.fixture
@@ -98,16 +144,15 @@ def process(tmp_path, monkeypatch):
 
 
 def test_hello_participants_are_set_before_start_run(process):
-    participants = {ServerCommandKey.JOB_ID: JOB_ID, ServerCommandKey.CLIENTS: {"token-1": "site-1"}}
-    process.parent_answers(participants)
+    process.parent_answers(PARTICIPANTS)
     steps = []
     process.server.engine.set_job_participants.side_effect = lambda reply: steps.append(("participants", reply))
     process.server.start_run.side_effect = lambda job_id, *_: steps.append(("run", job_id))
 
     process.run()
 
-    assert steps == [("participants", participants), ("run", JOB_ID)]
-    assert process.requests_to_parent() == [ServerCommandNames.GET_CLIENTS]
+    assert steps == [("participants", PARTICIPANTS), ("run", JOB_ID)]
+    assert process.requests_to_parent() == [HELLO]
     assert not process.end_cause.is_set()
 
 
@@ -116,14 +161,123 @@ def test_hello_stop_skips_start_run(process):
         {JobProcessReplyKey.STOP: EndReason.STOP_REQUESTED, JobProcessReplyKey.DETAIL: "aborted while starting"}
     )
 
-    process.run()
+    exit_code = process.run()
 
     process.server.start_run.assert_not_called()
     process.server.engine.set_job_participants.assert_not_called()
-    assert (process.end_cause.outcome, process.end_cause.reason, process.end_cause.detail) == (
-        EndOutcome.ABORTED,
-        EndReason.STOP_REQUESTED,
-        "aborted while starting",
-    )
-    assert process.requests_to_parent() == [ServerCommandNames.GET_CLIENTS]
+    assert process.cause() == (EndOutcome.ABORTED, EndReason.STOP_REQUESTED, "aborted while starting")
+    assert process.requests_to_parent() == [HELLO], "a stop by the parent must not be reported back to it"
     process.server.stop_training.assert_called_once_with()
+    assert exit_code == 0
+
+
+def test_fatal_run_exits_nonzero(process):
+    process.parent_answers(PARTICIPANTS)
+    process.run_ends_with(PANIC)
+
+    exit_code = process.run()
+
+    assert exit_code == ProcessExitCode.EXCEPTION, "a failed run must be visible in the exit code of the process"
+    outcome, reason, detail = PANIC
+    assert process.reports() == [
+        (
+            JOB_ID,
+            {
+                "outcome": outcome,
+                "reason": reason,
+                "detail": detail,
+                "time": process.end_cause.time,
+                "execution_error": True,
+            },
+        )
+    ]
+
+
+def test_completed_run_is_reported_and_exits_zero(process):
+    process.parent_answers(PARTICIPANTS)
+    process.run_ends_with(COMPLETED)
+
+    assert process.run() == 0
+
+    ((job_id, report),) = process.reports()
+    assert job_id == JOB_ID
+    assert (report["outcome"], report["reason"], report["execution_error"]) == (
+        EndOutcome.COMPLETED,
+        EndReason.WORKFLOWS_DONE,
+        False,
+    )
+
+
+def test_late_error_exits_nonzero(process):
+    process.parent_answers(PARTICIPANTS)
+    process.run_ends_with(COMPLETED, PANIC)
+
+    exit_code = process.run()
+
+    assert exit_code == ProcessExitCode.EXCEPTION, "an error after the run completed must leave a trace"
+    assert process.cause() == COMPLETED
+    ((_, report),) = process.reports()
+    assert (report["outcome"], report["execution_error"]) == (EndOutcome.COMPLETED, False)
+
+
+def test_report_sent_before_runtime_shutdown(process):
+    process.parent_answers(PARTICIPANTS)
+    process.run_ends_with(COMPLETED)
+
+    process.run()
+
+    assert process.steps == [HELLO, REPORT, RUNTIME_SHUTDOWN], "the report needs the cell that the shutdown stops"
+
+
+@pytest.mark.parametrize(
+    "failed_in, reason, steps",
+    [
+        ("job_config", EndReason.BOOT_FAILED, [REPORT, RUNTIME_SHUTDOWN]),
+        ("participants", EndReason.BOOT_FAILED, [HELLO, REPORT, RUNTIME_SHUTDOWN]),
+        ("run", EndReason.RUNNER_FAILED, [HELLO, REPORT, RUNTIME_SHUTDOWN]),
+    ],
+)
+def test_failure_on_the_main_thread_is_recorded_reported_and_raised(failed_in, reason, steps, process):
+    process.parent_answers(PARTICIPANTS)
+    error = RuntimeError("the main thread failed here")
+    if failed_in == "job_config":
+        process.job_config.side_effect = error
+    elif failed_in == "participants":
+        process.server.engine.set_job_participants.side_effect = error
+    else:
+
+        def fail_with_a_runner(*_):
+            process.server.server_runner = MagicMock(name="server_runner")
+            raise error
+
+        process.server.start_run.side_effect = fail_with_a_runner
+
+    with pytest.raises(RuntimeError) as raised:
+        process.run()
+
+    assert raised.value is error
+    outcome, cause_reason, detail = process.cause()
+    assert (outcome, cause_reason) == (EndOutcome.EXECUTION_EXCEPTION, reason)
+    assert "the main thread failed here" in detail
+    ((job_id, report),) = process.reports()
+    assert job_id == JOB_ID, "the job of the report is the job of the process arguments"
+    assert (report["outcome"], report["reason"], report["detail"]) == (outcome, reason, detail)
+    assert process.steps == steps
+    process.server.stop_training.assert_called_once_with()
+
+
+def test_failure_after_a_stop_by_the_parent_is_not_reported(process):
+    process.parent_answers(PARTICIPANTS)
+    stopped = (EndOutcome.ABORTED, EndReason.STOP_REQUESTED, "aborted by admin")
+
+    def fail_after_the_stop(*_):
+        process.server.stop_run(*stopped)
+        raise RuntimeError("the end sequence failed")
+
+    process.server.start_run.side_effect = fail_after_the_stop
+
+    with pytest.raises(RuntimeError, match="the end sequence failed"):
+        process.run()
+
+    assert process.cause() == stopped
+    assert process.steps == [HELLO, RUNTIME_SHUTDOWN]
