@@ -995,7 +995,14 @@ class FederatedServer(BaseServer):
             client_fqcn = request.get_header(MessageHeaderKey.ORIGIN)
             if self.client_manager.is_client_disabled(client_name):
                 return make_cellnet_reply(rc=F3ReturnCode.UNAUTHENTICATED, error=f"Client '{client_name}' is disabled")
-            self.client_manager.heartbeat(token, client_name, client_fqcn, fl_ctx, request=request)
+            self.client_manager.heartbeat(
+                token,
+                client_name,
+                client_fqcn,
+                fl_ctx,
+                request=request,
+                read_site_config=lambda: self._get_validated_site_config(data, client_name),
+            )
             unauthenticated = fl_ctx.get_prop(FLContextKey.UNAUTHENTICATED, None)
             if isinstance(unauthenticated, str) and unauthenticated:
                 return make_cellnet_reply(rc=F3ReturnCode.UNAUTHENTICATED, error=str(unauthenticated))

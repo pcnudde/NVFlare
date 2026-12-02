@@ -21,7 +21,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
-from nvflare.apis.client import Client, ClientPropKey
+from nvflare.apis.client import Client, ClientDictKey, ClientPropKey
 from nvflare.apis.fl_constant import ConnectionSecurity, FLContextKey
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.shareable import Shareable
@@ -305,6 +305,31 @@ def test_set_client_props_sets_site_config():
     ClientManager._set_client_props(client, "server.site-1", fl_ctx)
 
     assert client.get_site_config() == site_config
+
+
+def test_reactivation_restores_site_config():
+    site_config = {"allow_log_streaming": False, "labels": {"region": "us-east"}}
+    restarted = ClientManager(project_name="project")
+
+    reactivated = restarted.heartbeat("token-a", "site-a", "site-a", FLContext(), read_site_config=lambda: site_config)
+
+    assert reactivated is True
+    client = restarted.get_client_from_name("site-a")
+    assert client.get_site_config() == site_config
+    assert client.to_dict()[ClientDictKey.SITE_CONFIG] == site_config
+
+
+def test_heartbeat_of_a_live_session_keeps_its_site_config():
+    site_config = {"allow_log_streaming": False, "labels": {"region": "us-east"}}
+    manager = ClientManager(project_name="project")
+    manager.heartbeat("token-a", "site-a", "site-a", FLContext(), read_site_config=lambda: site_config)
+    read_other_site_config = MagicMock(return_value={"allow_log_streaming": True})
+
+    reactivated = manager.heartbeat("token-a", "site-a", "site-a", FLContext(), read_site_config=read_other_site_config)
+
+    read_other_site_config.assert_not_called()
+    assert reactivated is False
+    assert manager.get_client_from_name("site-a").get_site_config() == site_config
 
 
 MTLS_PARAMS = {DriverParams.SCHEME.value: "grpcs"}

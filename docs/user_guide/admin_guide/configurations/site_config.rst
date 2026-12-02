@@ -27,6 +27,14 @@ site metadata (the *site_config*) on the existing registration message. The
 server validates and stores it on the registered ``Client`` object, where it
 becomes available to controllers and is included in job metadata.
 
+The client also sends the same site_config with every heartbeat. The server
+reads it only when a heartbeat re-activates a client it no longer has a
+session for (for example after a server restart, or after the session timed
+out), so the re-activated ``Client`` carries the same metadata as a
+registered one. The site_config of a client with a live session does not
+change: an edit to ``local/resources.json`` takes effect when the client is
+restarted and registers again.
+
 Use cases include:
 
 - Tagging sites with environment / region labels (``"region": "us-east"``).
@@ -75,15 +83,16 @@ The same projection runs in both POC / production startup
 Server-side validation
 ~~~~~~~~~~~~~~~~~~~~~~
 
-The server applies three checks when it receives a site_config during
-registration:
+The server applies three checks before it stores a site_config, at
+registration and when a heartbeat re-activates the client:
 
 1. The value must be a ``dict`` (otherwise dropped with a warning).
 2. The value must be JSON-serializable.
 3. The serialized payload must not exceed 64 KB.
 
 Site_config is also dropped from non-regular clients (relays, etc.). Failures
-are soft-dropped — registration succeeds, just without the metadata.
+are soft-dropped — the registration or re-activation succeeds, just without
+the metadata.
 
 Accessing site_config server-side
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -22,11 +22,12 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 from cryptography.hazmat.primitives import serialization
 
-from nvflare.apis.client import Client, ClientPropKey
+from nvflare.apis.client import Client, ClientDictKey, ClientPropKey
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import (
     ConnPropKey,
     FLContextKey,
+    ReservedKey,
     RunProcessKey,
     SecureTrainConst,
     ServerCommandKey,
@@ -1743,6 +1744,107 @@ class TestGetValidatedSiteConfig:
         s = Shareable()
         s[ClientRegMsgKey.SITE_CONFIG] = site_config
         assert self._call(s) == site_config
+
+
+SITE_CONFIG = {"allow_log_streaming": False, "labels": {"region": "us-east"}}
+
+
+def _server_with_request_contexts():
+    server = _server_with_fake_engine()
+    server.engine.new_context.side_effect = FLContext
+    return server
+
+
+def _heartbeat_request(site, token, site_config=None):
+    """A client parent's heartbeat as the server receives it."""
+    peer_ctx = FLContext()
+    peer_ctx.set_prop(ReservedKey.FQSN, site, private=False, sticky=False)
+    peer_ctx.set_prop(ReservedKey.IS_LEAF, True, private=False, sticky=False)
+    payload = Shareable()
+    payload.set_peer_context(peer_ctx)
+    if site_config is not None:
+        payload[ClientRegMsgKey.SITE_CONFIG] = site_config
+    return new_cell_message(
+        {
+            MessageHeaderKey.ORIGIN: site,
+            CellMessageHeaderKeys.TOKEN: token,
+            CellMessageHeaderKeys.SSID: "ssid",
+            CellMessageHeaderKeys.CLIENT_NAME: site,
+            CellMessageHeaderKeys.PROJECT_NAME: "project",
+            CellMessageHeaderKeys.JOB_IDS: [],
+        },
+        payload,
+    )
+
+
+def test_reactivation_restores_site_config():
+    server = _server_with_request_contexts()
+
+    reply = server.client_heartbeat(_heartbeat_request("site-a", "token-from-before-restart", SITE_CONFIG))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    client = server.client_manager.get_client_from_name("site-a")
+    assert client.token == "token-from-before-restart"
+    assert client.get_site_config() == SITE_CONFIG
+    assert client.to_dict()[ClientDictKey.SITE_CONFIG] == SITE_CONFIG
+
+
+@pytest.mark.parametrize(
+    "site_config",
+    [
+        ["allow_log_streaming"],
+        {"labels": {"us-east"}},
+        {"blob": "a" * FederatedServer._SITE_CONFIG_MAX_SERIALIZED_BYTES},
+    ],
+    ids=["not-a-dict", "not-json-serializable", "oversized"],
+)
+def test_reactivation_drops_site_config_that_fails_validation(site_config):
+    server = _server_with_request_contexts()
+
+    reply = server.client_heartbeat(_heartbeat_request("site-a", "token-from-before-restart", site_config))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    client = server.client_manager.get_client_from_name("site-a")
+    assert client.token == "token-from-before-restart"
+    assert client.get_site_config() is None
+
+
+def test_heartbeat_of_a_live_session_does_not_read_site_config():
+    server = _server_with_request_contexts()
+    client = _client("site-a")
+    client.set_site_config(SITE_CONFIG)
+    with server.client_manager.lock:
+        _add_sessions(server.client_manager, client)
+
+    with patch.object(server, "_get_validated_site_config", wraps=server._get_validated_site_config) as validate:
+        reply = server.client_heartbeat(
+            _heartbeat_request("site-a", client.token, {"allow_log_streaming": True, "labels": {"region": "eu-west"}})
+        )
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    validate.assert_not_called()
+    assert server.client_manager.get_client_from_name("site-a").get_site_config() == SITE_CONFIG
+
+
+def test_session_removed_while_its_heartbeat_is_handled_is_reactivated_with_site_config(monkeypatch):
+    server = _server_with_request_contexts()
+    removed = _client("site-a")
+    with server.client_manager.lock:
+        _add_sessions(server.client_manager, removed)
+    locked_step = server.client_manager.heartbeat
+
+    def remove_session_first(*args, **kwargs):
+        server.client_manager.remove_client(removed.token)
+        return locked_step(*args, **kwargs)
+
+    monkeypatch.setattr(server.client_manager, "heartbeat", remove_session_first)
+
+    reply = server.client_heartbeat(_heartbeat_request("site-a", removed.token, SITE_CONFIG))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    reactivated = server.client_manager.get_client_from_name("site-a")
+    assert reactivated is not removed
+    assert reactivated.get_site_config() == SITE_CONFIG
 
 
 @pytest.mark.parametrize("origin", ["site-a", "relay-1.site-a", "site-a.job"])

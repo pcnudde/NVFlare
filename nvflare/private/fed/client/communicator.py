@@ -311,7 +311,7 @@ class Communicator:
 
         return new_cell_message({MessageHeaderKey.RETURN_CODE: ReturnCode.OK}, reply)
 
-    def _get_site_config_for_registration(self, fl_ctx: FLContext):
+    def _get_site_config(self, fl_ctx: FLContext):
         client_config = fl_ctx.get_prop(FLContextKey.CLIENT_CONFIG, self.client_config)
         if not isinstance(client_config, dict):
             return None
@@ -405,7 +405,7 @@ class Communicator:
             cert_file = client_config.get(SecureTrainConst.SSL_CERT)
             root_cert_file = client_config.get(SecureTrainConst.SSL_ROOT_CERT)
 
-        site_config = self._get_site_config_for_registration(fl_ctx)
+        site_config = self._get_site_config(fl_ctx)
 
         authenticator = Authenticator(
             cell=self.cell,
@@ -689,12 +689,15 @@ class Communicator:
         wait_times = int(interval / 2)
         num_heartbeats_sent = 0
         heartbeats_log_interval = 10
+        site_config = self._get_site_config(fl_ctx)
         while not self.heartbeat_done:
             try:
                 engine.fire_event(EventType.BEFORE_CLIENT_HEARTBEAT, fl_ctx)
                 shareable = Shareable()
                 shared_fl_ctx = gen_new_peer_ctx(fl_ctx)
                 shareable.set_peer_context(shared_fl_ctx)
+                if site_config is not None:
+                    shareable[ClientRegMsgKey.SITE_CONFIG] = site_config
 
                 job_ids = engine.get_all_job_ids()
                 heartbeat_message = new_cell_message(

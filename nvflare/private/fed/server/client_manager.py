@@ -399,7 +399,7 @@ class ClientManager:
         # TODO: change the name of this method
         return task == self.project_name
 
-    def heartbeat(self, token, client_name, client_fqcn, fl_ctx: FLContext, request=None):
+    def heartbeat(self, token, client_name, client_fqcn, fl_ctx: FLContext, request=None, read_site_config=None):
         """Update the heartbeat of the client.
 
         Args:
@@ -408,6 +408,8 @@ class ClientManager:
             client_fqcn: FQCN of the client
             fl_ctx: FLContext
             request: the heartbeat message, used to recover the client's org when re-activating it
+            read_site_config: returns the validated site_config of the heartbeat, or None; called only when
+                the heartbeat re-activates the client
 
         Returns:
             If a new client needs to be created.
@@ -437,6 +439,9 @@ class ClientManager:
                         return False
 
                 client = Client(client_name, token)
+                site_config = read_site_config() if read_site_config else None
+                if site_config is not None:
+                    fl_ctx.set_prop(FLContextKey.CLIENT_SITE_CONFIG, site_config, private=True, sticky=False)
                 self._set_client_props(client, client_fqcn, fl_ctx)
                 client_org = self._get_direct_peer_org(request, client_name, client_fqcn)
                 if client_org is not None:

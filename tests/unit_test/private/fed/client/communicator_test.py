@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
+from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import FLContextKey, SystemComponents, TaskResultReceipt
 from nvflare.apis.fl_context import FLContext, FLContextManager
 from nvflare.apis.fl_exception import FLCommunicationError
@@ -27,17 +28,17 @@ from nvflare.private.fed.client.communicator import Communicator
 from tests.timing_utils import isolate_time
 
 
-def test_get_site_config_for_registration_from_loaded_client_config():
+def test_get_site_config_from_loaded_client_config():
     site_config = {"labels": {"region": "us-east"}}
     communicator = Communicator(client_config={"client_name": "site-1", ClientRegMsgKey.SITE_CONFIG: site_config})
 
-    assert communicator._get_site_config_for_registration(FLContext()) == site_config
+    assert communicator._get_site_config(FLContext()) == site_config
 
 
-def test_get_site_config_for_registration_ignores_non_dict_config():
+def test_get_site_config_ignores_non_dict_config():
     communicator = Communicator(client_config={"client_name": "site-1", ClientRegMsgKey.SITE_CONFIG: ["bad"]})
 
-    assert communicator._get_site_config_for_registration(FLContext()) is None
+    assert communicator._get_site_config(FLContext()) is None
 
 
 @pytest.mark.parametrize(
@@ -168,6 +169,54 @@ def test_heartbeat_recovery_retries_without_a_direct_connection_event(monkeypatc
     assert communicator._authenticator.challenge_server.call_count == 2
     assert communicator.client_registration.call_count == (2 if first_challenge == "new-key" else 1)
     assert client.token == "new-token"
+
+
+def _heartbeat_payloads(communicator, monkeypatch, count):
+    """Payloads of the heartbeats sent in ``count`` passes of the heartbeat loop, which run without waiting."""
+    passes = []
+    payloads = []
+
+    def end_the_loop_after_the_last_pass(event_type, _fl_ctx):
+        if event_type == EventType.BEFORE_CLIENT_HEARTBEAT:
+            passes.append(event_type)
+            communicator.heartbeat_done = len(passes) == count
+
+    def accept(**kwargs):
+        payloads.append(kwargs["request"].payload)
+        return new_cell_message({MessageHeaderKey.RETURN_CODE: ReturnCode.OK}, Shareable())
+
+    engine = Mock()
+    engine.new_context.return_value = FLContext()
+    engine.get_all_job_ids.return_value = []
+    engine.fire_event.side_effect = end_the_loop_after_the_last_pass
+    communicator.cell = Mock()
+    communicator.cell.send_request.side_effect = accept
+    monkeypatch.setattr("nvflare.private.fed.client.communicator.time.sleep", lambda _: None)
+    communicator.send_heartbeat([], "project", "token", "session", "site-1", engine, 2)
+    return payloads
+
+
+def test_every_heartbeat_carries_site_config(monkeypatch):
+    site_config = {"allow_log_streaming": False, "labels": {"region": "us-east"}}
+    communicator = Communicator(client_config={"client_name": "site-1", ClientRegMsgKey.SITE_CONFIG: site_config})
+
+    payloads = _heartbeat_payloads(communicator, monkeypatch, count=3)
+
+    assert [payload.get(ClientRegMsgKey.SITE_CONFIG) for payload in payloads] == [site_config] * 3
+
+
+@pytest.mark.parametrize(
+    "client_config",
+    [{"client_name": "site-1"}, {"client_name": "site-1", ClientRegMsgKey.SITE_CONFIG: ["bad"]}],
+    ids=["not-configured", "not-a-dict"],
+)
+def test_heartbeat_carries_no_site_config_when_the_site_has_none_to_send(monkeypatch, client_config):
+    communicator = Communicator(client_config=client_config)
+
+    payloads = _heartbeat_payloads(communicator, monkeypatch, count=2)
+
+    assert len(payloads) == 2
+    assert all(ClientRegMsgKey.SITE_CONFIG not in payload for payload in payloads)
 
 
 def test_cancelled_registration_preserves_existing_authentication():
