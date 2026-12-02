@@ -36,6 +36,7 @@ from nvflare.private.fed.app.utils import monitor_parent_process
 from nvflare.private.fed.resource_stats.collector import JobResourceCollector
 from nvflare.private.fed.resource_stats.handoff import launch_generation_from_options, write_terminal_handoff
 from nvflare.private.fed.resource_stats.message_traffic import snapshot_message_traffic
+from nvflare.private.fed.server.parent_link import ParentLink
 from nvflare.private.fed.server.server_app_runner import ServerAppRunner
 from nvflare.private.fed.utils.fed_utils import (
     create_stats_pool_files_for_job,
@@ -127,6 +128,7 @@ def main(args):
             )
 
             server.ssid = args.ssid
+            server.parent_link = ParentLink(server.cell, args.job_id, server.end_cause, server.stop_run)
 
             server_app_runner = ServerAppRunner(server)
             # start parent process checking thread

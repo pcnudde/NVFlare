@@ -77,7 +77,7 @@ from nvflare.private.fed.server.auth_registry import NonRegularAuthRegistry
 from nvflare.private.fed.server.cred_keeper import CredKeeper
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_runner import ServerRunner
-from nvflare.private.fed.utils.end_cause import ProcessEndCause
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
 from nvflare.private.fed.utils.identity_utils import TokenVerifier
 from nvflare.private.fed.utils.job_cert_utils import workspace_transfer_cell_name
 from nvflare.security.logging import secure_format_exception, secure_log_traceback
@@ -339,6 +339,10 @@ class BaseServer:
 
 
 class FederatedServer(BaseServer):
+    # How long a server job process goes on with its end sequence once its parent is gone or does not own it
+    # any more: from then on nobody else stops the process.
+    ORPHAN_END_GRACE = 10.0
+
     def __init__(
         self,
         project_name=None,
@@ -363,6 +367,8 @@ class FederatedServer(BaseServer):
             handlers: A list of handler
             args: arguments
             secure_train: whether to use secure communication
+            check_engine_frequency: how often, in seconds, a server job process asks its parent process whether
+                it still owns the job
         """
         BaseServer.__init__(
             self,
@@ -380,6 +386,7 @@ class FederatedServer(BaseServer):
         self.run_manager = None
         self.server_runner = None
         self.end_cause = ProcessEndCause()
+        self.parent_link = None  # ParentLink; only a server job process that has a parent process gets one
         self.command_agent = None
         self.check_engine_frequency = check_engine_frequency
 
@@ -1139,13 +1146,33 @@ class FederatedServer(BaseServer):
             if participating_clients and client.token in participating_clients:
                 self._notify_dead_job(client, job_id, "client dead")
 
+    def stop_run(self, outcome: str, reason: str, detail: str = "") -> bool:
+        """Records why the run of this job process ends, and stops the run if it has started.
+
+        It can be called from any thread, at any time and more than once, and it never blocks. A stop that
+        comes before the run is not lost: the run is then skipped.
+
+        Args:
+            outcome: an ``EndOutcome``
+            reason: an ``EndReason``
+            detail: text that explains the cause
+
+        Returns: True only for the call that set the end cause
+        """
+        # The cause is recorded before the runner is looked up, and start_run publishes the runner before it
+        # looks for a cause: one of the two always sees the other.
+        first = self.end_cause.set(outcome, reason, detail or "")
+        runner = self.server_runner
+        if runner is not None:
+            runner.abort()
+        return first
+
     def start_run(self, job_id, run_root, conf, args):
-        # Create the FL Engine
+        """Runs the job; returns when the run thread has ended, or has to be left behind."""
         workspace = Workspace(args.workspace, SiteType.SERVER, args.config_folder)
         self.run_manager = self.create_run_manager(workspace, job_id)
         self.engine.set_run_manager(self.run_manager)
         self.engine.set_configurator(conf)
-        self.engine.asked_to_stop = False
 
         fed_event_runner = ServerFedEventRunner()
         self.run_manager.add_handler(fed_event_runner)
@@ -1154,6 +1181,8 @@ class FederatedServer(BaseServer):
             self.server_runner = ServerRunner(
                 config=self.runner_config, job_id=job_id, engine=self.engine, end_cause=self.end_cause
             )
+            if self.end_cause.is_set():
+                self.server_runner.abort()
             self.run_manager.add_handler(self.server_runner)
             self.run_manager.add_component("_Server_Runner", self.server_runner)
 
@@ -1168,29 +1197,43 @@ class FederatedServer(BaseServer):
 
             # Before the thread starts: a run that ends at once must not have its STOPPED overwritten.
             self.engine.engine_info.status = MachineStatus.STARTED
-            engine_thread = threading.Thread(target=self.run_engine)
+            engine_thread = threading.Thread(target=self.run_engine, name="run_engine")
             engine_thread.start()
-
-            while self.engine.engine_info.status != MachineStatus.STOPPED:
-                if self.engine.asked_to_stop:
-                    self.engine.engine_info.status = MachineStatus.STOPPED
-
-                self._send_parent_heartbeat(job_id)
-                time.sleep(self.check_engine_frequency)
-
+            self._supervise_run(engine_thread)
         finally:
-            self.engine.engine_info.status = MachineStatus.STOPPED
             self.run_manager = None
 
-    def _send_parent_heartbeat(self, job_id):
-        if self.cell:
-            request = new_cell_message({CellMessageHeaderKeys.JOB_ID: job_id}, {})
-            self.cell.fire_and_forget(
-                targets=FQCN.ROOT_SERVER,
-                channel=CellChannel.SERVER_PARENT_LISTENER,
-                topic=ServerCommandNames.HEARTBEAT,
-                message=request,
-            )
+    def _supervise_run(self, engine_thread: threading.Thread):
+        """Waits on the main thread of the job process until the run is over.
+
+        While the run goes on, the parent is asked every ``check_engine_frequency`` seconds whether it still
+        owns this process; the end cause ends that wait at once. The run thread then gets the time that its end
+        sequence takes. That time has no limit here while the parent owns the job: the parent stops a job
+        process that takes too long. Once the parent is gone or does not own the job, the end sequence gets
+        ``ORPHAN_END_GRACE`` seconds; after that the run thread is left behind.
+        """
+        cause, link, period = self.end_cause, self.parent_link, self.check_engine_frequency
+        while not cause.wait(period):
+            if link is not None:
+                link.probe()
+
+        orphan_deadline = None
+        while engine_thread.is_alive():
+            wait = None
+            if link is not None:
+                if not link.owner_gone.is_set():
+                    wait = link.contact(period)
+                if link.owner_gone.is_set():
+                    if orphan_deadline is None:
+                        orphan_deadline = time.monotonic() + self.ORPHAN_END_GRACE
+                    wait = orphan_deadline - time.monotonic()
+                    if wait <= 0:
+                        self.logger.warning(
+                            f"the run has not ended {self.ORPHAN_END_GRACE} seconds after this process lost its "
+                            "parent: leaving the run thread behind"
+                        )
+                        break
+            engine_thread.join(wait)
 
     def create_run_manager(self, workspace, job_id):
         return RunManager(
@@ -1214,27 +1257,17 @@ class FederatedServer(BaseServer):
             return "Request from unknown client SSID"
         return None
 
-    def abort_run(self):
-        with self.engine.new_context() as fl_ctx:
-            if self.server_runner:
-                self.server_runner.abort(fl_ctx)
-
     def run_engine(self):
-        self.engine.engine_info.status = MachineStatus.STARTED
         try:
             self.server_runner.run()
-        except Exception as e:
-            self.logger.error(f"FL server execution exception: {secure_format_exception(e)}")
+        except BaseException as e:
+            # The runner records a failure of its run itself: what gets here was raised by its end sequence.
+            detail = secure_format_exception(e)
+            self.end_cause.set(EndOutcome.EXECUTION_EXCEPTION, EndReason.RUNNER_FAILED, detail)
+            self.logger.error(f"FL server execution exception: {detail}")
+            secure_log_traceback(self.logger)
         finally:
-            # self.engine.update_job_run_status()
-            self.stop_run_engine_cell()
-
-        self.engine.engine_info.status = MachineStatus.STOPPED
-
-    def stop_run_engine_cell(self):
-        # self.cell.stop()
-        # mpm.stop()
-        pass
+            self.engine.engine_info.status = MachineStatus.STOPPED
 
     def deploy(self, args, grpc_args=None, secure_train=False, enable_admin_listener=True):
         super().deploy(args, grpc_args, secure_train, enable_admin_listener=enable_admin_listener)

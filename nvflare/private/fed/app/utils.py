@@ -43,11 +43,17 @@ _HIGHEST_UNSUPPORTED_PYTHON_VERSION = (_MIN_PYTHON_VERSION[0], _MIN_PYTHON_VERSI
 
 
 def monitor_parent_process(runner: Runner, parent_pid, stop_event: threading.Event):
-    while True:
-        if stop_event.is_set() or not psutil.pid_exists(parent_pid):
+    """Stops the runner when the parent process is gone; ends at once when the stop event is set.
+
+    A parent outside the pid namespace of this process has pid 0 here, as for the first process of a container.
+    It cannot be watched, so nothing is monitored then.
+    """
+    if parent_pid <= 0:
+        return
+    while not stop_event.wait(1.0):
+        if not psutil.pid_exists(parent_pid):
             runner.stop()
-            break
-        time.sleep(1)
+            return
 
 
 def check_parent_alive(parent_pid, stop_event: threading.Event):

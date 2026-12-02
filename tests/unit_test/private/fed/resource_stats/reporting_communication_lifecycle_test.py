@@ -89,7 +89,6 @@ def test_job_samples_actual_cell_before_existing_archive(module, callbacks_drain
         parent_url="parent",
     )
     workspace = MagicMock()
-    workspace.get_file_path_in_root.side_effect = lambda name: str(tmp_path / name)
     app_runner, server, client, config = MagicMock(), MagicMock(), MagicMock(), MagicMock()
     collector = MagicMock()
 
@@ -147,6 +146,7 @@ def test_job_samples_actual_cell_before_existing_archive(module, callbacks_drain
         monkeypatch.setattr(module, "FLServerStarterConfiger", lambda **_: config)
         config.deployer.create_fl_server.return_value = ({}, server)
         monkeypatch.setattr(module, "ServerAppRunner", lambda _: app_runner)
+        monkeypatch.setattr(module, "ParentLink", MagicMock())
         monkeypatch.setattr(module, "set_add_auth_headers_filters", MagicMock())
         server.command_agent.shutdown.side_effect = lambda: events.append("stop_commands")
         server.command_agent.wait_for_callbacks.side_effect = drain
@@ -157,6 +157,8 @@ def test_job_samples_actual_cell_before_existing_archive(module, callbacks_drain
 
     if module is runner_process:
         assert server.ssid == args.ssid
+        module.ParentLink.assert_called_once_with(server.cell, args.job_id, server.end_cause, server.stop_run)
+        assert server.parent_link is module.ParentLink.return_value
     expected = ["stop_commands", "callbacks", "snapshot", "stats", "upload", "streams", "cell"]
     if not callbacks_drained:
         collector.mark_cpu_consumption_incomplete.assert_called_once_with()

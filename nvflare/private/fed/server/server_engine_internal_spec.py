@@ -189,11 +189,6 @@ class ServerEngineInternalSpec(ServerEngineSpec, ABC):
         pass
 
     @abstractmethod
-    def ask_to_stop(self):
-        """Ask the engine to stop the current run."""
-        pass
-
-    @abstractmethod
     def show_stats(self, job_id) -> dict:
         """Show_stats of the server.
 

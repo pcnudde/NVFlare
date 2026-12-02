@@ -97,4 +97,5 @@ class ServerAppRunner(Runner):
         self.server.engine.update_job_run_status()
 
     def stop(self):
-        self.server.engine.asked_to_stop = True
+        """Stops the run because the parent process is gone."""
+        self.server.parent_link.parent_lost()

@@ -42,6 +42,7 @@ from nvflare.private.fed.app.simulator import simulator_runner as simulator_runn
 from nvflare.private.fed.app.simulator import simulator_worker
 from nvflare.private.fed.app.simulator.simulator_runner import SimulatorClientRunner, SimulatorRunner
 from nvflare.private.fed.client.client_runner import ClientRunner
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
 from nvflare.private.fed.utils.fed_utils import split_gpus
 from tests.timing_utils import CheckedThread, ThreadGroup, isolate_time, join_thread, wait_for
 
@@ -872,7 +873,7 @@ class TestSimulatorRunner:
 
                     finally:
                         runner.server.logger = Mock()
-                        runner.server.engine.asked_to_stop = True
+                        runner.server.stop_run(EndOutcome.ABORTED, EndReason.STOP_REQUESTED)
                         join_thread(server_thread)
 
     def test_get_new_sys_path_with_empty(self):

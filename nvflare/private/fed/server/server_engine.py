@@ -144,7 +144,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
         self.resource_query_lock = Lock()
         self.logger = get_obj_logger(self)
 
-        self.asked_to_stop = False
         self.job_runner = None
         self.job_def_manager = None
 
@@ -582,9 +581,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
 
     def get_workspace(self) -> Workspace:
         return self.run_manager.get_workspace()
-
-    def ask_to_stop(self):
-        self.asked_to_stop = True
 
     def remove_clients(self, clients: List[str]) -> str:
         """Remove active client-token entries so those clients can register again."""

@@ -182,8 +182,8 @@ class JobLogStreamer(Widget):
 
     def _on_job_ended(self, event_type: str, fl_ctx: FLContext):
         # Join in END_RUN — keeps client_run() alive until the streaming thread has sent EOF
-        # and the server has received it.  This prevents server.abort_run() (which fires after
-        # executor.shutdown() returns) from racing with the in-flight stream.
+        # and the server has received it.  This prevents the stop of the server run (which the simulator
+        # requests after executor.shutdown() returns) from racing with the in-flight stream.
         thread = self._stream_thread
         self._stop_event = None
         self._stream_thread = None

@@ -322,6 +322,7 @@ class ServerCommandKey:
     TOPIC = "topic"
     JOB_ID = "job_id"
     CLIENTS = "clients"
+    ROSTER = "roster"
     REASON = "reason"
     MIN_GET_TASK_TIMEOUT = "min_get_task_timeout"
 

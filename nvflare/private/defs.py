@@ -144,6 +144,16 @@ class CellMessageHeaderKeys:
     ABORT_JOBS = "abort_jobs"
     FEDERATION_PROTOCOL_VERSION = "federation_protocol_version"
     NVFLARE_VERSION = "nvflare_version"
+    ROSTER_VERSION = "roster_version"
+
+
+class JobProcessReplyKey:
+    """Payload keys of the reply that a job process gets from its parent process."""
+
+    # Why the job process must stop its run: "stop_requested" when the parent stops the job, "not_tracked" when
+    # the parent does not own this job process. Absent or None: the run goes on.
+    STOP = "stop"
+    DETAIL = "detail"  # text that explains the stop
 
 
 class ClientRegMsgKey:

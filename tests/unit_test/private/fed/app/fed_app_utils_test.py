@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import Mock
+
 import pytest
 
 from nvflare.private.fed.app import utils
@@ -44,3 +46,50 @@ def test_version_check_rejects_unsupported_python_versions(monkeypatch, version_
 
     with pytest.raises(RuntimeError, match=expected_message):
         utils.version_check()
+
+
+class _StopEvent:
+    """A stop event that is set after the given number of waits, without waiting for real."""
+
+    def __init__(self, waits_until_set):
+        self.waits_until_set = waits_until_set
+        self.waits = 0
+
+    def wait(self, timeout):
+        self.waits += 1
+        return self.waits > self.waits_until_set
+
+
+def test_parent_monitor_stops_the_runner_once_when_the_parent_is_gone(monkeypatch):
+    parent_alive = iter([True, False])
+    monkeypatch.setattr(utils.psutil, "pid_exists", lambda pid: next(parent_alive))
+    runner = Mock()
+    stop_event = _StopEvent(waits_until_set=10)
+
+    utils.monitor_parent_process(runner, 4711, stop_event)
+
+    runner.stop.assert_called_once_with()
+    assert stop_event.waits == 2, "the monitor kept watching after it reported the loss of the parent"
+
+
+def test_parent_monitor_does_not_watch_a_parent_outside_its_pid_namespace(monkeypatch):
+    # The first process of a container has parent pid 0, which Linux does not list as a process.
+    monkeypatch.setattr(utils.psutil, "pid_exists", lambda pid: False)
+    runner = Mock()
+    stop_event = _StopEvent(waits_until_set=10)
+
+    utils.monitor_parent_process(runner, 0, stop_event)
+
+    runner.stop.assert_not_called()
+    assert stop_event.waits == 0, "the monitor kept watching a parent that it cannot see"
+
+
+def test_parent_monitor_ends_with_the_process_without_stopping_the_runner(monkeypatch):
+    monkeypatch.setattr(utils.psutil, "pid_exists", lambda pid: True)
+    runner = Mock()
+    stop_event = _StopEvent(waits_until_set=2)
+
+    utils.monitor_parent_process(runner, 4711, stop_event)
+
+    runner.stop.assert_not_called()
+    assert stop_event.waits == 3

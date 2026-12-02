@@ -68,7 +68,7 @@ from nvflare.private.fed.server.server_commands import GetTaskCommand
 from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.server.server_runner import ServerRunner
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
-from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup, isolate_time, join_thread, wait_for
+from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup, join_thread, wait_for
 
 
 def assert_client_outcome_unresolved(job_runner):
@@ -542,8 +542,6 @@ def test_start_run_returns_when_the_run_is_over_before_its_thread_start_returns(
     monkeypatch.setattr(fed_server, "ServerRunner", MagicMock(return_value=runner))
     monkeypatch.setattr(fed_server, "Workspace", MagicMock())
     monkeypatch.setattr(fed_server, "threading", SimpleNamespace(**{**vars(threading), "Thread": _RunOverAtStart}))
-    still_waiting = AssertionError("start_run waits for a run that is over")
-    monkeypatch.setattr(isolate_time(monkeypatch, fed_server), "sleep", MagicMock(side_effect=still_waiting))
 
     server.start_run("job-1", "run-root", MagicMock(), MagicMock())
 

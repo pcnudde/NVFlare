@@ -70,6 +70,7 @@ from nvflare.private.fed.server.job_meta_validator import JobMetaValidator
 from nvflare.private.fed.simulator.simulator_app_runner import SimulatorServerAppRunner
 from nvflare.private.fed.simulator.simulator_audit import SimulatorAuditor
 from nvflare.private.fed.simulator.simulator_const import SimulatorConstants
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
 from nvflare.private.fed.utils.fed_utils import (
     custom_fobs_initialize,
     get_simulator_app_root,
@@ -579,8 +580,8 @@ class SimulatorRunner(FLComponent):
                 # Before aborting, check if the server workflows already finished on their own
                 server_runner = self.server.server_runner
                 self.server_workflow_done = server_runner is not None and server_runner.status == "done"
-                # Abort the server after all clients finished run
-                self.server.abort_run()
+                # Stop the server run after all clients finished theirs
+                self.server.stop_run(EndOutcome.ABORTED, EndReason.STOP_REQUESTED, "simulator run ended")
                 server_thread.join()
                 run_status = self._get_server_run_status()
             except Exception as e:

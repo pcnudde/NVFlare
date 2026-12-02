@@ -199,11 +199,6 @@ class SimulatorServer(FederatedServer):
             handlers=self.runner_config.handlers,
         )
 
-    def stop_run_engine_cell(self):
-        self.engine.ask_to_stop()
-        # self.job_cell.stop()
-        # super().stop_run_engine_cell()
-
     def authentication_check(self, request: Message) -> Optional[str]:
         return None
 

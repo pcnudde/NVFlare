@@ -592,7 +592,6 @@ def _basic_engine():
     engine.run_manager = None
     engine.cell = None
     engine.widgets = {}
-    engine.asked_to_stop = False
     return engine
 
 
@@ -624,8 +623,6 @@ def test_widget_and_component_accessors():
     assert engine.get_component("component") is engine.run_manager.get_component.return_value
     engine.add_component("component", widget)
     engine.server.runner_config.add_component.assert_called_once_with("component", widget)
-    engine.ask_to_stop()
-    assert engine.asked_to_stop
 
 
 def test_set_run_manager_links_cell_and_registers_widgets():
