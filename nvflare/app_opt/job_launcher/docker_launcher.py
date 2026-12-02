@@ -50,6 +50,7 @@ from nvflare.apis.job_launcher_spec import (
     JobProcessArgs,
     JobReturnCode,
     add_launcher,
+    normalize_exit_code,
     publish_job_handle,
 )
 from nvflare.apis.workspace import Workspace
@@ -221,15 +222,6 @@ def _sanitize_container_name(name: str) -> str:
     return name or "nvflare-job"
 
 
-def _exit_code_to_return_code(exit_code: int) -> JobReturnCode:
-    if exit_code == 0:
-        return JobReturnCode.SUCCESS
-    elif exit_code == JobReturnCode.ABORTED:
-        return JobReturnCode.ABORTED
-    else:
-        return JobReturnCode.EXECUTION_ERROR
-
-
 def _safe_workspace_child_path(workspace: str, child_name: str, allow_reserved: bool = False) -> str:
     """Return a host workspace child path, rejecting paths that escape workspace."""
     child_name = str(child_name)
@@ -333,7 +325,7 @@ class DockerJobHandle(JobHandleSpec):
             except (TypeError, ValueError):
                 self.logger.warning(f"invalid exit code for container {self.container_name}: {exit_code}")
                 return
-            return_code = JobReturnCode.ABORTED if self._is_terminating() else _exit_code_to_return_code(exit_code)
+            return_code = JobReturnCode.ABORTED if self._is_terminating() else normalize_exit_code(exit_code)
             self._exit_confirmed = True
             self._set_terminal_state(return_code)
         except docker.errors.NotFound:
@@ -405,7 +397,7 @@ class DockerJobHandle(JobHandleSpec):
         # EXITED: read actual exit code from container attrs
         self._exit_confirmed = True
         exit_code = container.attrs.get("State", {}).get("ExitCode", 1)
-        return _exit_code_to_return_code(exit_code)
+        return normalize_exit_code(exit_code)
 
     def _is_cleanup_complete(self):
         return self.poll() != JobReturnCode.UNKNOWN

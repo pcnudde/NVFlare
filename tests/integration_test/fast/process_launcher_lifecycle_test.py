@@ -799,6 +799,23 @@ def test_real_worker_forked_after_snapshot_cannot_be_reported_settled(tmp_path, 
 pytestmark = [pytest.mark.timeout(120), pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")]
 
 
+@pytest.mark.parametrize("exit_code", [102, 103])
+def test_real_child_exit_code_reaches_the_handle(exit_code):
+    from nvflare.apis.job_launcher_spec import JobReturnCode
+    from nvflare.app_common.job_launcher.process_launcher import ProcessHandle
+    from tests.timing_utils import wait_for
+
+    process = spawn_process([sys.executable, "-c", f"import sys; sys.exit({exit_code})"], dict(os.environ))
+    handle = ProcessHandle(process_adapter=process, owns_process_group=True)
+    try:
+        wait_for(lambda: handle.poll() != JobReturnCode.UNKNOWN, timeout=PROCESS_STARTUP_TIMEOUT)
+        assert handle.poll() == exit_code
+    finally:
+        if handle.poll() == JobReturnCode.UNKNOWN:
+            handle.terminate()
+        process.wait()
+
+
 @pytest.mark.timeout(90)
 def test_late_process_coordinator_cleanup_kills_child_after_leader_exit(tmp_path):
     from nvflare.apis.fl_constant import ReservedKey

@@ -428,6 +428,27 @@ def test_process_handle_with_pid_wait_and_poll(monkeypatch):
     assert os.WNOHANG in calls
 
 
+@pytest.mark.parametrize(
+    "exit_status, expected",
+    [
+        (0, JobReturnCode.SUCCESS),
+        (1, JobReturnCode.EXECUTION_ERROR),
+        (9, JobReturnCode.ABORTED),
+        (101, JobReturnCode.EXCEPTION),
+        (102, JobReturnCode.UNSAFE_COMPONENT),
+        (103, JobReturnCode.CONFIG_ERROR),
+        (104, JobReturnCode.INFRASTRUCTURE_ERROR),
+        (2, JobReturnCode.EXECUTION_ERROR),
+        (127, JobReturnCode.EXECUTION_ERROR),
+        (-signal.SIGKILL, JobReturnCode.EXECUTION_ERROR),
+    ],
+)
+def test_process_and_docker_handles_keep_flare_exit_codes(exit_status, expected):
+    adapter = mock.Mock()
+    adapter.poll.return_value = exit_status
+    assert ProcessHandle(process_adapter=adapter).poll() == expected
+
+
 def test_process_handle_terminate_uses_process_group(monkeypatch):
     handle = ProcessHandle(pid=4321)
 

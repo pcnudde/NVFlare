@@ -70,7 +70,7 @@ from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import FLContextKey, JobConstants, ReservedKey
 from nvflare.apis.fl_context import FLContext, FLContextManager
 from nvflare.apis.job_def import JobMetaKey
-from nvflare.apis.job_launcher_spec import JobProcessArgs, JobProcessEnv, JobReturnCode
+from nvflare.apis.job_launcher_spec import JobProcessArgs, JobProcessEnv, JobReturnCode, normalize_exit_code
 from nvflare.app_common.resource_managers.gpu_resource_manager import GPUResourceManager
 from nvflare.app_common.resource_managers.passthrough_resource_manager import PassthroughResourceManager
 from nvflare.app_opt.job_launcher import docker_launcher as docker_module
@@ -79,7 +79,6 @@ from nvflare.app_opt.job_launcher.docker_launcher import (
     DockerJobHandle,
     DockerJobLauncher,
     ServerDockerJobLauncher,
-    _exit_code_to_return_code,
     _safe_workspace_child_path,
     _sanitize_container_name,
 )
@@ -171,20 +170,20 @@ class TestSanitizeContainerName:
 
 
 # ---------------------------------------------------------------------------
-# _exit_code_to_return_code
+# normalize_exit_code
 # ---------------------------------------------------------------------------
 
 
 class TestExitCodeToReturnCode:
     def test_zero_is_success(self):
-        assert _exit_code_to_return_code(0) == JobReturnCode.SUCCESS
+        assert normalize_exit_code(0) == JobReturnCode.SUCCESS
 
     def test_aborted_code_is_aborted(self):
-        assert _exit_code_to_return_code(JobReturnCode.ABORTED) == JobReturnCode.ABORTED
+        assert normalize_exit_code(JobReturnCode.ABORTED) == JobReturnCode.ABORTED
 
     def test_nonzero_is_execution_error(self):
-        assert _exit_code_to_return_code(1) == JobReturnCode.EXECUTION_ERROR
-        assert _exit_code_to_return_code(127) == JobReturnCode.EXECUTION_ERROR
+        assert normalize_exit_code(1) == JobReturnCode.EXECUTION_ERROR
+        assert normalize_exit_code(127) == JobReturnCode.EXECUTION_ERROR
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +265,35 @@ class TestDockerJobHandleTerminalState:
         h = _make_handle(docker_client=dc)
         rc = h.poll()
         assert rc == JobReturnCode.EXECUTION_ERROR
+
+    @pytest.mark.parametrize("observed_by", ["inspect", "exit_watcher"])
+    @pytest.mark.parametrize(
+        "exit_status, expected",
+        [
+            (0, JobReturnCode.SUCCESS),
+            (1, JobReturnCode.EXECUTION_ERROR),
+            (9, JobReturnCode.ABORTED),
+            (101, JobReturnCode.EXCEPTION),
+            (102, JobReturnCode.UNSAFE_COMPONENT),
+            (103, JobReturnCode.CONFIG_ERROR),
+            (104, JobReturnCode.INFRASTRUCTURE_ERROR),
+            (2, JobReturnCode.EXECUTION_ERROR),
+            (127, JobReturnCode.EXECUTION_ERROR),
+            (137, JobReturnCode.EXECUTION_ERROR),
+        ],
+    )
+    def test_process_and_docker_handles_keep_flare_exit_codes(self, observed_by, exit_status, expected):
+        dc = _make_docker_client()
+        if observed_by == "inspect":
+            dc.containers.get.return_value = _make_container("exited", exit_code=exit_status)
+            h = _make_handle(docker_client=dc)
+        else:
+            dc.containers.get.side_effect = _NotFound()
+            container = MagicMock()
+            container.wait.return_value = {"StatusCode": exit_status}
+            h = _make_handle(docker_client=dc, container=container, watch_exit=True)
+            h.wait()
+        assert h.poll() == expected
 
     def test_poll_returns_aborted_on_dead(self):
         dc = _make_docker_client()

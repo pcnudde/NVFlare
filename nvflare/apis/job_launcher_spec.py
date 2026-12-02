@@ -73,6 +73,28 @@ class JobReturnCode(ProcessExitCode):
     UNKNOWN = 127
 
 
+PASS_THROUGH_CODES = frozenset(
+    {
+        JobReturnCode.SUCCESS,
+        JobReturnCode.EXECUTION_ERROR,
+        JobReturnCode.ABORTED,
+        JobReturnCode.EXCEPTION,
+        JobReturnCode.UNSAFE_COMPONENT,
+        JobReturnCode.CONFIG_ERROR,
+        JobReturnCode.INFRASTRUCTURE_ERROR,
+    }
+)
+
+
+def normalize_exit_code(exit_code) -> int:
+    """Map the raw exit status of an ended job process to a JobHandleSpec.poll() value.
+
+    The codes a job process chooses for itself pass through unchanged. Any other status, such as
+    a signal or an exit status that equals JobReturnCode.UNKNOWN, is an execution error.
+    """
+    return exit_code if exit_code in PASS_THROUGH_CODES else JobReturnCode.EXECUTION_ERROR
+
+
 def add_launcher(launcher, fl_ctx: FLContext):
     job_launcher: list = fl_ctx.get_prop(FLContextKey.JOB_LAUNCHER, [])
     job_launcher.append(launcher)
@@ -113,9 +135,21 @@ class JobHandleSpec(ABC):
 
     @abstractmethod
     def poll(self):
-        """To get the return code of the job run.
+        """Report how the job run ended, without blocking.
 
-        Returns: return_code
+        Returns:
+            JobReturnCode.UNKNOWN while the job run has not ended. Afterwards one of:
+
+            - JobReturnCode.SUCCESS
+            - JobReturnCode.ABORTED: the runtime reports that the run was stopped or removed
+            - ProcessExitCode.EXCEPTION, UNSAFE_COMPONENT, CONFIG_ERROR or INFRASTRUCTURE_ERROR: chosen by
+              the job process, or by the launcher for a runtime that it could not start or lost
+            - JobReturnCode.EXECUTION_ERROR: any other end
+
+            A handle that reads a raw exit status maps it with normalize_exit_code(). A run that terminate()
+            killed may then end as EXECUTION_ERROR instead of ABORTED, so the caller keeps its own record of
+            a stop. The job process reports its outcome to its parent itself; the parent falls back on this
+            code when no report arrived.
 
         """
         raise NotImplementedError()
@@ -134,6 +168,14 @@ class JobLauncherSpec(FLComponent, ABC):
     @abstractmethod
     def launch_job(self, job_meta: dict, fl_ctx: FLContext) -> JobHandleSpec:
         """To launch a job run.
+
+        The call may block until the runtime is running. A launcher that blocks gives the handle to
+        publish_job_handle() once the runtime exists and before it blocks, so that the run can be
+        terminated while it starts.
+
+        The returned handle may already be terminal, for example when the runtime failed to start or
+        stayed pending for too long. The caller checks poll() on the returned handle before it treats
+        the job as running.
 
         Args:
             job_meta: job metadata

@@ -24,7 +24,13 @@ from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import FLContextKey, JobConstants
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import get_job_meta_study
-from nvflare.apis.job_launcher_spec import JobHandleSpec, JobLauncherSpec, JobReturnCode, add_launcher
+from nvflare.apis.job_launcher_spec import (
+    JobHandleSpec,
+    JobLauncherSpec,
+    JobReturnCode,
+    add_launcher,
+    normalize_exit_code,
+)
 from nvflare.apis.workspace import Workspace
 from nvflare.app_opt.job_launcher.study_runtime import (
     load_study_runtime_file,
@@ -34,8 +40,6 @@ from nvflare.app_opt.job_launcher.study_runtime import (
 from nvflare.private.fed.client.task_runtime import get_job_launch_options
 from nvflare.utils.job_launcher_utils import add_custom_dir_to_path, get_credential_env
 from nvflare.utils.process_utils import ProcessAdapter, spawn_process
-
-JOB_RETURN_CODE_MAPPING = {0: JobReturnCode.SUCCESS, 1: JobReturnCode.EXECUTION_ERROR, 9: JobReturnCode.ABORTED}
 
 
 class ProcessHandle(JobHandleSpec):
@@ -74,7 +78,7 @@ class ProcessHandle(JobHandleSpec):
         code = self.adapter.poll()
         if code is None:
             return JobReturnCode.UNKNOWN
-        return JOB_RETURN_CODE_MAPPING.get(code, JobReturnCode.EXECUTION_ERROR)
+        return normalize_exit_code(code)
 
     def wait(self):
         self.adapter.wait()
