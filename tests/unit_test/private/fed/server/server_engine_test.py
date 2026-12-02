@@ -400,7 +400,6 @@ def _make_wait_engine(run_process_info, exception_run_processes):
     engine.lock = threading.Lock()
     engine.run_processes = {"job-1": run_process_info}
     engine.exception_run_processes = exception_run_processes
-    engine.engine_info = MagicMock()
     engine.logger = MagicMock()
     return engine
 
@@ -491,7 +490,6 @@ def _make_remove_engine(run_processes):
 
 def _make_abort_engine(job_handle):
     engine = _make_remove_engine({"job-1": {RunProcessKey.JOB_HANDLE: job_handle}})
-    engine.engine_info = MagicMock()
     engine.send_command_to_child_runner_process = MagicMock(return_value="OK")
     return engine
 

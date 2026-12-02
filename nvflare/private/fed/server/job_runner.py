@@ -570,32 +570,6 @@ class JobRunner(FLComponent):
         except RuntimeError as e:
             self.log_error(fl_ctx, f"Failed to abort run ({job_id}) on the clients: {secure_format_exception(e)}")
 
-    def _delete_run(self, job_id, client_sites: List[str], fl_ctx: FLContext):
-        """Deletes the run workspace
-
-        Args:
-            job_id: job_id
-            client_sites: participating sites
-            fl_ctx: FLContext
-        """
-        engine = fl_ctx.get_engine()
-
-        admin_server = engine.server.admin_server
-        message = Message(topic=TrainingTopic.DELETE_RUN, body="")
-        message.set_header(RequestHeader.JOB_ID, str(job_id))
-        self.log_debug(fl_ctx, f"Send delete_run command to the clients for run: {job_id}")
-        try:
-            replies = _send_to_clients(admin_server, client_sites, engine, message)
-            check_client_replies(replies=replies, client_sites=client_sites, command="send delete_run command")
-        except RuntimeError as e:
-            self.log_error(
-                fl_ctx, f"Failed to execute delete run ({job_id}) on the clients: {secure_format_exception(e)}"
-            )
-
-        err = engine.delete_job_id(job_id)
-        if err:
-            self.log_error(fl_ctx, f"Failed to delete_run the server for run: {job_id}")
-
     def _job_complete_process(self, engine):
         job_manager = engine.get_component(SystemComponents.JOB_MANAGER)
         while not self.ask_to_stop:

@@ -55,7 +55,6 @@ _SENSITIVE = frozenset(
         "abort_job",
         "submit_job",
         "clone_job",
-        "delete_workspace",
         "app_command",
         "download_job",
         "download_job_components",

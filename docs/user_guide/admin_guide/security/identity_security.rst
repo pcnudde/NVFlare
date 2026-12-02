@@ -260,7 +260,6 @@ Command Categories
         AC.ABORT_JOB: CommandCategory.MANAGE_JOB,
         AC.START_APP: CommandCategory.MANAGE_JOB,
         AC.DELETE_JOB: CommandCategory.MANAGE_JOB,
-        AC.DELETE_WORKSPACE: CommandCategory.MANAGE_JOB,
         AC.CONFIGURE_JOB_LOG: CommandCategory.MANAGE_JOB,
     
         AC.CHECK_STATUS: CommandCategory.VIEW,

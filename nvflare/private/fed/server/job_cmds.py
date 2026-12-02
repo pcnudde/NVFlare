@@ -240,15 +240,6 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
             name="job_mgmt",
             cmd_specs=[
                 CommandSpec(
-                    name=AdminCommandNames.DELETE_WORKSPACE,
-                    description="delete the workspace of a job",
-                    usage=f"{AdminCommandNames.DELETE_WORKSPACE} job_id",
-                    handler_func=self.delete_job_id,
-                    authz_func=self.authorize_job,
-                    enabled=False,
-                    confirm=ConfirmMethod.AUTH,
-                ),
-                CommandSpec(
                     name=AdminCommandNames.CONFIGURE_JOB_LOG,
                     description="configure logging of a running job",
                     usage=f"{AdminCommandNames.CONFIGURE_JOB_LOG} job_id server|client <client-name>... config",
@@ -427,32 +418,6 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
             conn.append_error("syntax error: please provide job_id, target_type, and config")
             return PreAuthzReturnCode.ERROR
         return self.authorize_job(conn, args[:-1])
-
-    def delete_job_id(self, conn: Connection, args: List[str]):
-        job_id = args[1]
-        engine = conn.app_ctx
-        if not isinstance(engine, ServerEngine):
-            raise TypeError("engine must be ServerEngine but got {}".format(type(engine)))
-
-        if job_id in engine.run_processes.keys():
-            conn.append_error(f"Current running run_{job_id} can not be deleted.")
-            return
-
-        err = engine.delete_job_id(job_id)
-        if err:
-            conn.append_error(err)
-            return
-
-        # ask clients to delete this RUN
-        message = new_message(conn, topic=TrainingTopic.DELETE_RUN, body="", require_authz=False)
-        message.set_header(RequestHeader.JOB_ID, str(job_id))
-        clients = engine.get_clients()
-        if clients:
-            conn.set_prop(self.TARGET_CLIENT_TOKENS, [x.token for x in clients])
-            replies = self.send_request_to_clients(conn, message)
-            self.process_replies_to_table(conn, replies)
-
-        conn.append_success("")
 
     def configure_job_log(self, conn: Connection, args: List[str]):
         try:

@@ -123,7 +123,7 @@ event are unchanged.
 
 Constants removed from ``nvflare.apis.fl_constant``:
 
-- ``AdminCommandNames`` loses ``ABORT_TASK``.
+- ``AdminCommandNames`` loses ``ABORT_TASK`` and ``DELETE_WORKSPACE``.
 - ``ServerCommandNames`` loses ``AUX_COMMUNICATE``, ``AUX_SEND`` and
   ``SERVER_STATE``.
 - ``ServerCommandKey`` loses ``COMMAND``, ``FL_CONTEXT``, ``TASK_ID``,
@@ -131,6 +131,13 @@ Constants removed from ``nvflare.apis.fl_constant``:
 - ``ReservedTopic`` loses ``ABORT_ASK``.
 - ``RunProcessKey`` loses ``LISTEN_PORT`` and ``CONNECTION``.
 - ``FLContextKey`` loses ``SNAPSHOT``.
+
+The ``delete_workspace`` admin command was disabled: the server never
+registered it, so no admin command goes away. Its handler and its entry in
+``nvflare.security.security.COMMAND_CATEGORIES`` are removed. An authorization
+policy that still names the ``delete_workspace`` right stays valid; no command
+checks that right. The ``train.delete_run`` request that a client site handles
+is unchanged.
 
 ``RunStatus`` (``nvflare.apis.job_def``) loses ``APPROVED``. No FLARE code
 set or read this status.
@@ -213,6 +220,16 @@ could reach:
   ``FederatedServer``, ``ServerEngine``, ``ServerDeployer`` and
   ``FLServerStarterConfiger`` is gone, and ``ServerDeployer.build`` no longer
   reads a ``snapshot_persistor`` key from its build context.
+- ``ServerEngine`` and ``ServerEngineInternalSpec`` lose ``delete_job_id``,
+  ``abort_app_on_clients``, ``check_app_start_readiness``, ``get_app_data``,
+  ``get_staging_path_of_app`` and ``deploy_app_to_server``. ``ServerEngine``
+  also loses ``remove_custom_path`` and ``deploy_app``. Nothing called these
+  methods. ``JobCommandModule.delete_job_id`` and ``JobRunner._delete_run`` go
+  with the ``delete_workspace`` command.
+- The server parent process no longer writes ``ServerEngine.engine_info.status``
+  when a server job starts, is aborted or exits.
+  ``ServerEngine.get_engine_info()`` still derives the status from the server
+  jobs that are running; call it instead of reading the attribute.
 - ``ClientExecutor.abort_task``, ``ClientEngineInternalSpec.abort_task`` and
   ``AdminCommands.register_command`` are removed. A subclass that still defines
   ``abort_task`` keeps working; nothing calls it.

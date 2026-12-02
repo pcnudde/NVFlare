@@ -46,61 +46,8 @@ class ServerEngineInternalSpec(ServerEngineSpec, ABC):
         pass
 
     @abstractmethod
-    def get_staging_path_of_app(self, app_name: str) -> str:
-        """Get the staging path of the app waiting to be deployed.
-
-        Args:
-            app_name (str): application name
-
-        Returns:
-            The app's folder path or empty string if the app doesn't exist
-        """
-        pass
-
-    @abstractmethod
-    def deploy_app_to_server(self, job_id: str, app_name: str, app_staging_path: str) -> str:
-        """Deploy the specified app to the server.
-
-        Copy the app folder tree from staging area to the server's RUN area
-
-        Args:
-            job_id: job id of the app to be deployed
-            app_name: name of the app to be deployed
-            app_staging_path: the full path to the app folder in staging area
-
-        Returns:
-            An error message. An empty string if successful.
-        """
-        pass
-
-    @abstractmethod
-    def get_app_data(self, app_name: str) -> (str, object):
-        """Get data for deploying the app.
-
-        Args:
-            app_name: name of the app
-
-        Returns:
-            An error message. An empty string if successful.
-        """
-        pass
-
-    @abstractmethod
     def get_app_run_info(self, job_id) -> Optional[RunInfo]:
         """Gets the app RunInfo from the child process."""
-        pass
-
-    @abstractmethod
-    def delete_job_id(self, job_id: str) -> str:
-        """Delete specified RUN.
-
-        The Engine must do status check before the run can be deleted.
-        Args:
-            job_id: job id
-
-        Returns:
-            An error message. An empty string if successful.
-        """
         pass
 
     @abstractmethod
@@ -110,20 +57,6 @@ class ServerEngineInternalSpec(ServerEngineSpec, ABC):
         Returns:
             An error message. An empty string if successful.
         """
-        pass
-
-    @abstractmethod
-    def check_app_start_readiness(self, job_id: str) -> str:
-        """Check whether the app is ready to start.
-
-        Returns:
-            An error message. An empty string if successful.
-        """
-        pass
-
-    @abstractmethod
-    def abort_app_on_clients(self, clients: [str]):
-        """Abort the application on the specified clients."""
         pass
 
     @abstractmethod

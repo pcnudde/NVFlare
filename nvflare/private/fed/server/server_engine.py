@@ -16,10 +16,8 @@ import copy
 import glob
 import json
 import os
-import re
 import shlex
 import shutil
-import sys
 import tempfile
 import threading
 import time
@@ -41,7 +39,6 @@ from nvflare.apis.fl_constant import (
     ServerCommandKey,
     ServerCommandNames,
     SiteType,
-    WorkspaceConstants,
 )
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.fl_snapshot import RunSnapshot
@@ -61,7 +58,6 @@ from nvflare.fuel.f3.message import Message as CellMessage
 from nvflare.fuel.sec.admin_audit import prepare, record, snapshot
 from nvflare.fuel.utils.argument_utils import parse_vars
 from nvflare.fuel.utils.log_utils import get_obj_logger
-from nvflare.fuel.utils.zip_utils import zip_directory_to_bytes
 from nvflare.private.admin_defs import Message, MsgHeader
 from nvflare.private.aux_runner import AuxMsgTarget
 from nvflare.private.defs import (
@@ -189,12 +185,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             return run_info
         return None
 
-    def delete_job_id(self, num):
-        job_id_folder = self._get_run_folder(str(num))
-        if os.path.exists(job_id_folder):
-            shutil.rmtree(job_id_folder)
-        return ""
-
     def get_clients(self) -> [Client]:
         return list(self.client_manager.get_clients().values())
 
@@ -213,11 +203,7 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             if not os.path.exists(app_root):
                 return "Server app does not exist. Please deploy the server app before starting."
 
-            self.engine_info.status = MachineStatus.STARTING
-
             self._start_runner_process(job, job_clients, fl_ctx)
-
-            self.engine_info.status = MachineStatus.STARTED
             return ""
 
     def remove_exception_process(self, job_id):
@@ -261,7 +247,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
                         run_process_info[RunProcessKey.PROCESS_RETURN_CODE] = return_code
                         self.exception_run_processes[job_id] = run_process_info
                 self.run_processes.pop(job_id, None)
-        self.engine_info.status = MachineStatus.STOPPED
 
     def _start_runner_process(self, job, job_clients, fl_ctx: FLContext):
         workspace_obj: Workspace = fl_ctx.get_prop(FLContextKey.WORKSPACE_OBJECT)
@@ -372,20 +357,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
                     job_clients[client.token] = client
         return job_clients
 
-    def remove_custom_path(self):
-        regex = re.compile(".*/run_.*/custom")
-        custom_paths = list(filter(regex.search, sys.path))
-        for path in custom_paths:
-            sys.path.remove(path)
-
-    def abort_app_on_clients(self, clients: List[str]) -> str:
-        status = self.engine_info.status
-        if status == MachineStatus.STOPPED:
-            return "Server app has not started."
-        if status == MachineStatus.STARTING:
-            return "Server app is starting, please wait for started before abort."
-        return ""
-
     def abort_app_on_server(self, job_id: str) -> str:
 
         self.logger.info("Abort the server app run.")
@@ -412,8 +383,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             kwargs={"job_id": job_id, "job_handle": job_handle, "max_wait": graceful_wait},
             daemon=False,
         ).start()
-
-        self.engine_info.status = MachineStatus.STOPPED
         return ""
 
     def _remove_run_processes(self, job_id, job_handle=None, max_wait=10.0):
@@ -441,11 +410,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
                 self.logger.error(f"job {job_id}: failed to terminate job handle: {secure_format_exception(e)}")
         with self.lock:
             self.run_processes.pop(job_id, None)
-
-    def check_app_start_readiness(self, job_id: str) -> str:
-        if job_id not in self.run_processes.keys():
-            return f"Server app run: {job_id} has not started."
-        return ""
 
     def shutdown_server(self) -> str:
         status = self.server.status
@@ -497,14 +461,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
 
     def get_client_from_name(self, client_name):
         return self.client_manager.get_client_from_name(client_name)
-
-    def get_app_data(self, app_name: str) -> Tuple[str, object]:
-        fullpath_src = os.path.join(self.server.admin_server.file_upload_dir, app_name)
-        if not os.path.exists(fullpath_src):
-            return f"App folder '{app_name}' does not exist in staging area.", None
-
-        data = zip_directory_to_bytes(fullpath_src, "")
-        return "", data
 
     def get_app_run_info(self, job_id) -> Optional[RunInfo]:
         run_info = None
@@ -631,34 +587,11 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
     def fire_event(self, event_type: str, fl_ctx: FLContext):
         self.run_manager.fire_event(event_type, fl_ctx)
 
-    def get_staging_path_of_app(self, app_name: str) -> str:
-        return os.path.join(self.server.admin_server.file_upload_dir, app_name)
-
-    def deploy_app_to_server(self, run_destination: str, app_name: str, app_staging_path: str) -> str:
-        return self.deploy_app(run_destination, app_name, WorkspaceConstants.APP_PREFIX + SiteType.SERVER)
-
     def get_workspace(self) -> Workspace:
         return self.run_manager.get_workspace()
 
     def ask_to_stop(self):
         self.asked_to_stop = True
-
-    def deploy_app(self, job_id, src, dst):
-        fullpath_src = os.path.join(self.server.admin_server.file_upload_dir, src)
-        fullpath_dst = os.path.join(self._get_run_folder(job_id), dst)
-        if not os.path.exists(fullpath_src):
-            return f"App folder '{src}' does not exist in staging area."
-        if os.path.exists(fullpath_dst):
-            shutil.rmtree(fullpath_dst)
-        shutil.copytree(fullpath_src, fullpath_dst)
-
-        app_file = os.path.join(self._get_run_folder(job_id), "fl_app.txt")
-        if os.path.exists(app_file):
-            os.remove(app_file)
-        with open(app_file, "wt") as f:
-            f.write(f"{src}")
-
-        return ""
 
     def remove_clients(self, clients: List[str]) -> str:
         """Remove active client-token entries so those clients can register again."""

@@ -228,7 +228,6 @@ Only commands that serve common end-user or admin tasks are exposed. Diagnostic,
 | `download_job_components` | — | No — specialized, not a common task |
 | `configure_job_log` | Both | Yes -> `nvflare job log-config <job_id>` |
 | `app_command` | — | No — app-specific, no generic CLI shape |
-| `delete_workspace` | — | No — disabled |
 
 ### System (`training` + `sys` scopes)
 
