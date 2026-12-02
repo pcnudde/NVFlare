@@ -55,17 +55,13 @@ class ComponentCallerTopic(object):
 
 class TrainingTopic(object):
 
-    START = "train.start"
     ABORT = "train.abort"
-    ABORT_TASK = "train.abort_task"
     DELETE_RUN = "train.delete_run"
     DEPLOY = "train.deploy"
     SHUTDOWN = "train.shutdown"
     RESTART = "train.restart"
     CHECK_STATUS = "train.check_status"
-    SET_JOB_ID = "train.set_job_id"
     CHECK_RESOURCE = "scheduler.check_resource"
-    ALLOCATE_RESOURCE = "scheduler.allocate_resource"
     CANCEL_RESOURCE = "scheduler.cancel_resource"
     START_JOB = "train.start_job"
     GET_SCOPES = "train.get_scopes"
@@ -82,7 +78,6 @@ class RequestHeader(object):
     JOB_META = "job_meta"
     JOB_CERT = "job_cert"
     APP_NAME = "app_name"
-    CONTROL_COMMAND = "control_command"
     CALL_NAME = "call_name"
     COMPONENT_TARGET = "component_target"
     ADMIN_COMMAND = "admin_command"
@@ -103,17 +98,6 @@ class SysCommandTopic(object):
     REPORT_ENV = "sys.report_env"
     REPORT_VERSION = "sys.report_version"
     CONFIGURE_SITE_LOG = "sys.configure_site_log"
-
-
-class ControlCommandTopic(object):
-
-    DO_COMMAND = "control.do_command"
-
-
-class ControlCommandName(object):
-
-    ABORT_TASK = "abort_task"
-    END_RUN = "end_run"
 
 
 class ClientStatusKey(object):

@@ -72,9 +72,6 @@ class _StubEngine(ClientEngineInternalSpec):
     def abort_app(self, job_id: str) -> str:
         return ""
 
-    def abort_task(self, job_id: str) -> str:
-        return ""
-
     def shutdown(self) -> str:
         return ""
 

@@ -224,7 +224,6 @@ class ProcessType:
 class ReservedTopic:
 
     END_RUN = "__end_run__"
-    ABORT_ASK = "__abort_task__"
     DO_TASK = "__do_task__"
     AUX_COMMAND = "__aux_command__"
     SYNC_RUNNER = "__sync_runner__"
@@ -268,7 +267,6 @@ class AdminCommandNames:
     CHECK_STATUS = "check_status"
     ADMIN_CHECK_STATUS = "admin_check_status"
     ABORT = "abort"
-    ABORT_TASK = "abort_task"
     REMOVE_CLIENT = "remove_client"
     DISABLE_CLIENT = "disable_client"
     ENABLE_CLIENT = "enable_client"
@@ -305,35 +303,27 @@ class ServerCommandNames:
     GET_RUN_INFO = "get_run_info"
     GET_TASK = "get_task"
     SUBMIT_UPDATE = "submit_update"
-    AUX_COMMUNICATE = "aux_communicate"
     HEARTBEAT = "heartbeat"
     GET_CLIENTS = "get_clients"
-    AUX_SEND = "aux_send"
     SHOW_STATS = "show_stats"
     GET_ERRORS = "get_errors"
     RESET_ERRORS = "reset_errors"
     UPDATE_RUN_STATUS = "update_run_status"
     HANDLE_DEAD_JOB = "handle_dead_job"
-    SERVER_STATE = "server_state"
     APP_COMMAND = "app_command"
 
 
 class ServerCommandKey:
 
-    COMMAND = "command"
     DATA = "data"
-    FL_CONTEXT = "fl_context"
     PEER_FL_CONTEXT = FLContextKey.PEER_CONTEXT
     SHAREABLE = "shareable"
     TASK_NAME = "task_name"
-    TASK_ID = "task_id"
     LAST_TASK_ID = "last_task_id"
     FL_CLIENT = "fl_client"
     TOPIC = "topic"
-    AUX_REPLY = "aux_reply"
     JOB_ID = "job_id"
     CLIENTS = "clients"
-    COLLECTOR = "collector"
     TURN_TO_COLD = "__turn_to_cold__"
     REASON = "reason"
     MIN_GET_TASK_TIMEOUT = "min_get_task_timeout"
@@ -392,8 +382,6 @@ class SnapshotKey:
 
 
 class RunProcessKey:
-    LISTEN_PORT = "_listen_port"
-    CONNECTION = "_conn"
     JOB_HANDLE = "_job_launcher"
     STATUS = "_status"
     JOB_ID = "_job_id"

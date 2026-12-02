@@ -382,76 +382,6 @@ class ResetErrorsCommand(CommandProcessor):
         return None
 
 
-class ByeCommand(CommandProcessor):
-    """To implement the ShutdownCommand."""
-
-    def get_command_name(self) -> str:
-        """To get the command name.
-
-        Returns: AdminCommandNames.SHUTDOWN
-
-        """
-        return AdminCommandNames.SHUTDOWN
-
-    def process(self, data: Shareable, fl_ctx: FLContext):
-        """Called to process the Shutdown command.
-
-        Args:
-            data: process data
-            fl_ctx: FLContext
-
-        Returns: Shutdown command message
-
-        """
-        return None
-
-
-class HeartbeatCommand(CommandProcessor):
-    """To implement the HEARTBEATCommand."""
-
-    def get_command_name(self) -> str:
-        """To get the command name.
-
-        Returns: AdminCommandNames.HEARTBEAT
-
-        """
-        return ServerCommandNames.HEARTBEAT
-
-    def process(self, data: Shareable, fl_ctx: FLContext):
-        """Called to process the HEARTBEAT command.
-
-        Args:
-            data: process data
-            fl_ctx: FLContext
-
-        """
-        return None
-
-
-class ServerStateCommand(CommandProcessor):
-    """To implement the ServerStateCommand."""
-
-    def get_command_name(self) -> str:
-        """To get the command name.
-
-        Returns: AdminCommandNames.SERVER_STATE
-
-        """
-        return ServerCommandNames.SERVER_STATE
-
-    def process(self, data: Shareable, fl_ctx: FLContext):
-        """Called to process the SERVER_STATE command.
-
-        Args:
-            data: ServerState object
-            fl_ctx: FLContext
-
-        """
-        engine = fl_ctx.get_engine()
-        engine.server.server_state = data
-        return "Success"
-
-
 class ConfigureJobLogCommand(CommandProcessor):
     """To implement the configure_job_log command."""
 
@@ -490,7 +420,7 @@ class AppCommandProcessor(CommandProcessor):
     def get_command_name(self) -> str:
         """To get the command name.
 
-        Returns: AdminCommandNames.SERVER_STATE
+        Returns: ServerCommandNames.APP_COMMAND
 
         """
         return ServerCommandNames.APP_COMMAND
@@ -533,7 +463,6 @@ class ServerCommands(object):
 
     commands: List[CommandProcessor] = [
         AbortCommand(),
-        ByeCommand(),
         GetRunInfoCommand(),
         GetTaskCommand(),
         SubmitUpdateCommand(),
@@ -541,8 +470,6 @@ class ServerCommands(object):
         ShowStatsCommand(),
         GetErrorsCommand(),
         ResetErrorsCommand(),
-        HeartbeatCommand(),
-        ServerStateCommand(),
         ConfigureJobLogCommand(),
         AppCommandProcessor(),
     ]

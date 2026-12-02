@@ -95,15 +95,6 @@ class ClientEngineInternalSpec(ClientEngineSpec, ABC):
         pass
 
     @abstractmethod
-    def abort_task(self, job_id: str) -> str:
-        """Abort the client current executing task.
-
-        Returns:
-            A string message.
-        """
-        pass
-
-    @abstractmethod
     def delete_run(self, job_id: str) -> str:
         """Deletes the specified run.
 

@@ -442,18 +442,6 @@ class ClientEngine(ClientEngineInternalSpec, StreamableEngine):
         """
         return self.client_executor.send_to_job(job_id, channel, topic, msg, timeout, optional=optional)
 
-    def abort_task(self, job_id: str) -> str:
-        status = self.client_executor.get_status(job_id)
-        if status == ClientStatus.NOT_STARTED:
-            return "Client app has not started."
-
-        if status == ClientStatus.STARTING:
-            return "Client app is starting, please wait for started before abort_task."
-
-        self.client_executor.abort_task(job_id)
-
-        return "Abort signal has been sent to the current task."
-
     def shutdown(self) -> str:
         self.logger.info("Client shutdown...")
         touch_file = os.path.join(self.args.workspace, "shutdown.fl")

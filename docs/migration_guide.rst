@@ -100,6 +100,49 @@ Update any code that uses the removed rank context keys or message protocol.
   ``MULTI_PROCESS_EXECUTOR``.
 - ``CellChannelTopic`` loses ``EXECUTE_RESULT`` and ``FIRE_EVENT``.
 
+Removed job lifecycle APIs and settings
+---------------------------------------
+
+NVFlare 2.10 removes the job lifecycle APIs, constants and settings listed
+below. Update custom components and tools that use any of them. A name has no
+replacement unless one is given.
+
+Job process commands that no FLARE process sends are no longer handled. A
+request with one of these topics is rejected as an unknown command:
+
+- Server job process (channel ``server_command``): ``shutdown``, ``heartbeat``
+  and ``server_state`` are answered with ``INVALID_REQUEST``.
+- Client job process (channel ``client_command``): ``check_status``,
+  ``abort_task`` and ``shutdown`` are answered with ``INVALID_REQUEST``.
+- Client parent process: the ``train.abort_task`` request is answered with an
+  error reply.
+
+The admin commands ``check_status``, ``abort``, ``abort_job`` and ``shutdown``,
+the heartbeat a server job sends to its parent, and the ``EventType.ABORT_TASK``
+event are unchanged.
+
+Constants removed from ``nvflare.apis.fl_constant``:
+
+- ``AdminCommandNames`` loses ``ABORT_TASK``.
+- ``ServerCommandNames`` loses ``AUX_COMMUNICATE``, ``AUX_SEND`` and
+  ``SERVER_STATE``.
+- ``ServerCommandKey`` loses ``COMMAND``, ``FL_CONTEXT``, ``TASK_ID``,
+  ``AUX_REPLY`` and ``COLLECTOR``.
+- ``ReservedTopic`` loses ``ABORT_ASK``.
+- ``RunProcessKey`` loses ``LISTEN_PORT`` and ``CONNECTION``.
+
+Internal APIs under ``nvflare.private`` that subclasses or custom components
+could reach:
+
+- ``ClientExecutor.abort_task``, ``ClientEngineInternalSpec.abort_task`` and
+  ``AdminCommands.register_command`` are removed. A subclass that still defines
+  ``abort_task`` keeps working; nothing calls it.
+- ``nvflare.private.defs`` loses ``TrainingTopic.START``, ``ABORT_TASK``,
+  ``SET_JOB_ID`` and ``ALLOCATE_RESOURCE``, ``RequestHeader.CONTROL_COMMAND``,
+  ``ControlCommandTopic`` and ``ControlCommandName``.
+- ``nvflare.private.fed.server.message_send.send_requests`` loses its ``job_id``
+  argument.
+
 Upgrading from 2.7.2 to 2.8.0
 =============================
 

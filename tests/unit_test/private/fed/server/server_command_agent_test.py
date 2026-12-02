@@ -124,3 +124,32 @@ def test_parent_can_issue_status_command(monkeypatch):
 
     assert reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
     assert reply.payload["result"] == "parent command processed"
+
+
+def test_server_job_handles_only_sent_commands():
+    assert {command.get_command_name() for command in ServerCommands.commands} == {
+        "abort",
+        "get_run_info",
+        "show_stats",
+        "get_errors",
+        "reset_errors",
+        "configure_job_log",
+        "app_command",
+        "handle_dead_job",
+        "get_task",
+        "submit_update",
+    }
+
+    for topic in ("server_state", "shutdown", "heartbeat"):
+        server = SimpleNamespace()
+        engine = MagicMock()
+        engine.server = server
+        engine.new_context.return_value.__enter__.return_value.get_engine.return_value = engine
+        request = CellMessage({MessageHeaderKey.TOPIC: topic, MessageHeaderKey.ORIGIN: "server"}, Shareable())
+        request.set_prop(MessagePropKey.ENDPOINT, SimpleNamespace(name="server"))
+
+        reply = ServerCommandAgent(engine, MagicMock()).execute_command(request)
+
+        assert reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.INVALID_REQUEST, topic
+        engine.new_context.assert_not_called()
+        assert vars(server) == {}, topic

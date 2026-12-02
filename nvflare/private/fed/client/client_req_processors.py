@@ -24,7 +24,6 @@ from .shell_cmd import ShellCommandProcessor
 from .sys_cmd import ConfigureSiteLogProcessor, ReportEnvProcessor, SysInfoProcessor
 from .training_cmds import (  # StartClientMGpuProcessor,; SetRunNumberProcessor,
     AbortAppProcessor,
-    AbortTaskProcessor,
     ClientStatusProcessor,
     ConfigureJobLogProcessor,
     DeleteRunNumberProcessor,
@@ -49,7 +48,6 @@ class ClientRequestProcessors:
         RestartClientProcessor(),
         # StartClientMGpuProcessor(),
         ClientInfoProcessor(),
-        AbortTaskProcessor(),
         # SetRunNumberProcessor(),
         StartJobProcessor(),
         CheckResourceProcessor(),

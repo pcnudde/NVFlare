@@ -20,7 +20,6 @@ from typing import List
 
 from nvflare.apis.fl_constant import FLContextKey, WorkspaceConstants
 from nvflare.apis.workspace import Workspace
-from nvflare.fuel.hci.proto import MetaStatusValue, make_meta
 from nvflare.fuel.sec.admin_audit import record
 from nvflare.fuel.utils.zip_utils import unzip_all_from_bytes
 from nvflare.lighter.tool_consts import NVFLARE_SIG_FILE
@@ -49,21 +48,6 @@ class AbortAppProcessor(RequestProcessor):
         if not result:
             result = "OK"
         return ok_reply(topic=f"reply_{req.topic}", body=result)
-
-
-class AbortTaskProcessor(RequestProcessor):
-    def get_topics(self) -> List[str]:
-        return [TrainingTopic.ABORT_TASK]
-
-    def process(self, req: Message, app_ctx) -> Message:
-        engine = app_ctx
-        if not isinstance(engine, ClientEngineInternalSpec):
-            raise TypeError("engine must be ClientEngineInternalSpec, but got {}".format(type(engine)))
-        job_id = req.get_header(RequestHeader.JOB_ID)
-        result = engine.abort_task(job_id)
-        if not result:
-            result = "OK"
-        return ok_reply(topic=f"reply_{req.topic}", body=result, meta=make_meta(MetaStatusValue.OK, result))
 
 
 class ShutdownClientProcessor(RequestProcessor):

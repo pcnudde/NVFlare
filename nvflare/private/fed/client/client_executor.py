@@ -375,15 +375,6 @@ class ClientExecutor(ABC):
         pass
 
     @abstractmethod
-    def abort_task(self, job_id):
-        """Aborts the client executing task.
-
-        Args:
-            job_id: the job_id
-        """
-        pass
-
-    @abstractmethod
     def get_run_info(self, job_id):
         """Gets the run information.
 
@@ -764,17 +755,6 @@ class JobExecutor(ClientExecutor):
             fl_ctx.remove_prop(FLContextKey.JOB_HANDLE_CALLBACK)
             fl_ctx.set_prop(FLContextKey.ARGS, parent_args, private=True, sticky=False)
 
-    def _get_job_launcher(self, job_meta: dict, fl_ctx: FLContext) -> JobLauncherSpec:
-        engine = fl_ctx.get_engine()
-        fl_ctx.set_prop(FLContextKey.JOB_META, job_meta, private=True, sticky=False)
-        engine.fire_event(EventType.BEFORE_JOB_LAUNCH, fl_ctx)
-
-        job_launcher = fl_ctx.get_prop(FLContextKey.JOB_LAUNCHER)
-        if not (job_launcher and isinstance(job_launcher, list)):
-            raise RuntimeError(f"There's no job launcher can handle this job: {job_meta}.")
-
-        return job_launcher[0]
-
     def notify_job_status(self, job_id, job_status, launch_id=None):
         with self.lock:
             run_process = self.run_processes.get(job_id)
@@ -1083,33 +1063,6 @@ class JobExecutor(ClientExecutor):
                 self.logger.warning(f"job {job_id}: cancellation still running after caller timeout")
             elif cancel.error is not None:
                 self.logger.warning(f"job {job_id}: cancellation failed: {secure_format_exception(cancel.error)}")
-
-    def abort_task(self, job_id):
-        """Aborts the client executing task.
-
-        Args:
-            job_id: the job_id
-        """
-        with self.lock:
-            process = self.run_processes.get(job_id, {})
-            process_status = process.get(RunProcessKey.STATUS, ClientStatus.NOT_STARTED)
-            restart = process.get(_RESTART_KEY)
-            job_handle = process.get(RunProcessKey.JOB_HANDLE)
-        if restart and (restart.attempts or job_handle.poll() not in (None, JobReturnCode.UNKNOWN)):
-            # There is no live task to notify while its CJ is being replaced.
-            self.abort_app(job_id)
-            return
-        if process_status == ClientStatus.STARTED:
-            data = {"command": AdminCommandNames.ABORT_TASK, "data": {}}
-            request = new_cell_message({}, data)
-            self.client.cell.fire_and_forget(
-                targets=self._job_fqcn(job_id),
-                channel=CellChannel.CLIENT_COMMAND,
-                topic=AdminCommandNames.ABORT_TASK,
-                message=request,
-                optional=True,
-            )
-            self.logger.debug("abort_task sent")
 
     def _restart_job(self, job_id, job_handle, return_code, fl_ctx):
         # A replacement cannot reconstruct an intermediate CJ's child-result receipts.

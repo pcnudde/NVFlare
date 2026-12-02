@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from nvflare.fuel.f3.cellnet.core_cell import FQCN
 from nvflare.fuel.f3.cellnet.core_cell import Message as CellMessage
 from nvflare.fuel.f3.cellnet.core_cell import TargetMessage
 from nvflare.private.admin_defs import Message
@@ -35,9 +34,7 @@ class ClientReply(object):
         self.reply = reply
 
 
-def send_requests(
-    cell, command: str, requests: dict, clients, job_id=None, timeout_secs=2.0, optional=False
-) -> [ClientReply]:
+def send_requests(cell, command: str, requests: dict, clients, timeout_secs=2.0, optional=False) -> [ClientReply]:
     """Send requests to clients.
 
     NOTE::
@@ -51,7 +48,6 @@ def send_requests(
         command: the command to be sent
         clients: the clients the command will be sent to
         requests: A dict of requests: {client token: request or list of requests}
-        job_id: id of the job that the command is applied to
         timeout_secs: how long to wait for reply before timeout
         optional: whether the message is optional
 
@@ -73,18 +69,9 @@ def send_requests(
         if not client:
             continue
 
-        if job_id:
-            # target cell is a job cell on client (CJ)
-            fqcn = FQCN.join([client.fqcn, job_id])
-            channel = CellChannel.CLIENT_COMMAND
-            optional = True
-        else:
-            # target cell is CP
-            fqcn = client.fqcn
-            channel = CellChannel.CLIENT_MAIN
-
+        fqcn = client.fqcn
         target_msgs[fqcn] = TargetMessage(
-            target=fqcn, channel=channel, topic=command, message=new_cell_message({}, req)
+            target=fqcn, channel=CellChannel.CLIENT_MAIN, topic=command, message=new_cell_message({}, req)
         )
 
         fqcn_to_client[fqcn] = client
