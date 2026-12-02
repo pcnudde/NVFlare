@@ -17,8 +17,10 @@ import json
 import logging
 import os
 import pkgutil
+import re
 import subprocess
 import sys
+import threading
 import warnings
 from typing import List, Optional, Union
 
@@ -35,6 +37,7 @@ from nvflare.apis.workspace import Workspace
 from nvflare.app_common.decomposers import common_decomposers
 from nvflare.app_common.widgets.component_path_authorizer import ComponentPathAuthorizer
 from nvflare.fuel.common.exit_codes import ProcessExitCode
+from nvflare.fuel.f3.cellnet.cell import Cell
 from nvflare.fuel.f3.stats_pool import CsvRecordHandler, StatsPoolManager
 from nvflare.fuel.sec.audit import AuditService
 from nvflare.fuel.sec.authz import AuthorizationService
@@ -61,6 +64,7 @@ _SIGNED_JOB_WARNINGS_EMITTED = set()
 _DEFAULT_COMPONENT_PATH_AUTHORIZER = ComponentPathAuthorizer()
 _AUTHORIZATION_JOB_META_CACHE = "__authorization_job_meta_cache__"
 _JOB_META_CACHE_MISSING = object()
+_MAJOR_MINOR_VERSION = re.compile(r"^(\d+)\.(\d+)")
 
 
 def _warn_once(logger: logging.Logger, cache_key: str, message: str, *args) -> None:
@@ -572,6 +576,64 @@ def get_return_code(job_handle, job_id, workspace, logger):
     if launcher_return_code == ProcessExitCode.INFRASTRUCTURE_ERROR:
         return launcher_return_code
     return return_code
+
+
+def wait_for_cell_connection(
+    cell: Cell, target_fqcn: str, timeout: float, wake: Optional[threading.Event] = None
+) -> bool:
+    """Waits until the cell is connected to another cell.
+
+    A request that is sent before the connection exists fails at once, so the first request of a process to a
+    cell waits here first. The wait takes the one connected callback of the cell.
+
+    Args:
+        cell: the cell of this process
+        target_fqcn: the cell to be connected to
+        timeout: how long to wait, in seconds
+        wake: set when the connection is made; the caller can set it to end the wait for a reason of its own
+
+    Returns: whether the cell is connected to the target
+    """
+    core_cell = cell.core_cell
+    if wake is None:
+        wake = threading.Event()
+
+    def _on_connected(agent, *args, **kwargs):
+        if agent.get_fqcn() == target_fqcn:
+            wake.set()
+
+    # Registered before the check, so that a connection made between the two still ends the wait.
+    core_cell.set_cell_connected_cb(_on_connected)
+    if core_cell.is_cell_connected(target_fqcn):
+        return True
+    wake.wait(timeout)
+    return core_cell.is_cell_connected(target_fqcn)
+
+
+def job_process_version_error(parent_version: str, child_version: Optional[str]) -> Optional[str]:
+    """Tells whether a job process runs a version that its parent process can work with.
+
+    The versions are compatible when their leading ``major.minor`` are equal; versions that have no such
+    lead must be equal as a whole.
+
+    Args:
+        parent_version: the version of the parent process
+        child_version: the version that the job process stated, None when it stated none
+
+    Returns: None when the versions are compatible, else the text of the rejection
+    """
+    if child_version is None:
+        return f"job process did not state its version; parent version is {parent_version}; rebuild the job image"
+
+    parent = _MAJOR_MINOR_VERSION.match(parent_version)
+    child = _MAJOR_MINOR_VERSION.match(child_version)
+    if parent and child:
+        compatible = parent.groups() == child.groups()
+    else:
+        compatible = parent_version == child_version
+    if compatible:
+        return None
+    return f"job process version {child_version} does not match parent version {parent_version}; rebuild the job image"
 
 
 def get_simulator_app_root(simulator_root, site_name):

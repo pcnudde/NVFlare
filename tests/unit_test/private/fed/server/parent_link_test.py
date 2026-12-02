@@ -14,18 +14,25 @@
 
 """What a server job process asks of its parent, and what it does with the answers."""
 
+import threading
+from types import SimpleNamespace
+
 import pytest
 
+import nvflare
 from nvflare.apis.fl_constant import ServerCommandKey, ServerCommandNames
 from nvflare.fuel.f3.cellnet.defs import ReturnCode
 from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.f3.cellnet.utils import make_reply
 from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, JobProcessReplyKey
+from nvflare.private.fed.server import parent_link
 from nvflare.private.fed.server.parent_link import ParentLink
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
+from tests.timing_utils import WAIT_TIMEOUT, ManualClock, ThreadGroup
 
 JOB_ID = "job-1"
 ROSTER = {"version": 8, "sites": {"site-1": {"state": "lost"}}}
+PARTICIPANTS = {ServerCommandKey.JOB_ID: JOB_ID, ServerCommandKey.CLIENTS: {"token-1": "site-1"}}
 
 
 def _stop(code, detail=None):
@@ -33,20 +40,69 @@ def _stop(code, detail=None):
 
 
 class _Parent:
-    """The parent's end of the job cell: notes each request and gives it the reply the test scripted."""
+    """The parent's end of the job cell: notes each request and gives it the reply the test scripted.
+
+    The cell is connected to the parent unless the test says otherwise; ``connect`` then makes the connection.
+    """
 
     def __init__(self):
         self.requests = []
         self.reply = make_reply(ReturnCode.OK, "", None)
+        self.script = []
+        self.on_request = None
+        self.core_cell = self
+        self.connected = True
+        self.connected_at_request = []
+        self.connection_checked = threading.Event()
+        self.on_connection_check = None
+        self._connected_cb = None
 
     def send_request(self, **request):
         self.requests.append(request)
-        if isinstance(self.reply, Exception):
-            raise self.reply
-        return self.reply
+        self.connected_at_request.append(self.connected)
+        if self.on_request is not None:
+            self.on_request()
+        reply = self.script.pop(0) if self.script else self.reply
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
-    def answer(self, payload, return_code=ReturnCode.OK):
-        self.reply = make_reply(return_code, "", payload)
+    def answer(self, payload, return_code=ReturnCode.OK, error=""):
+        self.reply = make_reply(return_code, error, payload)
+
+    def set_cell_connected_cb(self, cb, *args, **kwargs):
+        self._connected_cb = cb
+
+    def is_cell_connected(self, target_fqcn):
+        assert target_fqcn == FQCN.ROOT_SERVER
+        connected = self.connected
+        if self.on_connection_check is not None:
+            hook, self.on_connection_check = self.on_connection_check, None
+            hook()
+        self.connection_checked.set()
+        return connected
+
+    def connect(self):
+        self.connected = True
+        if self._connected_cb is not None:
+            self._connected_cb(SimpleNamespace(get_fqcn=lambda: FQCN.ROOT_SERVER))
+
+    set = connect  # lets a ThreadGroup end a connection wait that a failed test left behind
+
+
+class _EndCause(ProcessEndCause):
+    """The end cause of the process; a wait for it is noted and handed to the test instead of being spent."""
+
+    def __init__(self):
+        super().__init__()
+        self.waits = []
+        self.on_wait = None
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if self.on_wait is not None:
+            self.on_wait(timeout)
+        return self.is_set()
 
 
 class _JobProcess:
@@ -54,7 +110,7 @@ class _JobProcess:
 
     def __init__(self):
         self.parent = _Parent()
-        self.end_cause = ProcessEndCause()
+        self.end_cause = _EndCause()
         self.stops = []
         self.link = ParentLink(self.parent, JOB_ID, self.end_cause, self._stop_run)
 
@@ -210,3 +266,213 @@ def test_parent_loss_stops_the_run_and_marks_the_owner_gone(run_already_ended, p
     assert process.stops == [lost]
     assert process.cause() == ((EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE, "") if run_already_ended else lost)
     assert process.parent.requests == []
+
+
+def _unanswered(return_code=ReturnCode.TIMEOUT):
+    return make_reply(return_code, "", None)
+
+
+def test_hello_carries_version_and_rejection_is_fatal(process):
+    process.parent.answer(PARTICIPANTS)
+
+    assert process.link.hello() == PARTICIPANTS
+
+    (request,) = process.parent.requests
+    message = request.pop("request")
+    assert request == {
+        "target": FQCN.ROOT_SERVER,
+        "channel": CellChannel.SERVER_PARENT_LISTENER,
+        "topic": ServerCommandNames.GET_CLIENTS,
+        "timeout": ParentLink.HELLO_TIMEOUT_MIN,
+        "optional": True,
+    }
+    assert message.headers == {
+        CellMessageHeaderKeys.JOB_ID: JOB_ID,
+        CellMessageHeaderKeys.NVFLARE_VERSION: nvflare.__version__,
+    }
+    assert message.payload == {}
+    assert process.end_cause.waits == [], "an answered hello must not wait"
+
+    rejection = "job process version 2.9.0 does not match parent version 2.10.0; rebuild the job image"
+    process.parent.answer(None, return_code=ReturnCode.INVALID_REQUEST, error=rejection)
+
+    with pytest.raises(RuntimeError, match=rejection):
+        process.link.hello()
+
+    assert len(process.parent.requests) == 2, "a rejected hello must not be repeated"
+    assert process.stops == []
+
+
+def test_hello_waits_for_parent_connection(process):
+    parent = process.parent
+    parent.connected = False
+    parent.answer(PARTICIPANTS)
+    answers = []
+
+    with ThreadGroup(parent) as threads:
+        hello = threads.start(lambda: answers.append(process.link.hello()))
+        assert parent.connection_checked.wait(WAIT_TIMEOUT), "the hello did not look for the parent connection"
+        parent.connect()
+        hello.join(WAIT_TIMEOUT)
+        assert not hello.is_alive(), "the hello did not go on when the parent connection was made"
+
+    assert answers == [PARTICIPANTS]
+    assert parent.connected_at_request == [True], "the hello must be sent once, after the connection was made"
+    assert process.end_cause.waits == []
+
+
+def test_hello_budget_covers_connection_wait(process, monkeypatch):
+    clock = ManualClock()
+    monkeypatch.setattr(parent_link, "time", clock)
+    parent = process.parent
+    parent.connected = False
+    parent.reply = _unanswered()
+
+    def connect_late():
+        clock.advance(ParentLink.HELLO_BUDGET - 2.0)
+        parent.connect()
+
+    parent.on_connection_check = connect_late
+    parent.on_request = lambda: clock.advance(parent.requests[-1]["timeout"])
+    process.end_cause.on_wait = clock.advance
+
+    with pytest.raises(RuntimeError, match=f"job {JOB_ID}"):
+        process.link.hello()
+
+    spent = sum(request["timeout"] for request in parent.requests) + sum(process.end_cause.waits)
+    assert spent == pytest.approx(2.0), "the attempts must get what the connection wait left of the budget"
+    assert not process.end_cause.is_set()
+
+
+def test_hello_without_parent_connection_fails_after_the_budget(process, monkeypatch):
+    monkeypatch.setattr(ParentLink, "HELLO_BUDGET", 0.0)
+    process.parent.connected = False
+
+    with pytest.raises(RuntimeError, match="not connected to the parent"):
+        process.link.hello()
+
+    assert process.parent.requests == []
+    assert not process.end_cause.is_set()
+
+
+def test_hello_ends_when_cause_is_set_during_connection_wait(process):
+    parent = process.parent
+    parent.connected = False
+    parent.answer(PARTICIPANTS)
+    answers = []
+
+    with ThreadGroup(parent) as threads:
+        hello = threads.start(lambda: answers.append(process.link.hello()))
+        assert parent.connection_checked.wait(WAIT_TIMEOUT), "the hello did not look for the parent connection"
+        process.link.parent_lost()
+        hello.join(WAIT_TIMEOUT)
+        assert not hello.is_alive(), "the end cause did not end the wait for the parent connection"
+
+    assert answers == [None]
+    assert parent.requests == []
+    assert process.end_cause.reason == EndReason.PARENT_LOST
+
+
+def test_hello_asks_again_until_the_parent_answers_with_participants(process):
+    parent = process.parent
+    not_registered_yet = {ServerCommandKey.JOB_ID: JOB_ID, ServerCommandKey.CLIENTS: None}
+    parent.script = [
+        _unanswered(ReturnCode.TIMEOUT),
+        _unanswered(ReturnCode.SERVICE_UNAVAILABLE),
+        RuntimeError("the cell is closed"),
+        make_reply(ReturnCode.OK, "", not_registered_yet),
+        make_reply(ReturnCode.OK, "", None),
+        make_reply(ReturnCode.OK, "", PARTICIPANTS),
+    ]
+
+    assert process.link.hello() == PARTICIPANTS
+
+    assert len(parent.requests) == 6
+    assert process.end_cause.waits == pytest.approx([0.1, 0.2, 0.4, 0.8, 1.0])
+    assert process.stops == []
+
+
+def test_hello_that_the_parent_lost_is_asked_again_soon(process, monkeypatch):
+    clock = ManualClock()
+    monkeypatch.setattr(parent_link, "time", clock)
+    parent = process.parent
+    parent.script = [_unanswered()]
+    parent.answer(PARTICIPANTS)
+
+    def no_answer_until_the_timeout():
+        if len(parent.requests) == 1:
+            clock.advance(parent.requests[-1]["timeout"])
+
+    parent.on_request = no_answer_until_the_timeout
+    process.end_cause.on_wait = clock.advance
+    start = clock.monotonic()
+
+    assert process.link.hello() == PARTICIPANTS
+
+    assert len(parent.requests) == 2
+    lost = clock.monotonic() - start
+    assert lost == pytest.approx(ParentLink.HELLO_TIMEOUT_MIN + ParentLink.HELLO_RETRY_MIN)
+    assert lost < 1.0, "a hello that the parent lost must not hold up the start of the job"
+    assert parent.requests[1]["timeout"] > parent.requests[0]["timeout"], "a slow parent must get more time to answer"
+
+
+def test_hello_attempts_and_pauses_share_the_budget(process, monkeypatch):
+    clock = ManualClock()
+    monkeypatch.setattr(parent_link, "time", clock)
+    parent = process.parent
+    parent.reply = _unanswered()
+    parent.on_request = lambda: clock.advance(parent.requests[-1]["timeout"])
+    process.end_cause.on_wait = clock.advance
+
+    with pytest.raises(RuntimeError, match=r"within 30.0 seconds \(8 attempts\)"):
+        process.link.hello()
+
+    timeouts = [request["timeout"] for request in parent.requests]
+    assert timeouts == pytest.approx([0.5, 1.0, 2.0, 4.0, 5.0, 5.0, 5.0, 3.0])
+    assert process.end_cause.waits == pytest.approx([0.1, 0.2, 0.4, 0.8, 1.0, 1.0, 1.0])
+
+
+def test_hello_ends_when_cause_is_set_between_attempts(process):
+    process.parent.reply = _unanswered()
+    process.end_cause.on_wait = lambda _: process.link.parent_lost()
+
+    assert process.link.hello() is None
+
+    assert len(process.parent.requests) == 1
+    assert process.end_cause.reason == EndReason.PARENT_LOST
+
+
+def test_hello_is_not_sent_when_the_process_already_has_an_end_cause(process):
+    process.parent.answer(PARTICIPANTS)
+    process.end_cause.set(EndOutcome.ABORTED, EndReason.STOP_REQUESTED, "aborted by admin")
+
+    assert process.link.hello() is None
+
+    assert process.parent.requests == []
+
+
+@pytest.mark.parametrize(
+    "directive, expected_stop, owner_gone",
+    [
+        pytest.param(
+            _stop(EndReason.STOP_REQUESTED, "aborted while starting"),
+            (EndOutcome.ABORTED, EndReason.STOP_REQUESTED, "aborted while starting"),
+            False,
+            id="stop_requested",
+        ),
+        pytest.param(
+            _stop(EndReason.NOT_TRACKED, "no such job"),
+            (EndOutcome.ABORTED, EndReason.NOT_TRACKED, "no such job"),
+            True,
+            id="not_tracked",
+        ),
+    ],
+)
+def test_stop_directive_at_hello_means_no_run(directive, expected_stop, owner_gone, process):
+    process.parent.answer({**PARTICIPANTS, **directive})
+
+    assert process.link.hello() is None
+
+    assert process.cause() == expected_stop
+    assert process.link.owner_gone.is_set() is owner_gone
+    assert len(process.parent.requests) == 1

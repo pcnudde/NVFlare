@@ -100,9 +100,6 @@ class MockServerEngine(ServerEngineSpec):
     def get_clients(self):
         return [Client(name=x, token="") for x in self.clients]
 
-    def sync_clients_from_main_process(self):
-        pass
-
     def validate_targets(self, client_names: list[str]):
         pass
 

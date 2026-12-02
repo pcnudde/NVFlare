@@ -34,9 +34,6 @@ from ..utils.identity_utils import IdentityAsserter
 
 
 class SimulatorServerEngine(ServerEngine):
-    def sync_clients_from_main_process(self):
-        pass
-
     def update_job_run_status(self):
         pass
 

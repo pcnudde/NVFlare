@@ -19,8 +19,10 @@ process whose parent is gone, or does not own it any more, stops its run.
 """
 
 import threading
+import time
 from typing import Callable, Optional
 
+import nvflare
 from nvflare.apis.fl_constant import ServerCommandKey, ServerCommandNames
 from nvflare.fuel.f3.cellnet.cell import Cell
 from nvflare.fuel.f3.cellnet.core_cell import Message
@@ -29,6 +31,7 @@ from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.utils.log_utils import get_obj_logger
 from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, JobProcessReplyKey, new_cell_message
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
+from nvflare.private.fed.utils.fed_utils import wait_for_cell_connection
 from nvflare.security.logging import secure_format_exception, secure_log_traceback
 
 
@@ -36,9 +39,17 @@ class ParentLink:
     """The requests of a server job process to its parent process.
 
     ``parent_lost`` is called by the thread that watches the parent process; everything else runs on the main
-    thread. No method raises: a request that fails counts as one that got no answer.
+    thread. Only ``hello`` raises: any other request that fails counts as one that got no answer.
     """
 
+    # The hello has one budget for the wait for the connection to the parent and for all its attempts.
+    HELLO_BUDGET = 30.0
+    # The parent can lose a hello that reaches it before it has finished setting up the connection. The time
+    # allowed for an answer therefore starts short and doubles with every attempt, so that a lost hello is cheap.
+    HELLO_TIMEOUT_MIN = 0.5
+    HELLO_TIMEOUT = 5.0
+    HELLO_RETRY_MIN = 0.1
+    HELLO_RETRY_MAX = 1.0
     PROBE_TIMEOUT = 2.0
 
     def __init__(self, cell: Cell, job_id: str, end_cause: ProcessEndCause, stop_run: Callable[[str, str, str], bool]):
@@ -63,6 +74,58 @@ class ParentLink:
         # probe, and the receiver of a roster that the parent sends back. The receiver must not block.
         self.roster_version: Optional[Callable[[], int]] = None
         self.on_roster: Optional[Callable[[dict], bool]] = None
+
+    def hello(self) -> Optional[dict]:
+        """Tells the parent the version of this job process and asks it for the participants of the job.
+
+        It is the first request of the process: it is sent once the cell is connected to the parent, and
+        repeated until the parent answers it. The wait ends as soon as the process has an end cause.
+
+        Returns: the answer of the parent, with the participants of the job; None when the process has an end
+            cause, from a stop in the answer or from anywhere else: there must be no run
+
+        Raises:
+            RuntimeError: the parent rejected this job process, or it did not answer within the budget
+        """
+        deadline = time.monotonic() + self.HELLO_BUDGET
+        wake = threading.Event()
+        self._end_cause.add_listener(wake.set)
+        connected = wait_for_cell_connection(self._cell, FQCN.ROOT_SERVER, self.HELLO_BUDGET, wake)
+        if not connected and not self._end_cause.is_set():
+            raise RuntimeError(f"job {self._job_id} is not connected to the parent after {self.HELLO_BUDGET} seconds")
+
+        headers = {CellMessageHeaderKeys.NVFLARE_VERSION: nvflare.__version__}
+        attempts = 0
+        timeout = self.HELLO_TIMEOUT_MIN
+        delay = self.HELLO_RETRY_MIN
+        while not self._end_cause.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"cannot get the participants of job {self._job_id} from the parent "
+                    f"within {self.HELLO_BUDGET} seconds ({attempts} attempts)"
+                )
+
+            attempts += 1
+            reply = self._request(ServerCommandNames.GET_CLIENTS, min(timeout, remaining), headers)
+            if reply is not None and reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.INVALID_REQUEST:
+                error = reply.get_header(MessageHeaderKey.ERROR)
+                raise RuntimeError(error or f"the parent rejected the job process of job {self._job_id}")
+            if self._answered(reply):
+                payload = reply.payload
+                if self._apply_directive(payload):
+                    return None
+                # A parent that has not registered the launch of this job process yet answers without participants.
+                if isinstance(payload, dict) and payload.get(ServerCommandKey.CLIENTS) is not None:
+                    self._logger.info(f"the parent answered the hello of job {self._job_id} at attempt {attempts}")
+                    return payload
+
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                self._end_cause.wait(min(delay, remaining))
+                delay = min(delay * 2, self.HELLO_RETRY_MAX)
+            timeout = min(timeout * 2, self.HELLO_TIMEOUT)
+        return None
 
     def probe(self) -> None:
         """Asks the parent whether it still owns this job process and wants the run to go on.

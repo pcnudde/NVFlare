@@ -823,50 +823,20 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
         if self.run_manager and self.run_manager.object_streamer:
             self.run_manager.object_streamer.shutdown()
 
-    def sync_clients_from_main_process(self):
-        # repeatedly ask the parent process to get participating clients until we receive the result
-        # or timed out after 30 secs (already tried 30 times).
-        start = time.time()
-        max_wait = 30.0
-        job_id = self.args.job_id
-        while True:
-            clients = self._retrieve_clients_data(job_id)
-            if clients:
-                self.client_manager.set_clients(clients)
-                self.logger.debug(f"received participating clients {clients}")
-                return
+    def set_job_participants(self, reply: dict) -> None:
+        """Takes the participants of the job from the answer of the parent process to the hello of this job process.
 
-            if time.time() - start >= max_wait:
-                self.logger.critical(f"Cannot get participating clients for job {job_id} after {max_wait} seconds")
-                raise RuntimeError(f"Exiting job process: Cannot get participating clients for job {job_id}")
+        Args:
+            reply: the payload of the answer
 
-            self.logger.debug("didn't receive clients info - retry in 1 second")
-            time.sleep(1.0)
+        Raises:
+            Exception: the payload is malformed
+        """
+        self.client_manager.set_clients(reply[ServerCommandKey.CLIENTS])
 
     def get_participating_clients(self):
         # called from server's job cell
         return self.client_manager.clients
-
-    def _retrieve_clients_data(self, job_id):
-        request = new_cell_message({CellMessageHeaderKeys.JOB_ID: job_id}, {})
-        return_data = self.server.cell.send_request(
-            target=FQCN.ROOT_SERVER,
-            channel=CellChannel.SERVER_PARENT_LISTENER,
-            topic=ServerCommandNames.GET_CLIENTS,
-            request=request,
-            timeout=5.0,
-            optional=True,
-        )
-        rc = return_data.get_header(MessageHeaderKey.RETURN_CODE, CellMsgReturnCode.OK)
-        if rc != CellMsgReturnCode.OK:
-            self.logger.debug(f"cannot retrieve clients from parent: {rc}")
-            return None
-
-        data = return_data.payload
-        clients = data.get(ServerCommandKey.CLIENTS, None)
-        if clients is None:
-            self.logger.debug(f"parent failed to return clients info for job {job_id}")
-        return clients
 
     def update_job_run_status(self):
         with self.new_context() as fl_ctx:

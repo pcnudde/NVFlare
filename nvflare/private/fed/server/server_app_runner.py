@@ -76,7 +76,15 @@ class ServerAppRunner(Runner):
 
             if not isinstance(self.server.engine, ServerEngine):
                 raise TypeError(f"server.engine must be ServerEngine. Got type:{type(self.server.engine).__name__}")
-            self.sync_up_parents_process(args)
+
+            # Only a job process that has a parent process asks it for the participants of the job.
+            link = self.server.parent_link
+            if link is not None:
+                participants = link.hello()
+                if participants is None:
+                    logger.info(f"job {job_id} has an end cause before its run: the run is not started")
+                    return
+                self.server.engine.set_job_participants(participants)
 
             self.server.start_run(job_id, app_root, conf, args)
         except Exception as e:
@@ -89,9 +97,6 @@ class ServerAppRunner(Runner):
             self.server.status = ServerStatus.STOPPED
             self.server.engine.engine_info.status = MachineStatus.STOPPED
             self.server.stop_training()
-
-    def sync_up_parents_process(self, args):
-        self.server.engine.sync_clients_from_main_process()
 
     def update_job_run_status(self):
         self.server.engine.update_job_run_status()

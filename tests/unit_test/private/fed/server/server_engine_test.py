@@ -44,6 +44,7 @@ from nvflare.private.admin_defs import ReturnCode as AdminReturnCode
 from nvflare.private.aux_runner import AuxMsgTarget
 from nvflare.private.defs import CellChannel
 from nvflare.private.fed.app.server.runner_process import parse_arguments as parse_server_job_arguments
+from nvflare.private.fed.server.client_manager import ClientManager
 from nvflare.private.fed.server.job_runner import JobRunner
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.server.server_engine import ServerEngine
@@ -746,20 +747,20 @@ def test_send_child_command_supports_fire_and_forget_and_request_reply():
     assert engine.send_command_to_child_runner_process("job-1", "command", {}) is None
 
 
-def test_retrieve_clients_data_validates_parent_response():
+def test_set_job_participants_takes_the_clients_of_the_hello_reply():
     engine = _basic_engine()
-    engine.server.cell.send_request.return_value = MagicMock(
-        payload={ServerCommandKey.CLIENTS: ["site-1"]},
-        get_header=MagicMock(return_value=CellReturnCode.OK),
-    )
+    engine.client_manager = ClientManager()
+    clients = {"token-1": Client("site-1", "token-1"), "token-2": Client("site-2", "token-2")}
 
-    assert engine._retrieve_clients_data("job-1") == ["site-1"]
-    call = engine.server.cell.send_request.call_args.kwargs
-    assert call["target"] == "server"
-    assert call["optional"] is True
+    engine.set_job_participants({ServerCommandKey.JOB_ID: "job-1", ServerCommandKey.CLIENTS: clients})
 
-    engine.server.cell.send_request.return_value.get_header.return_value = CellReturnCode.TIMEOUT
-    assert engine._retrieve_clients_data("job-1") is None
+    assert engine.get_participating_clients() == clients
+    assert engine.get_client_from_name("site-2") is clients["token-2"]
+    engine.server.cell.send_request.assert_not_called()
+
+    with pytest.raises(KeyError):
+        engine.set_job_participants({ServerCommandKey.JOB_ID: "job-1"})
+    assert engine.get_participating_clients() == clients
 
 
 def test_dispatch_returns_not_ready_or_delegates():

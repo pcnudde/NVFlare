@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+import threading
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -31,7 +32,9 @@ from nvflare.private.fed.utils.fed_utils import (
     create_job_processing_context_properties,
     custom_fobs_initialize,
     extract_participants,
+    job_process_version_error,
     security_init_for_job,
+    wait_for_cell_connection,
 )
 from nvflare.private.fed.utils.job_cert_utils import JobCertError
 
@@ -180,3 +183,118 @@ def test_check_secure_content_can_skip_site_private_key(monkeypatch):
 
     assert fed_utils._check_secure_content("client") == ["client.key"]
     assert fed_utils._check_secure_content("client", check_private_key=False) == []
+
+
+class _Cell:
+    """A cell whose connections are made by the test; it notes the order in which it is used."""
+
+    def __init__(self, connected_cells=()):
+        self.core_cell = self
+        self.connected_cells = set(connected_cells)
+        self.calls = []
+        self.on_check = None
+        self._connected_cb = None
+
+    def set_cell_connected_cb(self, cb, *args, **kwargs):
+        self.calls.append("register")
+        self._connected_cb = cb
+
+    def is_cell_connected(self, target_fqcn):
+        self.calls.append("check")
+        connected = target_fqcn in self.connected_cells
+        if self.on_check is not None:
+            hook, self.on_check = self.on_check, None
+            hook()
+        return connected
+
+    def connect(self, fqcn):
+        self.connected_cells.add(fqcn)
+        if self._connected_cb is not None:
+            self._connected_cb(SimpleNamespace(get_fqcn=lambda: fqcn))
+
+
+class _Wake(threading.Event):
+    """The event that ends the connection wait; a wait for it is noted instead of being spent."""
+
+    def __init__(self):
+        super().__init__()
+        self.waits = []
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        return self.is_set()
+
+
+def test_wait_for_cell_connection_returns_at_once_when_connected():
+    cell, wake = _Cell(connected_cells=["server"]), _Wake()
+
+    assert wait_for_cell_connection(cell, "server", 30.0, wake) is True
+
+    assert cell.calls == ["register", "check"], "the callback must be registered before the connection is checked"
+    assert wake.waits == []
+    assert wait_for_cell_connection(_Cell(connected_cells=["server"]), "server", 30.0) is True
+
+
+def test_wait_for_cell_connection_sees_a_connection_made_right_after_the_check():
+    cell, wake = _Cell(), _Wake()
+    cell.on_check = lambda: cell.connect("server")
+
+    assert wait_for_cell_connection(cell, "server", 30.0, wake) is True
+
+    assert wake.is_set(), "a connection made between the check and the wait must end the wait"
+    assert wake.waits == [30.0]
+
+
+def test_wait_for_cell_connection_ignores_other_cells_and_times_out():
+    cell, wake = _Cell(), _Wake()
+    cell.on_check = lambda: cell.connect("site-1")
+
+    assert wait_for_cell_connection(cell, "server", 30.0, wake) is False
+
+    assert not wake.is_set(), "the connection of another cell ended the wait"
+    assert wake.waits == [30.0]
+    assert cell.calls == ["register", "check", "check"]
+
+
+def test_wait_for_cell_connection_waits_on_the_event_of_the_caller():
+    cell, wake = _Cell(), _Wake()
+    cell.on_check = wake.set
+
+    assert wait_for_cell_connection(cell, "server", 30.0, wake) is False
+
+    assert wake.waits == [30.0], "the caller cannot end a wait that is not on its event"
+    assert cell.calls == ["register", "check", "check"]
+
+
+@pytest.mark.parametrize(
+    "parent_version, child_version, compatible",
+    [
+        ("2.10.0", "2.10.0", True),
+        ("2.10.0", "2.10.1rc3", True),
+        ("2.10.0", "2.10.0+12.gabc1234", True),
+        ("2.10.0", "2.9.5", False),
+        ("2.10.0", "3.10.0", False),
+        ("2.10.0", "2.100.0", False),
+        ("2.10.0", "2", False),
+        ("0+untagged.1.gabc1234", "0+untagged.1.gabc1234", True),
+        ("0+untagged.1.gabc1234", "0+untagged.2.gdef5678", False),
+        ("2.10.0", "", False),
+    ],
+)
+def test_job_process_version_error(parent_version, child_version, compatible):
+    error = job_process_version_error(parent_version, child_version)
+
+    if compatible:
+        assert error is None
+    else:
+        assert error == (
+            f"job process version {child_version} does not match parent version {parent_version}; "
+            "rebuild the job image"
+        )
+
+
+def test_job_process_version_error_when_the_job_process_states_no_version():
+    error = job_process_version_error("2.10.0", None)
+
+    assert "did not state its version" in error
+    assert "2.10.0" in error

@@ -35,15 +35,6 @@ class ServerEngineSpec(EngineSpec, ABC):
         pass
 
     @abstractmethod
-    def sync_clients_from_main_process(self):
-        """To fetch the participating clients from the main parent process
-
-        Returns: clients
-
-        """
-        pass
-
-    @abstractmethod
     def update_job_run_status(self):
         """To update the job run status to parent process."""
         pass
