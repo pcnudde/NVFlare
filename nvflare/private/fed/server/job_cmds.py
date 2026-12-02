@@ -47,6 +47,7 @@ from nvflare.apis.job_def import (
     SubmitRecordKey,
     SubmitRecordState,
     get_job_meta_study,
+    is_terminal_job_status,
     is_valid_job_id,
 )
 from nvflare.apis.job_def_manager_spec import JobDefManagerSpec, RunStatus
@@ -202,13 +203,6 @@ def _create_get_job_resources_cmd_parser():
     parser.add_argument("job_id", help="Job ID")
     parser.add_argument("--site", help="Include one accepted participant report")
     return parser
-
-
-def _is_terminal_resource_job(status: str) -> bool:
-    return isinstance(status, str) and (
-        status.startswith("FINISHED:")
-        or status in {"FINISHED_OK", "FINISHED_EXCEPTION", "ABORTED", "ABANDONED", "FAILED"}
-    )
 
 
 def _normalize_job_status(status) -> str:
@@ -720,7 +714,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
             return
         job = conn.get_prop(self.JOB)
         status = _resource_job_status(job.meta.get(JobMetaKey.STATUS.value) if job else None)
-        if not _is_terminal_resource_job(status):
+        if not is_terminal_job_status(status):
             conn.append_error(f"job {job_id} is not finalized", meta=make_meta(MetaStatusValue.JOB_RUNNING, job_id))
             return
         engine = conn.app_ctx
@@ -799,7 +793,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                         "job_status": status,
                         "resource_data": "nonterminal",
                     }
-                    if _is_terminal_resource_job(status):
+                    if is_terminal_job_status(status):
                         try:
                             with self._staged_resource_reader(
                                 job_def_manager, job_id, fl_ctx, outputs_stored
@@ -1435,7 +1429,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                     conn.append_string(message)
                     conn.append_success("", meta=make_meta(MetaStatusValue.OK, message))
                     return
-                if not (job_status or "").startswith("FINISHED:"):
+                if not is_terminal_job_status(job_status):
                     error = job_runner.stop_run(job_id, fl_ctx)
                     if not error:
                         audit_action, audit_reason = "job.abort.requested", "abort_requested"
@@ -1448,7 +1442,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                     if job_status == RunStatus.RUNNING:
                         job = engine.job_def_manager.get_job(job_id, fl_ctx)
                         job_status = job.meta.get(JobMetaKey.STATUS) if job else None
-                    if not (job_status or "").startswith("FINISHED:"):
+                    if not is_terminal_job_status(job_status):
                         audit_action, audit_reason = "job.abort.error", "abort_request_failed"
                         conn.append_error(error, meta=make_meta(MetaStatusValue.INTERNAL_ERROR, error))
                         return
@@ -2112,7 +2106,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                     return
                 prepare(lambda: update_context(job_id=job_id, scope_name=job.meta.get(JobMetaKey.SCOPE, "")))
                 job_status = job.meta.get(JobMetaKey.STATUS)
-                if not job_status or not job_status.startswith("FINISHED:"):
+                if not is_terminal_job_status(job_status):
                     reject("download.setup.rejected", reason="job_not_finished")
                     conn.append_error(
                         f"job {job_id} is not done",

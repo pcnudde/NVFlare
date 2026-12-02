@@ -12,7 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from nvflare.apis.job_def import DEFAULT_STUDY, get_job_meta_study, is_valid_job_id
+import pytest
+
+from nvflare.apis.job_def import DEFAULT_STUDY, RunStatus, get_job_meta_study, is_terminal_job_status, is_valid_job_id
+
+_ACTIVE_STATUSES = [RunStatus.SUBMITTED, RunStatus.DISPATCHED, RunStatus.RUNNING]
+_FINISHED_STATUSES = [
+    RunStatus.FINISHED_COMPLETED,
+    RunStatus.FINISHED_ABORTED,
+    RunStatus.FINISHED_EXECUTION_EXCEPTION,
+    RunStatus.FINISHED_ABNORMAL,
+    RunStatus.FINISHED_CANT_SCHEDULE,
+    RunStatus.FAILED_TO_RUN,
+    RunStatus.ABANDONED,
+]
+_LEGACY_TERMINAL_STATUSES = ["FINISHED_OK", "FINISHED_EXCEPTION", "ABORTED", "ABANDONED", "FAILED"]
+_NOT_A_STATUS = ["UNKNOWN", "", None, 0, b"FINISHED:COMPLETED", ["FINISHED:COMPLETED"]]
 
 
 class TestJobDef:
@@ -25,3 +40,20 @@ class TestJobDef:
 
     def test_get_job_meta_study_defaults_legacy_jobs(self):
         assert get_job_meta_study({}) == DEFAULT_STUDY
+
+
+def test_every_run_status_is_classified():
+    assert set(_ACTIVE_STATUSES) | set(_FINISHED_STATUSES) == set(RunStatus)
+
+
+@pytest.mark.parametrize(
+    "status,terminal",
+    [(s, False) for s in _ACTIVE_STATUSES]
+    + [(s.value, False) for s in _ACTIVE_STATUSES]
+    + [(s, True) for s in _FINISHED_STATUSES]
+    + [(s.value, True) for s in _FINISHED_STATUSES]
+    + [(s, True) for s in _LEGACY_TERMINAL_STATUSES]
+    + [(s, False) for s in _NOT_A_STATUS],
+)
+def test_is_terminal_job_status(status, terminal):
+    assert is_terminal_job_status(status) is terminal

@@ -973,6 +973,7 @@ def cmd_job_clone(cmd_args):
 
 
 def cmd_job_download(cmd_args):
+    from nvflare.apis.job_def import is_terminal_job_status
     from nvflare.fuel.flare_api.api_spec import AuthenticationError, JobNotDone, JobNotFound, NoConnection
     from nvflare.tool.cli_output import is_json_mode, output_error, output_ok, print_human
     from nvflare.tool.cli_schema import handle_schema_flag
@@ -1010,7 +1011,7 @@ def cmd_job_download(cmd_args):
         with _job_session_for_args(cmd_args, study=study) as sess:
             meta = sess.get_job_meta(cmd_args.job_id)
             status = meta.get("status") if isinstance(meta, dict) else None
-            if status and not _is_terminal_job_status(status):
+            if status and not is_terminal_job_status(status):
                 output_error(
                     "JOB_NOT_DONE",
                     exit_code=4,
@@ -1255,19 +1256,6 @@ def define_delete_job_parser(job_subparser):
     p.add_argument("--schema", action="store_true", help="print command schema as JSON and exit")
     job_sub_cmd_parser[CMD_JOB_DELETE] = p
     job_sub_cmd_handlers[CMD_JOB_DELETE] = cmd_job_delete
-
-
-_TERMINAL_JOB_STATES = {
-    "FINISHED_OK",
-    "FINISHED_EXCEPTION",
-    "ABORTED",
-    "ABANDONED",
-    "FAILED",
-}
-
-
-def _is_terminal_job_status(status: str) -> bool:
-    return isinstance(status, str) and (status.startswith("FINISHED:") or status in _TERMINAL_JOB_STATES)
 
 
 def cmd_job_stats(cmd_args):
@@ -2032,7 +2020,7 @@ def _build_monitor_status_callback(
     quiet_mode: bool = False,
 ):
     def _status_cb(sess, job_id, job_meta, state):
-        from nvflare.apis.job_def import JobMetaKey
+        from nvflare.apis.job_def import JobMetaKey, is_terminal_job_status
 
         state["last_meta"] = job_meta
         status = job_meta.get("status", "UNKNOWN") if job_meta else "UNKNOWN"
@@ -2052,7 +2040,7 @@ def _build_monitor_status_callback(
                 state["last_emit_ts"] = now
             else:
                 _emit_monitor_progress(job_id, job_meta, state, now, start, start_ts_holder["value"])
-        return not _is_terminal_job_status(status)
+        return not is_terminal_job_status(status)
 
     return _status_cb
 
@@ -2401,6 +2389,7 @@ def cmd_job_wait(cmd_args):
 
 
 def cmd_job_log(cmd_args):
+    from nvflare.apis.job_def import is_terminal_job_status
     from nvflare.fuel.flare_api.api_spec import (
         AuthenticationError,
         AuthorizationError,
@@ -2447,7 +2436,7 @@ def cmd_job_log(cmd_args):
         with _job_session_for_args(cmd_args, study=study) as sess:
             meta = sess.get_job_meta(cmd_args.job_id)
             job_status = meta.get("status", "UNKNOWN") if meta else "UNKNOWN"
-            if _is_terminal_job_status(job_status):
+            if is_terminal_job_status(job_status):
                 output_error(
                     "JOB_NOT_RUNNING",
                     exit_code=1,

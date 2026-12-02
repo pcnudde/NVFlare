@@ -16,13 +16,7 @@
 
 from typing import Optional
 
-from nvflare.apis.job_def import RunStatus
-
-_LEGACY_TERMINAL_JOB_STATUSES = {"ABORTED", "ABANDONED", "FAILED"}
-
-
-def is_terminal_job_status(status: str) -> bool:
-    return isinstance(status, str) and (status.startswith("FINISHED") or status in _LEGACY_TERMINAL_JOB_STATUSES)
+from nvflare.apis.job_def import RunStatus, is_terminal_job_status
 
 
 def job_status_outcome(status: str) -> Optional[str]:

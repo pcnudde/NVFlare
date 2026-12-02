@@ -17,7 +17,7 @@ import os
 import re
 import time
 
-from nvflare.apis.job_def import RunStatus
+from nvflare.apis.job_def import RunStatus, is_terminal_job_status
 from nvflare.fuel.flare_api.api_spec import JobNotFound, JobNotRunning, SessionClosed, TargetType
 from nvflare.fuel.flare_api.flare_api import Session
 from nvflare.fuel.hci.client.api_status import APIStatus
@@ -55,12 +55,8 @@ DEFAULT_EVENT_SEQUENCE_TIMEOUT = 1800
 EVENT_SEQUENCE_TIMEOUT_ENV = "NVFLARE_EVENT_SEQUENCE_TIMEOUT"
 
 
-def _is_terminal_run_status(job_run_status: str) -> bool:
-    return isinstance(job_run_status, str) and job_run_status.startswith("FINISHED:")
-
-
 def _is_failed_terminal_run_status(job_run_status: str) -> bool:
-    return _is_terminal_run_status(job_run_status) and job_run_status != RunStatus.FINISHED_COMPLETED.value
+    return is_terminal_job_status(job_run_status) and job_run_status != RunStatus.FINISHED_COMPLETED.value
 
 
 def _expects_successful_run_state(result_or_trigger: dict) -> bool:
@@ -169,7 +165,7 @@ def _update_run_state(stats: dict, run_state: dict, job_run_status: str):
         run_state["workflows"] = _parse_workflow_states(stats_message=stats["server"])
 
     run_state["job_status"] = job_run_status
-    run_state["job_terminal"] = _is_terminal_run_status(job_run_status)
+    run_state["job_terminal"] = is_terminal_job_status(job_run_status)
     run_state["run_finished"] = job_run_status == RunStatus.FINISHED_COMPLETED.value
 
     return run_state != prev_run_state, run_state
@@ -406,7 +402,7 @@ class NVFTestDriver:
         event_triggered: list,
     ):
         job_status = run_state.get("job_status")
-        if not _is_terminal_run_status(job_status):
+        if not is_terminal_job_status(job_status):
             return
 
         pending = event.get("result" if event_is_triggered else "trigger", {})

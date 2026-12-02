@@ -37,6 +37,14 @@ class RunStatus(str, Enum):
     ABANDONED = "FINISHED:ABANDONED"
 
 
+_LEGACY_TERMINAL_JOB_STATUSES = frozenset({"ABORTED", "ABANDONED", "FAILED"})
+
+
+def is_terminal_job_status(status) -> bool:
+    """True for a status after which a job never changes: FINISHED* and the pre-2.x legacy names."""
+    return isinstance(status, str) and (status.startswith("FINISHED") or status in _LEGACY_TERMINAL_JOB_STATUSES)
+
+
 class JobDataKey(str, Enum):
     DATA = "data"
     META = "meta"

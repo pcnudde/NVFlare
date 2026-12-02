@@ -142,6 +142,18 @@ is unchanged.
 ``RunStatus`` (``nvflare.apis.job_def``) loses ``APPROVED``. No FLARE code
 set or read this status.
 
+``nvflare.apis.job_def`` gains ``is_terminal_job_status(status)``, the one rule
+for "this job has ended": the status starts with ``FINISHED`` or is one of the
+legacy names ``ABORTED``, ``ABANDONED`` and ``FAILED``. The server, the FLARE
+API and the ``nvflare job`` commands all use it. Two admin commands therefore
+answer differently for a job whose stored status is a legacy name (``ABORTED``,
+``ABANDONED``, ``FAILED``, ``FINISHED_OK`` or ``FINISHED_EXCEPTION``), which no
+current FLARE code writes:
+
+- ``abort_job`` replies that the job is already completed, instead of the
+  error that the job is not running.
+- ``download_job`` downloads the job, instead of refusing it as not done.
+
 ``ServerEngineSpec`` (``nvflare.apis.server_engine_spec``) loses the abstract
 method ``get_client_name_from_token``, and ``ServerEngine`` no longer
 implements it. No FLARE code called it. Identify a client by its name: call

@@ -14,7 +14,8 @@
 
 import pytest
 
-from nvflare.fuel.flare_api.job_status import is_terminal_job_status, job_status_outcome
+from nvflare.apis.job_def import is_terminal_job_status
+from nvflare.fuel.flare_api.job_status import job_status_outcome
 
 
 @pytest.mark.parametrize(
@@ -24,6 +25,9 @@ from nvflare.fuel.flare_api.job_status import is_terminal_job_status, job_status
         ("FINISHED_OK", "completed"),
         ("FINISHED:CAN_NOT_SCHEDULE", "not_scheduled"),
         ("FINISHED:EXECUTION_EXCEPTION", "failed"),
+        ("FINISHED:ABANDONED", "failed"),
+        ("FINISHED:ABNORMAL", "failed"),
+        ("FINISHED:FAILED_TO_RUN", "failed"),
         ("FINISHED:ABORTED", "aborted"),
         ("ABORTED", "aborted"),
         ("RUNNING", None),

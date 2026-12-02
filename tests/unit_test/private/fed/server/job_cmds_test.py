@@ -16,6 +16,7 @@ import datetime
 import errno
 import gc
 import io
+import json
 import shutil
 import threading
 from argparse import Namespace
@@ -50,6 +51,8 @@ from nvflare.app_common.streamers.log_streamer import KEY_FILE_NAME
 from nvflare.fuel.hci.proto import MetaKey, MetaStatusValue
 from nvflare.fuel.hci.server.authz import PreAuthzReturnCode
 from nvflare.fuel.hci.server.constants import ConnProps
+from nvflare.fuel.sec.admin_audit import AdminContext, audit_context
+from nvflare.fuel.sec.audit import Auditor, AuditService
 from nvflare.lighter.tool_consts import NVFLARE_SUBMITTER_CRT_FILE
 from nvflare.private.admin_defs import MsgHeader, error_reply, ok_reply
 from nvflare.private.fed.resource_stats.measurements import SCHEMA_VERSION, canonical_json_bytes
@@ -2215,6 +2218,38 @@ def test_abort_job_handles_missing_status_without_attribute_error(monkeypatch):
     assert engine.job_runner.stop_run.call_args[0][0] == "job-123"
 
 
+_LEGACY_TERMINAL_STATUSES = ["ABORTED", "ABANDONED", "FAILED", "FINISHED_OK", "FINISHED_EXCEPTION"]
+
+
+@pytest.fixture
+def audit_events(tmp_path, monkeypatch):
+    path = tmp_path / "audit.jsonl"
+    writer = Auditor(str(path))
+    monkeypatch.setattr(AuditService, "the_auditor", writer)
+    with audit_context(AdminContext(user="admin@example.org", request_id="request-1")):
+        yield lambda: [json.loads(line) for line in path.read_text().splitlines()]
+    writer.close()
+
+
+@pytest.mark.parametrize("status", _LEGACY_TERMINAL_STATUSES)
+def test_abort_job_legacy_terminal_status_is_already_finished(audit_events, status):
+    engine = _FakeEngine()
+    engine.job_runner = MagicMock()
+    engine.job_runner.abort_before_start.return_value = status
+    engine.job_runner.stop_run.return_value = "Job job-123 is not running."
+    conn = _MockConnection(app_ctx=engine, props={JobCommandModule.JOB_ID: "job-123"})
+
+    JobCommandModule().abort_job(conn, ["abort_job", "job-123"])
+
+    assert conn.errors == []
+    assert [meta[MetaKey.STATUS] for _msg, meta in conn.successes] == [MetaStatusValue.OK]
+    engine.job_runner.stop_run.assert_not_called()
+    [event] = audit_events()
+    assert event["action"] == "job.abort.unchanged"
+    assert event["message"] == "reason=already_finished"
+    assert event["job"] == "job-123"
+
+
 def test_submit_job_persists_cert_submitter_role(monkeypatch):
     monkeypatch.setattr(job_cmds_module, "JobDefManagerSpec", object)
     monkeypatch.setattr(job_cmds_module, "StudyRegistryService", _FakeStudyRegistryService, raising=False)
@@ -2330,6 +2365,22 @@ def test_download_job_packages_all_default_components_for_finished_job(monkeypat
     engine = _FakeListEngine(
         [_FakeListedJob({JobMetaKey.JOB_ID.value: "job-1", JobMetaKey.STATUS.value: RunStatus.FINISHED_ABORTED.value})]
     )
+    engine.job_def_manager.get_storage_for_download = MagicMock()
+    conn = _MockConnection(app_ctx=engine, props={ConnProps.DOWNLOAD_DIR: str(tmp_path)})
+    module = JobCommandModule()
+    module.download_folder = MagicMock()
+
+    module.download_job(conn, ["download_job", "job-1"])
+
+    assert conn.errors == []
+    assert engine.job_def_manager.get_storage_for_download.call_count == 3
+    module.download_folder.assert_called_once()
+
+
+@pytest.mark.parametrize("status", _LEGACY_TERMINAL_STATUSES)
+def test_download_job_accepts_legacy_terminal_status(monkeypatch, tmp_path, status):
+    monkeypatch.setattr(job_cmds_module, "JobDefManagerSpec", object)
+    engine = _FakeListEngine([_FakeListedJob({JobMetaKey.JOB_ID.value: "job-1", JobMetaKey.STATUS.value: status})])
     engine.job_def_manager.get_storage_for_download = MagicMock()
     conn = _MockConnection(app_ctx=engine, props={ConnProps.DOWNLOAD_DIR: str(tmp_path)})
     module = JobCommandModule()
