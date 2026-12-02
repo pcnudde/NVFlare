@@ -177,6 +177,11 @@ class JobLauncherSpec(FLComponent, ABC):
         stayed pending for too long. The caller checks poll() on the returned handle before it treats
         the job as running.
 
+        A client site calls it on the thread that monitors the run, for the first launch and for every
+        replacement, not on the thread that handles the start request. That request is answered once a
+        handle was published or returned. An error raised before any handle was published fails the start
+        request while the request still waits for the launch; later it is reported as the outcome of the run.
+
         Args:
             job_meta: job metadata
             fl_ctx: FLContext

@@ -272,6 +272,19 @@ def test_launch_options_environment_replaces_the_environment_captured_at_job_sta
     assert options.environment == {"CUDA_VISIBLE_DEVICES": ""}
 
 
+def test_task_coordinator_environment_starts_from_the_environment_captured_at_job_start(tmp_path, monkeypatch):
+    monkeypatch.setenv("SITE_SETTING", "written after the job was accepted")
+    captured = {"SITE_SETTING": "at job start", "CUDA_VISIBLE_DEVICES": "0"}
+    ctx = _build_fl_ctx(DummyWorkspace(tmp_path))
+    ctx.set_prop(JOB_PARENT_ENVIRONMENT, captured, private=True, sticky=False)
+
+    options = ClientProcessJobLauncher()._task_coordinator_options({JobConstants.JOB_ID: "job"}, ctx)
+
+    assert options.environment["SITE_SETTING"] == "at job start"
+    assert options.environment["CUDA_VISIBLE_DEVICES"] == ""  # A coordinator on the parent's host gets no GPU.
+    assert captured == {"SITE_SETTING": "at job start", "CUDA_VISIBLE_DEVICES": "0"}
+
+
 @pytest.mark.parametrize("failure", ["missing-secret", "malformed", "unsupported", "read-error"])
 def test_runtime_errors_prevent_spawn(tmp_path, monkeypatch, failure, caplog):
     monkeypatch.delenv("MISSING_STUDY_SOURCE", raising=False)

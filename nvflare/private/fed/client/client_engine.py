@@ -376,7 +376,7 @@ class ClientEngine(ClientEngineInternalSpec, StreamableEngine):
         )
         app_root = workspace.get_app_dir(job_id)
         if not os.path.exists(app_root):
-            return f"{ERROR_MSG_PREFIX}: Client app does not exist. Please deploy it before starting client."
+            raise RuntimeError("Client app does not exist. Please deploy it before starting client.")
 
         self.logger.info("Starting client app. rank: {}".format(self.rank))
 

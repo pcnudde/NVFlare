@@ -63,12 +63,16 @@ class ClientEngineInternalSpec(ClientEngineSpec, ABC):
 
         Args:
             job_id: job_id
+            job_meta: job metadata
             allocated_resource: allocated resource
             token: token
             resource_manager: resource manager
 
         Returns:
-            A string message.
+            A string message: the launch of the client job is accepted, and the run owns the allocation.
+
+        Raises:
+            Exception: the app was not started. No run is registered and the caller keeps the allocation.
         """
         pass
 

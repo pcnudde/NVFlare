@@ -178,8 +178,10 @@ class _Run:
     prior_attempt_incomplete: bool = False
     unresolved_since: Optional[float] = None  # the backend has not confirmed observation or cancellation
     reminded_at: float = 0.0
-    replied: bool = False  # the START_JOB handler has its answer
-    launch_error: Optional[str] = None  # the first launch ended without a runtime before START_JOB was answered
+    # A launch published its handle, or the first one ended without a runtime: what the START_JOB handler waits for.
+    accepted: threading.Event = field(default_factory=threading.Event)
+    replied: bool = False  # the START_JOB handler stopped waiting and has its answer
+    launch_error: Optional[str] = None  # the first launch ended without a runtime while the handler waited
     wake: threading.Event = field(default_factory=threading.Event)
     monitor: Optional[threading.Thread] = None
 
@@ -414,6 +416,8 @@ class JobExecutor(ClientExecutor):
         self.lock = threading.Lock()
         self.job_cleanup_poll_interval = 10.0
         self.stop_grace = 10.0
+        # The longest a START_JOB reply waits for the first launch: half of the server's wait for that reply.
+        self.launch_reply_wait = 10.0
 
         self.job_query_timeout = ConfigService.get_float_var(
             name="job_query_timeout", conf=SystemConfigs.APPLICATION_CONF, default=5.0
@@ -450,6 +454,12 @@ class JobExecutor(ClientExecutor):
     ):
         """Starts the app.
 
+        Registers the run and hands it to its monitor thread, which launches the client job. Returns once the
+        launch is accepted: the launcher published or returned the handle of the runtime, or it is still
+        busy without one after launch_reply_wait. From then on the monitor owns the registration, the
+        allocation and the job credential until it releases the run, and a later launch failure reaches the
+        server as the outcome of the run.
+
         Args:
             client: the FL client object
             job_id: the job_id
@@ -459,6 +469,10 @@ class JobExecutor(ClientExecutor):
             token: token from resource manager
             resource_manager: resource manager
             fl_ctx: FLContext
+
+        Raises:
+            RuntimeError: the job cannot be started, or its launch ended without a runtime while this call
+                waited. The executor then holds no registration for the job and the caller keeps the allocation.
         """
         with self.lock:
             self._require_unregistered(job_id)
@@ -567,11 +581,7 @@ class JobExecutor(ClientExecutor):
         run.prior_attempt_incomplete |= _record_client_cpu_attempt(workspace, job_id, self.logger)
         client.multi_gpu = False
 
-        # The monitor exists before anything is launched, so that a runtime is never without its observer.
-        first_launch_done = threading.Event()
-        run.monitor = threading.Thread(
-            target=self._monitor, args=(run, first_launch_done), name=f"cj-monitor-{job_id}", daemon=True
-        )
+        run.monitor = threading.Thread(target=self._monitor, args=(run,), name=f"cj-monitor-{job_id}", daemon=True)
         try:
             run.monitor.start()
         except BaseException:
@@ -580,13 +590,12 @@ class JobExecutor(ClientExecutor):
                     retire_job_traffic(client.cell, job_id)
                     self.runs.pop(job_id)
             raise
-        try:
-            self._launch(run, run.execution)
-        finally:
-            with self.lock:
-                run.replied = True
-                error = run.launch_error
-            first_launch_done.set()
+        # The monitor launches. A launcher's own wait for the runtime to come up follows the publication of
+        # its handle, so the answer does not wait for it.
+        run.accepted.wait(self.launch_reply_wait)
+        with self.lock:
+            run.replied = True
+            error = run.launch_error
         if error is not None:
             raise RuntimeError(f"job {job_id}: launch failed: {error}")
 
@@ -668,16 +677,23 @@ class JobExecutor(ClientExecutor):
                 return
             ex.handle = handle
             self._start_cancel_if_due(run, time.monotonic())
+        run.accepted.set()
 
     def _not_created(self, run: _Run, ex: _Execution, text: str, cp_failure: bool) -> bool:
-        """A launch ended without a runtime: answer START_JOB with the error, or release the run."""
+        """A launch ended without a runtime: answer START_JOB with the error, or release the run.
+
+        Exactly one of the two happens. The decision is taken under the lock, against the START_JOB handler
+        that stops waiting: a handler that already answered OK left the run to the monitor. So did a run that
+        had a runtime before: its start is accepted, whenever the handler gets to say so.
+        """
         with self.lock:
-            in_reply = not run.replied
+            in_reply = not run.replied and not run.accepted.is_set()
             if in_reply:
                 run.launch_error = text
                 if self.runs.get(run.job_id) is run:
                     retire_job_traffic(self.client.cell, run.job_id)
                     self.runs.pop(run.job_id)
+        run.accepted.set()
         if not in_reply:
             self.logger.error(f"job {run.job_id}: no client job was launched: {text}")
             if cp_failure:
@@ -958,19 +974,13 @@ class JobExecutor(ClientExecutor):
             optional=optional,
         )
 
-    def _monitor(self, run: _Run, first_launch_done: threading.Event) -> None:
-        """Own one run until its release: the only thread that supervises, replaces and releases it."""
-        first_launch_done.wait()
-        with self.lock:
-            launched = self.runs.get(run.job_id) is run
-        if not launched:
-            return
-        self.logger.info(f"run ({run.job_id}): waiting for child worker process to finish.")
+    def _monitor(self, run: _Run) -> None:
+        """Own one run until its release: the only thread that launches, supervises, replaces and releases it."""
         while True:
             ex = run.execution
-            if not launched and not self._launch(run, ex):
+            if not self._launch(run, ex):
                 return
-            launched = False
+            self.logger.info(f"run ({run.job_id}): waiting for child worker process to finish.")
             code = self._supervise_guarded(run, ex)
             why_not = self._replace(run, ex, code)
             if why_not is None:

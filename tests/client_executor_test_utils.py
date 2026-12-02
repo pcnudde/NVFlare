@@ -18,12 +18,17 @@ A test registers, reads and drives a client run through these helpers. It states
 reported status, launch identity, monitor) and leaves the way JobExecutor stores it to this module.
 """
 
+import json
 import threading
 import uuid
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+from nvflare.apis.fl_constant import FLContextKey, JobConstants
+from nvflare.apis.fl_context import FLContextManager
 from nvflare.apis.job_launcher_spec import JobHandleSpec, JobProcessArgs, JobReturnCode
+from nvflare.apis.workspace import Workspace
 from nvflare.private.fed.client import client_executor as subject
 from nvflare.private.fed.client.client_executor import CJReport, JobExecutor, _Execution, _Stop, _StopReason
 from nvflare.private.fed.client.client_status import ClientStatus
@@ -31,8 +36,6 @@ from tests.timing_utils import WAIT_TIMEOUT, join_thread, wait_for
 
 _start_thread = threading.Thread.start
 _MONITOR_THREAD_PREFIX = "cj-monitor-"
-_LAUNCHED = threading.Event()
-_LAUNCHED.set()
 
 
 class RunRecord:
@@ -155,11 +158,16 @@ class RunRecord:
         wait_for(lambda: self._run.wake.idle, message="the monitor did not come to rest")
         return self._run.wake.timeouts[-1]
 
+    def launch(self):
+        """Make the launch a monitor starts with, on the calling thread. A monitor entered later supervises it."""
+        return self._executor._launch(self._run, self._run.execution)
+
     def start_monitor(self):
         """Hand a registered run to a monitor thread."""
+        _supervise_existing_runtime(self._executor, self._run)
         self._run.monitor = threading.Thread(
             target=self._executor._monitor,
-            args=(self._run, _LAUNCHED),
+            args=(self._run,),
             name=f"{_MONITOR_THREAD_PREFIX}{self._run.job_id}",
             daemon=True,
         )
@@ -168,7 +176,8 @@ class RunRecord:
 
     def run_monitor(self):
         """Enter the monitor on the calling thread with what the run was started or registered with."""
-        return self._executor._monitor(self._run, _LAUNCHED)
+        _supervise_existing_runtime(self._executor, self._run)
+        return self._executor._monitor(self._run)
 
     def join_threads(self):
         """Join the monitor and the latest launcher calls of the run."""
@@ -176,6 +185,23 @@ class RunRecord:
         for thread in (self.monitor, *(call.thread for call in (execution.observe, execution.cancel) if call)):
             if thread is not None and thread.ident:
                 join_thread(thread)
+
+
+def _supervise_existing_runtime(executor, run):
+    """Let a monitor that is about to be entered take the runtime the run already holds as its first launch.
+
+    A monitor launches before it supervises. A run that was registered with a handle, or whose launch the
+    test made itself, is supervised from there; a run without a runtime is launched by the monitor.
+    """
+    launched = run.execution
+    if launched.handle is None:
+        return
+    launch = executor._launch
+
+    def launch_unless_launched(launching_run, execution):
+        return True if execution is launched else launch(launching_run, execution)
+
+    executor._launch = launch_unless_launched
 
 
 def register_run(
@@ -204,6 +230,8 @@ def register_run(
         workspace, fl_ctx, client, allocated_resource, token, resource_manager: what the run's monitor works
             with. Needed by RunRecord.start_monitor and RunRecord.run_monitor; run_monitor can also be given
             them directly.
+
+    The run is one whose START_JOB was answered. A monitor that is entered for it supervises the given handle.
     """
     execution = _Execution(launch_id or uuid.uuid4().hex, handle=handle)
     if status in (ClientStatus.STARTED, ClientStatus.READY, ClientStatus.STOPPED):
@@ -315,9 +343,10 @@ def run_monitor(
     workspace=None,
     fl_ctx=None,
 ):
-    """Run the monitor of a registered job on the calling thread, from supervision to release.
+    """Run the monitor of a registered job on the calling thread, until it has released the run.
 
-    Without a workspace the monitor works with what the run was started or registered with.
+    A run that holds no runtime yet is launched first. Without a workspace the monitor works with what the
+    run was started or registered with.
     """
     run = executor.runs[job_id]
     if workspace is not None:
@@ -327,7 +356,8 @@ def run_monitor(
         run.resource_manager = resource_manager
         run.workspace = workspace
         run.fl_ctx = fl_ctx
-    return executor._monitor(run, _LAUNCHED)
+    _supervise_existing_runtime(executor, run)
+    return executor._monitor(run)
 
 
 def monitor_until_unresolved(executor, job_id, **monitor_context):
@@ -359,9 +389,48 @@ def _leave_monitor_to_the_test(thread):
 
 @contextmanager
 def manual_monitor():
-    """start_app launches and registers a run without starting its monitor thread; run_monitor enters it."""
-    with patch.object(threading.Thread, "start", _leave_monitor_to_the_test):
+    """start_app registers a run and answers at once, without starting the monitor thread of the run.
+
+    Nothing is launched until the test enters the monitor: RunRecord.launch makes the first launch on the
+    calling thread, run_monitor runs the whole monitor there.
+    """
+
+    class UnmonitoredRun(subject._Run):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.accepted.set()  # No monitor launches while start_app waits for its answer.
+
+    with (
+        patch.object(subject, "_Run", UnmonitoredRun),
+        patch.object(threading.Thread, "start", _leave_monitor_to_the_test),
+    ):
         yield
+
+
+@contextmanager
+def held_start_reply():
+    """Keep start_app from looking at the launch of a run it started until the test lets it.
+
+    Yields the event that lets every held start_app go on. start_app blocks meanwhile: call it on a thread
+    the test owns.
+    """
+    go_on = threading.Event()
+
+    class HeldAcceptance(threading.Event):
+        def wait(self, timeout=None):
+            go_on.wait()
+            return super().wait(timeout)
+
+    class RunWithHeldReply(subject._Run):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.accepted = HeldAcceptance()
+
+    with patch.object(subject, "_Run", RunWithHeldReply):
+        try:
+            yield go_on
+        finally:
+            go_on.set()
 
 
 class _MonitorAbandoned(BaseException):
@@ -422,9 +491,9 @@ def owned_monitors(monkeypatch):
             calls.append(self)
             super().__init__(*args, **kwargs)
 
-    def owned_monitor(self, run, first_launch_done):
+    def owned_monitor(self, run):
         try:
-            monitor(self, run, first_launch_done)
+            monitor(self, run)
         except _MonitorAbandoned:
             pass
 
@@ -446,7 +515,7 @@ def owned_monitors(monkeypatch):
 def stub_launches(executor, launch):
     """Replace the executor's launch step by launch(fl_ctx), which returns the handle of the new runtime.
 
-    Returns the mock that records the launches.
+    Call it before a monitor is entered. Returns the mock that records the launches.
     """
 
     def launch_step(run, execution):
@@ -494,6 +563,41 @@ class LaunchAttempt:
         cancel = self._run.execution.cancel
         if cancel is not None and cancel.thread.ident:
             join_thread(cancel.thread)
+
+
+def write_deployed_meta(tmp_path, job_id, deployed_meta):
+    """Lay out a site workspace under tmp_path that holds the deployed meta of one job."""
+    (tmp_path / "startup").mkdir()
+    (tmp_path / "local").mkdir()
+    workspace = Workspace(str(tmp_path), site_name="site-1")
+    (tmp_path / job_id).mkdir()
+    with open(workspace.get_job_meta_path(job_id), "w") as f:
+        json.dump(deployed_meta, f)
+    return workspace
+
+
+def make_start_app_inputs(tmp_path, job_id="job-1"):
+    """What JobExecutor.start_app needs for a deployed job: (job meta, workspace, client, FLContext)."""
+    job_meta = {JobConstants.JOB_ID: job_id}
+    workspace = write_deployed_meta(tmp_path, job_id, job_meta)
+    client = MagicMock()
+    client.client_name = "site-1"
+    client.cell.get_internal_listener_url.return_value = "tcp://parent:8002"
+    client.cell.get_internal_listener_params.return_value = {}
+    manager = FLContextManager(
+        engine=MagicMock(),
+        identity_name="site-1",
+        job_id=job_id,
+        private_stickers={
+            FLContextKey.ARGS: SimpleNamespace(set=["parent-only=True"]),
+            FLContextKey.WORKSPACE_OBJECT: workspace,
+            FLContextKey.SERVER_CONFIG: [{"service": {"scheme": "grpc", "target": "parent:8002"}}],
+        },
+        public_stickers={},
+    )
+    fl_ctx = manager.new_context()
+    fl_ctx.get_prop(FLContextKey.ARGS)  # Exercise a cached sticky parent value.
+    return job_meta, workspace, client, fl_ctx
 
 
 class ControlledProcessAdapter:

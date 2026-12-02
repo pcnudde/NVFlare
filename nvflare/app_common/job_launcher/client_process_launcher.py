@@ -12,10 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-
 from nvflare.app_common.job_launcher.process_launcher import ProcessJobLauncher
-from nvflare.private.fed.client.task_runtime import JobLaunchOptions
+from nvflare.private.fed.client.task_runtime import JobLaunchOptions, get_job_parent_environment
 from nvflare.utils.job_launcher_utils import generate_client_command
 
 
@@ -27,7 +25,7 @@ class ClientProcessJobLauncher(ProcessJobLauncher):
 
         if any(get_cj_resource_spec(job_meta, fl_ctx.get_identity_name()).values()):
             raise ValueError("process CJ cannot enforce cj_resource_spec budgets; use a Slurm or Docker CJ")
-        environment = os.environ.copy()
+        environment = dict(get_job_parent_environment(fl_ctx))
         environment.update({name: "none" if name == "NVIDIA_VISIBLE_DEVICES" else "" for name in GPU_ENVIRONMENT_NAMES})
         return JobLaunchOptions(environment=environment, apply_study_runtime=False)
 
