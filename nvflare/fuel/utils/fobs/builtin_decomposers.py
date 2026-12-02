@@ -79,7 +79,6 @@ BUILTIN_TYPES: set[str] = {
     # --- Data classes registered in private_decomposers.py ---
     "nvflare.private.admin_defs.Message",
     "nvflare.private.fed.server.run_info.RunInfo",
-    "nvflare.private.fed.server.server_state.HotState",
     # --- Data classes registered in common_decomposers.py ---
     "nvflare.app_common.widgets.event_recorder._CtxPropReq",
     "nvflare.app_common.widgets.event_recorder._EventReq",

@@ -37,7 +37,6 @@ from nvflare.private.fed.resource_stats.collector import JobResourceCollector
 from nvflare.private.fed.resource_stats.handoff import launch_generation_from_options, write_terminal_handoff
 from nvflare.private.fed.resource_stats.message_traffic import snapshot_message_traffic
 from nvflare.private.fed.server.server_app_runner import ServerAppRunner
-from nvflare.private.fed.server.server_state import HotState
 from nvflare.private.fed.utils.fed_utils import (
     create_stats_pool_files_for_job,
     fobs_initialize,
@@ -131,7 +130,7 @@ def main(args):
                 ssid=args.ssid,
             )
 
-            server.server_state = HotState(ssid=args.ssid)
+            server.ssid = args.ssid
 
             snapshot = None
             if args.snapshot:

@@ -164,6 +164,8 @@ def test_job_samples_actual_cell_before_existing_archive(module, callbacks_drain
 
     module.main(args)
 
+    if module is runner_process:
+        assert server.ssid == args.ssid
     expected = ["stop_commands", "callbacks", "snapshot", "stats", "upload", "streams", "cell"]
     if not callbacks_drained:
         collector.mark_cpu_consumption_incomplete.assert_called_once_with()

@@ -29,7 +29,6 @@ from nvflare.fuel.hci.conn import Connection
 from nvflare.private.fed.server import job_runner as runner_module
 from nvflare.private.fed.server.job_cmds import JobCommandModule
 from nvflare.private.fed.server.job_runner import JobRunner
-from nvflare.private.fed.server.server_state import HotState
 
 
 @pytest.fixture
@@ -49,7 +48,6 @@ def admission(tmp_path, monkeypatch):
     engine.get_component.return_value = manager
     engine.job_def_manager = manager
     engine.job_runner = runner
-    engine.server.server_state = HotState()
     job = SimpleNamespace(
         job_id="job-1",
         meta={JobMetaKey.SCHEDULE_COUNT: 1, JobMetaKey.LAST_SCHEDULE_TIME: 0, JobMetaKey.SCHEDULE_HISTORY: []},

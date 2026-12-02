@@ -100,8 +100,7 @@ class ServerCommandAgent(object):
 
             with self.engine.new_context() as new_fl_ctx:
                 if command_name in ServerCommands.client_request_commands_names:
-                    state_check = command.get_state_check(new_fl_ctx)
-                    error = self.engine.server.authentication_check(request, state_check)
+                    error = self.engine.server.authentication_check(request)
                     if error:
                         return make_reply(ReturnCode.AUTHENTICATION_ERROR, error, None)
 
@@ -144,9 +143,7 @@ class ServerCommandAgent(object):
 
         topic = request.get_header(MessageHeaderKey.TOPIC)
         with self.engine.new_context() as fl_ctx:
-            server_state = self.engine.server.server_state
-            state_check = server_state.aux_communicate(fl_ctx)
-            error = self.engine.server.authentication_check(request, state_check)
+            error = self.engine.server.authentication_check(request)
             if error:
                 return make_reply(ReturnCode.AUTHENTICATION_ERROR, error, None)
 

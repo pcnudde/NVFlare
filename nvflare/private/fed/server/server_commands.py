@@ -68,22 +68,6 @@ class CommandProcessor(ABC):
         pass
 
 
-class ServerStateCheck(ABC):
-    """Server command requires the server state check"""
-
-    @abstractmethod
-    def get_state_check(self, fl_ctx: FLContext) -> dict:
-        """Get the state check data for the server command.
-
-        Args:
-            fl_ctx: FLContext
-
-        Returns: server state check dict data
-
-        """
-        pass
-
-
 class AbortCommand(CommandProcessor):
     """To implement the abort command."""
 
@@ -134,7 +118,7 @@ class GetRunInfoCommand(CommandProcessor):
         return NO_OP_REPLY
 
 
-class GetTaskCommand(CommandProcessor, ServerStateCheck):
+class GetTaskCommand(CommandProcessor):
     """To implement the server GetTask command."""
 
     def get_command_name(self) -> str:
@@ -207,13 +191,8 @@ class GetTaskCommand(CommandProcessor, ServerStateCheck):
         self.logger.debug(f"Get_task processing time: {time.time() - start_time} for client: {client.name}")
         return shareable
 
-    def get_state_check(self, fl_ctx: FLContext) -> dict:
-        engine = fl_ctx.get_engine()
-        server_state = engine.server.server_state
-        return server_state.get_task(fl_ctx)
 
-
-class SubmitUpdateCommand(CommandProcessor, ServerStateCheck):
+class SubmitUpdateCommand(CommandProcessor):
     """To implement the server GetTask command."""
 
     def get_command_name(self) -> str:
@@ -263,11 +242,6 @@ class SubmitUpdateCommand(CommandProcessor, ServerStateCheck):
         reply.set_header(ReservedHeaderKey.WORKFLOW, workflow_id)
         reply.set_header(ReservedHeaderKey.TASK_RESULT_RECEIPT, fl_ctx.get_prop(FLContextKey.TASK_RESULT_RECEIPT))
         return reply
-
-    def get_state_check(self, fl_ctx: FLContext) -> dict:
-        engine = fl_ctx.get_engine()
-        server_state = engine.server.server_state
-        return server_state.submit_result(fl_ctx)
 
 
 class HandleDeadJobCommand(CommandProcessor):

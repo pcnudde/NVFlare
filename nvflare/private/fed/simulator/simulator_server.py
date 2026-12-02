@@ -27,7 +27,6 @@ from nvflare.apis.simulation_plan import (
 from nvflare.apis.workspace import Workspace
 from nvflare.fuel.f3.message import Message
 from nvflare.private.fed.server.run_manager import RunManager
-from nvflare.private.fed.server.server_state import HotState
 
 from ..server.fed_server import FederatedServer
 from ..server.server_engine import ServerEngine
@@ -136,7 +135,6 @@ class SimulatorServer(FederatedServer):
         )
 
         self.job_cell = None
-        self.server_state = HotState()
 
     def _process_task_request(self, client, fl_ctx, shared_fl_ctx: FLContext):
         fl_ctx.set_peer_context(shared_fl_ctx)
@@ -213,7 +211,7 @@ class SimulatorServer(FederatedServer):
         # self.job_cell.stop()
         # super().stop_run_engine_cell()
 
-    def authentication_check(self, request: Message, state_check):
+    def authentication_check(self, request: Message) -> Optional[str]:
         return None
 
     def client_cleanup(self):

@@ -294,7 +294,7 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
 
         # Job process args are the same for all job launchers! Letting each job launcher compute the job
         # args would be error-prone and would require access to internal server components (
-        # e.g. cell, server_state, self.server, etc.), which violates component layering.
+        # e.g. cell, self.server, etc.), which violates component layering.
         #
         # We prepare job process args here and save the prepared result in the fl_ctx.
         # This way, the job launcher won't need to compute these args again.
@@ -311,7 +311,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
         server = fl_ctx.get_prop(FLContextKey.SITE_OBJ)
         app_root = workspace_obj.get_app_dir(job_id)
         cell = server.cell
-        server_state = server.server_state
         args.set.append("print_conf=True")
         args.set.append(f"restore_snapshot={restore_snapshot}")
         if restored_attempt:
@@ -335,7 +334,7 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             JobProcessArgs.TOKEN_SIGNATURE: ("-ts", signature),
             JobProcessArgs.PARENT_URL: ("-p", str(cell.get_internal_listener_url())),
             JobProcessArgs.ROOT_URL: ("-u", str(cell.get_root_url_for_child())),
-            JobProcessArgs.SSID: ("--ssid", str(server_state.ssid)),
+            JobProcessArgs.SSID: ("--ssid", str(server.ssid)),
             JobProcessArgs.OPTIONS: ("--set", command_options),
         }
 

@@ -153,6 +153,21 @@ switch-over had no caller left and is removed:
 - The ``abort`` command that the server sends to a server job process no
   longer carries the ``__turn_to_cold__`` header, which was always false.
 
+The server state object always reported the server as in service. It is
+removed with its module ``nvflare.private.fed.server.server_state``
+(``ServerState``, ``HotState``):
+
+- ``FederatedServer.server_state`` is replaced by the plain attribute
+  ``FederatedServer.ssid``, the service session id. Read ``server.ssid``
+  instead of ``server.server_state.ssid``.
+- ``FederatedServer.authentication_check(request, state_check)`` becomes
+  ``authentication_check(request)``; an override, such as the one of
+  ``SimulatorServer``, takes the same single argument. A server job still
+  rejects a client request whose session id header is missing or different.
+- ``ServerStateCheck`` and the ``get_state_check`` method of the ``get_task``
+  and ``submit_update`` command processors are removed.
+- ``HotState`` is no longer a registered FOBS type. No message carried it.
+
 Internal APIs under ``nvflare.private`` that subclasses or custom components
 could reach:
 

@@ -86,8 +86,9 @@ from nvflare.widgets.fed_event import ServerFedEventRunner
 from .client_manager import ClientManager
 from .run_manager import RunManager
 from .server_engine import ServerEngine
-from .server_state import ABORT_RUN, ACTION, MESSAGE, NIS, HotState, ServerState
 from .server_status import ServerStatus
+
+DEFAULT_SERVICE_SESSION_ID = "NA"
 
 
 def _parse_ip_address(host: str):
@@ -419,7 +420,7 @@ class FederatedServer(BaseServer):
         if isinstance(self.workspace, str):
             self.client_manager.set_disabled_clients_file(os.path.join(self.workspace, "disabled_clients.json"))
         self.snapshot_location = None
-        self.server_state: ServerState = HotState()
+        self.ssid: str = DEFAULT_SERVICE_SESSION_ID
         self.snapshot_persistor = snapshot_persistor
 
         self.reg_lock = threading.Lock()
@@ -800,19 +801,11 @@ class FederatedServer(BaseServer):
         with self.engine.new_context() as fl_ctx:
             return self.cred_keeper.get_id_asserter(fl_ctx)
 
-    def _ready_for_registration(self, fl_ctx: FLContext):
-        self._before_service(fl_ctx)
-        state_check = self.server_state.register(fl_ctx)
-        return self._handle_state_check(state_check, fl_ctx)
-
     def client_challenge(self, request: Message) -> Message:
         with self.reg_lock:
             self.logger.debug(f"received challenge request from {request.headers}")
             with self.engine.new_context() as fl_ctx:
-                error = self._ready_for_registration(fl_ctx)
-                if error is not None:
-                    self.logger.debug(f"not ready for reg: {error}")
-                    return make_cellnet_reply(rc=F3ReturnCode.COMM_ERROR, error=error)
+                self._before_service(fl_ctx)
 
                 secure_mode = fl_ctx.get_prop(FLContextKey.SECURE_MODE, False)
                 if not secure_mode:
@@ -874,9 +867,7 @@ class FederatedServer(BaseServer):
         """
 
         with self.engine.new_context() as fl_ctx:
-            error = self._ready_for_registration(fl_ctx)
-            if error is not None:
-                return make_cellnet_reply(rc=F3ReturnCode.COMM_ERROR, error=error)
+            self._before_service(fl_ctx)
 
             try:
                 secure_mode = fl_ctx.get_prop(FLContextKey.SECURE_MODE, False)
@@ -945,7 +936,7 @@ class FederatedServer(BaseServer):
                     result = {
                         CellMessageHeaderKeys.TOKEN: client.token,
                         CellMessageHeaderKeys.TOKEN_SIGNATURE: token_signature,
-                        CellMessageHeaderKeys.SSID: self.server_state.ssid,
+                        CellMessageHeaderKeys.SSID: self.ssid,
                         CellMessageHeaderKeys.FEDERATION_PROTOCOL_VERSION: private_defs.FEDERATION_PROTOCOL_VERSION,
                         CellMessageHeaderKeys.NVFLARE_VERSION: nvflare.__version__,
                     }
@@ -961,12 +952,6 @@ class FederatedServer(BaseServer):
             except NotAuthenticated as e:
                 self.logger.error(f"Failed to authenticate the register_client: {secure_format_exception(e)}")
                 return make_cellnet_reply(rc=F3ReturnCode.UNAUTHENTICATED, error="register_client unauthenticated")
-
-    def _handle_state_check(self, state_check, fl_ctx: FLContext):
-        if state_check.get(ACTION) in [NIS, ABORT_RUN]:
-            fl_ctx.set_prop(FLContextKey.COMMUNICATION_ERROR, state_check.get(MESSAGE), sticky=False)
-            return state_check.get(MESSAGE)
-        return None
 
     def quit_client(self, request: Message) -> Message:
         """Existing client quits the federated training process.
@@ -1068,11 +1053,6 @@ class FederatedServer(BaseServer):
 
         with self.engine.new_context() as fl_ctx:
             self._before_service(fl_ctx)
-
-            state_check = self.server_state.heartbeat(fl_ctx)
-            error = self._handle_state_check(state_check, fl_ctx)
-            if error is not None:
-                return make_cellnet_reply(rc=F3ReturnCode.COMM_ERROR, error=error)
 
             data = request.payload
             assert isinstance(data, Shareable)
@@ -1285,18 +1265,16 @@ class FederatedServer(BaseServer):
             handlers=self.runner_config.handlers,
         )
 
-    def authentication_check(self, request: Message, state_check):
-        error = None
-        # server_state = self.engine.server.server_state
-        if state_check.get(ACTION) in [NIS, ABORT_RUN]:
-            # return make_reply(ReturnCode.AUTHENTICATION_ERROR, state_check.get(MESSAGE), fobs.dumps(None))
-            error = state_check.get(MESSAGE)
+    def authentication_check(self, request: Message) -> Optional[str]:
+        """Compares the session id of a client request that reaches a server job.
+
+        Returns:
+            an error text when the request does not carry this server's session id, else None
+        """
         client_ssid = request.get_header(CellMessageHeaderKeys.SSID, None)
-        if client_ssid != self.server_state.ssid:
-            # return make_reply(ReturnCode.AUTHENTICATION_ERROR, "Request from invalid client SSID",
-            #                   fobs.dumps(None))
-            error = "Request from unknown client SSID"
-        return error
+        if client_ssid != self.ssid:
+            return "Request from unknown client SSID"
+        return None
 
     def abort_run(self):
         with self.engine.new_context() as fl_ctx:

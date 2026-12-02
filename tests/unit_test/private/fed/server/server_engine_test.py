@@ -64,7 +64,7 @@ def _make_server_job_launch(tmp_path, job_meta=None, deployed_job_meta=None, opt
     cell.get_internal_listener_url.return_value = "tcp://server:8002"
     cell.get_root_url_for_child.return_value = "tcp://server:8003"
     cell.get_internal_listener_params.return_value = {}
-    site = SimpleNamespace(cell=cell, server_state=SimpleNamespace(ssid="ssid"))
+    site = SimpleNamespace(cell=cell, ssid="ssid")
     context_manager = FLContextManager(private_stickers={FLContextKey.ARGS: args})
     fl_ctx = context_manager.new_context()
     fl_ctx.set_prop(FLContextKey.WORKSPACE_OBJECT, workspace, private=True, sticky=False)

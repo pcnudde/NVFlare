@@ -26,6 +26,7 @@ from nvflare.fuel.f3.message import Message as CellMessage
 from nvflare.private.defs import CellMessageHeaderKeys
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_commands import ServerCommands
+from nvflare.private.fed.simulator.simulator_server import SimulatorServer
 
 
 class TestAuxCommunicateAuthCheck:
@@ -39,7 +40,6 @@ class TestAuxCommunicateAuthCheck:
         mock_fl_ctx.get_engine.return_value = mock_engine
 
         # authentication_check returns an error string
-        mock_engine.server.server_state.aux_communicate.return_value = "state_ok"
         mock_engine.server.authentication_check.return_value = "auth_failed"
 
         agent = ServerCommandAgent(engine=mock_engine, cell=MagicMock())
@@ -49,6 +49,7 @@ class TestAuxCommunicateAuthCheck:
         request.set_header(MessageHeaderKey.TOPIC, "test_topic")
         result = agent.aux_communicate(request)
 
+        mock_engine.server.authentication_check.assert_called_once_with(request)
         assert not mock_engine.dispatch.called, "engine.dispatch should NOT be called when authentication fails"
         assert result is not None, "aux_communicate should return an error reply, not None"
         assert result.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.AUTHENTICATION_ERROR
@@ -59,7 +60,6 @@ def test_aux_communicate_binds_authenticated_sender_for_job_log_streams():
     fl_ctx = FLContext()
     fl_ctx.put(ReservedKey.ENGINE, engine, private=True, sticky=False)
     engine.new_context.return_value.__enter__.return_value = fl_ctx
-    engine.server.server_state.aux_communicate.return_value = {}
     engine.server.authentication_check.return_value = None
     engine.dispatch.return_value = Shareable()
     request = CellMessage(
@@ -72,6 +72,21 @@ def test_aux_communicate_binds_authenticated_sender_for_job_log_streams():
     assert result.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
     assert fl_ctx.get_prop(FLContextKey.CLIENT_NAME) == "site-1"
     engine.dispatch.assert_called_once_with(topic="log_stream", request=request.payload, fl_ctx=fl_ctx)
+
+
+def test_simulator_server_job_serves_aux_request_without_session_id():
+    engine = MagicMock()
+    engine.server = object.__new__(SimulatorServer)
+    fl_ctx = FLContext()
+    fl_ctx.put(ReservedKey.ENGINE, engine, private=True, sticky=False)
+    engine.new_context.return_value.__enter__.return_value = fl_ctx
+    engine.dispatch.return_value = Shareable()
+    request = CellMessage({MessageHeaderKey.TOPIC: "test_topic"}, Shareable())
+
+    result = ServerCommandAgent(engine=engine, cell=MagicMock()).aux_communicate(request)
+
+    assert result.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
+    engine.dispatch.assert_called_once_with(topic="test_topic", request=request.payload, fl_ctx=fl_ctx)
 
 
 def test_stopped_server_command_agent_rejects_requests_without_engine_access():

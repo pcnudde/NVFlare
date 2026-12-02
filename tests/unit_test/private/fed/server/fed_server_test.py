@@ -57,10 +57,10 @@ from nvflare.private.defs import (
 from nvflare.private.fed.authenticator import MISSING_CLIENT_FQCN
 from nvflare.private.fed.server.auth_registry import NonRegularAuthRegistry
 from nvflare.private.fed.server.client_manager import ClientManager
-from nvflare.private.fed.server.fed_server import BaseServer, FederatedServer
+from nvflare.private.fed.server.fed_server import DEFAULT_SERVICE_SESSION_ID, BaseServer, FederatedServer
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
+from nvflare.private.fed.server.server_commands import GetTaskCommand
 from nvflare.private.fed.server.server_engine import ServerEngine
-from nvflare.private.fed.server.server_state import DEFAULT_SERVICE_SESSION_ID, HotState, ServerState
 
 
 def assert_client_outcome_unresolved(job_runner):
@@ -95,7 +95,6 @@ def test_registration_event_receives_client_name_from_request(client_name):
     server.engine = MagicMock()
     context = FLContext()
     server.engine.new_context.return_value = nullcontext(context)
-    server._ready_for_registration = MagicMock(return_value=None)
     server.client_manager = MagicMock()
     server.client_manager.authenticate.return_value = None
     server._generate_reply = MagicMock(return_value="registration reply")
@@ -140,7 +139,6 @@ def test_registration_rejects_unexpected_cc_exceptions(stage, failure, caplog):
     server.engine = MagicMock()
     server.engine.new_context.return_value = nullcontext(context)
     server.engine.fire_event.side_effect = lambda event, fl_ctx: fire_event_to_components(event, [manager], fl_ctx)
-    server._ready_for_registration = MagicMock(return_value=None)
     server.reg_lock = Lock()
     server.name_to_reg = {site: object()}
     server.client_manager = MagicMock()
@@ -149,7 +147,7 @@ def test_registration_rejects_unexpected_cc_exceptions(stage, failure, caplog):
     server.project_name = "test-project"
     server.tokens = {}
     server.admin_server = None
-    server.server_state = SimpleNamespace(ssid="test-session")
+    server.ssid = "test-session"
 
     peer = FLContext()
     peer.set_prop(CC_INFO, {site: [{CC_NAMESPACE: "test", CC_TOKEN: "test-evidence"}]})
@@ -641,13 +639,23 @@ class TestFederatedServer:
         server.logger.warning.assert_not_called()
 
     @staticmethod
-    def _create_job_cell_with_command_agent(server_state):
+    def _registered_request_cb(cell, channel):
+        calls = [
+            call
+            for call in cell.register_request_cb.call_args_list
+            if call.kwargs["channel"] == channel and call.kwargs["topic"] == "*"
+        ]
+        assert len(calls) == 1
+        return calls[0].kwargs["cb"]
+
+    @classmethod
+    def _create_job_cell_with_command_agent(cls, ssid):
         server = object.__new__(FederatedServer)
         engine = ServerEngine.__new__(ServerEngine)
         engine.server = server
         engine.run_manager = None
         server.engine = engine
-        server.server_state = server_state
+        server.ssid = ssid
 
         with (
             patch("nvflare.private.fed.server.fed_server.Cell") as cell_cls,
@@ -659,13 +667,7 @@ class TestFederatedServer:
             server.create_job_cell("job-1", "tcp://root", "tcp://parent", False, None)
 
         engine.set_cell(cell)
-        aux_calls = [
-            call
-            for call in cell.register_request_cb.call_args_list
-            if call.kwargs["channel"] == CellChannel.AUX_COMMUNICATION and call.kwargs["topic"] == "*"
-        ]
-        assert len(aux_calls) == 1
-        return server, engine, cell, aux_calls[0].kwargs["cb"]
+        return server, engine, cell, cls._registered_request_cb(cell, CellChannel.AUX_COMMUNICATION)
 
     def test_resolve_client_fqcn_for_auth_fails_closed_for_registered_client_with_missing_fqcn(self):
         server = object.__new__(FederatedServer)
@@ -898,43 +900,44 @@ class TestFederatedServer:
             assert credentials[role.value] == "/ws/job-1/job_cert/job.key"
 
     def test_set_cell_preserves_server_command_agent_aux_callback(self):
-        server, engine, cell, aux_callback = self._create_job_cell_with_command_agent(HotState(ssid="ssid"))
+        server, engine, cell, aux_callback = self._create_job_cell_with_command_agent("ssid")
 
         assert engine.cell is cell
         assert aux_callback.__self__ is server.command_agent
         assert aux_callback.__func__ is ServerCommandAgent.aux_communicate
 
+    @pytest.mark.parametrize("request_ssid", ["wrong-ssid", None], ids=["wrong", "missing"])
     @pytest.mark.parametrize(
-        "server_state,request_ssid",
-        [
-            (HotState(ssid="expected-ssid"), "wrong-ssid"),
-            (ServerState(ssid="expected-ssid"), "expected-ssid"),
-        ],
+        "channel,topic",
+        [(CellChannel.AUX_COMMUNICATION, "test_topic"), (CellChannel.SERVER_COMMAND, ServerCommandNames.GET_TASK)],
+        ids=["aux", "get_task"],
     )
-    def test_server_job_aux_callback_rejects_invalid_ssid_or_state(self, server_state, request_ssid):
-        _, engine, _, aux_callback = self._create_job_cell_with_command_agent(server_state)
+    def test_server_job_rejects_wrong_or_missing_ssid(self, channel, topic, request_ssid):
+        server, engine, cell, _ = self._create_job_cell_with_command_agent("expected-ssid")
+        client = Client("site-1", "token-1")
+        server.client_manager = SimpleNamespace(clients={client.token: client})
         fl_ctx = MagicMock()
         fl_ctx.get_engine.return_value = engine
         engine.new_context = MagicMock(return_value=nullcontext(fl_ctx))
-        engine.dispatch = MagicMock()
-        request = new_cell_message(
-            {
-                MessageHeaderKey.TOPIC: "test_topic",
-                CellMessageHeaderKeys.SSID: request_ssid,
-            },
-            Shareable(),
-        )
+        engine.dispatch = MagicMock(return_value=Shareable())
+        request_cb = self._registered_request_cb(cell, channel)
 
-        result = aux_callback(request)
+        def return_code_for(ssid):
+            headers = {MessageHeaderKey.TOPIC: topic, CellMessageHeaderKeys.TOKEN: client.token}
+            if ssid is not None:
+                headers[CellMessageHeaderKeys.SSID] = ssid
+            return request_cb(new_cell_message(headers, Shareable())).get_header(MessageHeaderKey.RETURN_CODE)
 
-        assert result.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.AUTHENTICATION_ERROR
-        engine.dispatch.assert_not_called()
+        with patch.object(GetTaskCommand, "process", return_value=Shareable()) as get_task:
+            served = engine.dispatch if channel == CellChannel.AUX_COMMUNICATION else get_task
 
-    def test_hot_state_defaults_to_non_empty_session_id(self):
-        assert HotState().ssid == DEFAULT_SERVICE_SESSION_ID
+            assert return_code_for(request_ssid) == F3ReturnCode.AUTHENTICATION_ERROR
+            served.assert_not_called()
 
-    @pytest.mark.parametrize("server_state, expected", [(HotState(), ["extra_job"])])
-    def test_heart_beat_abort_jobs(self, server_state, expected):
+            assert return_code_for("expected-ssid") == F3ReturnCode.OK
+            served.assert_called_once()
+
+    def test_server_defaults_to_non_empty_session_id(self):
         with patch("nvflare.private.fed.server.fed_server.ServerEngine"):
             server = FederatedServer(
                 project_name="project_name",
@@ -947,7 +950,22 @@ class TestFederatedServer:
                 snapshot_persistor=MagicMock(),
             )
 
-            server.server_state = server_state
+        assert server.ssid == DEFAULT_SERVICE_SESSION_ID
+        assert isinstance(server.ssid, str) and server.ssid
+
+    def test_heart_beat_abort_jobs(self):
+        with patch("nvflare.private.fed.server.fed_server.ServerEngine"):
+            server = FederatedServer(
+                project_name="project_name",
+                min_num_clients=1,
+                max_num_clients=100,
+                cmd_modules=None,
+                heart_beat_timeout=600,
+                args=MagicMock(),
+                secure_train=False,
+                snapshot_persistor=MagicMock(),
+            )
+
             request = new_cell_message(
                 {
                     CellMessageHeaderKeys.TOKEN: "token",
@@ -960,7 +978,7 @@ class TestFederatedServer:
             )
 
             result = server.client_heartbeat(request)
-            assert result.get_header(CellMessageHeaderKeys.ABORT_JOBS, []) == expected
+            assert result.get_header(CellMessageHeaderKeys.ABORT_JOBS, []) == ["extra_job"]
 
     @pytest.mark.parametrize(
         "run_processes, exception_run_processes, expected",
@@ -1211,7 +1229,6 @@ class TestFederatedServer:
                 secure_train=False,
                 snapshot_persistor=MagicMock(),
             )
-            server.server_state = HotState()
             server.client_manager.disable_client("client_name")
 
             request = new_cell_message(
@@ -1243,7 +1260,6 @@ class TestFederatedServer:
                 secure_train=False,
                 snapshot_persistor=MagicMock(),
             )
-            server.server_state = HotState()
             private_key, public_key = generate_keys()
             cert = generate_cert(Identity("site-a", org="org_a"), Identity("root"), private_key, public_key)
             connection = MagicMock()
@@ -1618,12 +1634,11 @@ def test_registration_reply_retains_live_token_or_rejects_disconnected_transport
     server.engine = MagicMock()
     context = FLContext()
     server.engine.new_context.return_value = nullcontext(context)
-    server._ready_for_registration = MagicMock(return_value=None)
     server.client_manager = MagicMock()
     client = Client("relay-1", "proposed-token")
     client.set_fqcn("relay-1")
     server.client_manager.authenticate.return_value = client
-    server.server_state = SimpleNamespace(ssid="session")
+    server.ssid = "session"
     server.sign_auth_token = MagicMock(return_value="signature")
     server._generate_reply = lambda headers, payload, fl_ctx: payload
     server._non_regular_auth_clients = NonRegularAuthRegistry()
@@ -1643,6 +1658,7 @@ def test_registration_reply_retains_live_token_or_rejects_disconnected_transport
         assert server._non_regular_auth_clients.resolve("relay-1", "live-token") is None
         return
     assert result[CellMessageHeaderKeys.TOKEN] == "live-token"
+    assert result[CellMessageHeaderKeys.SSID] == "session"
     server.sign_auth_token.assert_called_once_with("relay-1", "live-token")
     assert server._non_regular_auth_clients.resolve("relay-1", "live-token") == "relay-1"
     assert server._non_regular_auth_clients.resolve("relay-1", "proposed-token") is None
