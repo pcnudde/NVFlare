@@ -72,6 +72,7 @@ from nvflare.private.fed.server import fed_server as fed_server_module
 from nvflare.private.fed.server import job_runner as job_runner_module
 from nvflare.private.fed.server import server_engine as server_engine_module
 from nvflare.private.fed.server.fed_server import FederatedServer
+from nvflare.private.fed.server.job_archive import ArchiveState
 from nvflare.private.fed.server.job_cmds import JobCommandModule
 from nvflare.private.fed.server.job_runner import JobRunner
 from nvflare.private.fed.server.message_send import ClientReply
@@ -800,6 +801,12 @@ class _JobStore:
         self._reach_step_of(new)
         return self._store.transition_status(jid, expected, new, fl_ctx, extra_meta=extra_meta)
 
+    def archive_empty_workspace(self, jid, fl_ctx):
+        """The ``archive`` step of the job's end: stores an empty workspace archive of the job."""
+        self._process.at("archive")
+        self.save_workspace(jid, b"", fl_ctx)
+        return ArchiveState.STORED
+
     def _reach_step_of(self, status):
         self._process.require_alive()
         if status == RunStatus.RUNNING:
@@ -807,6 +814,11 @@ class _JobStore:
         elif is_terminal_job_status(status):
             self._process.at("publish")
         self._process.require_alive()
+
+
+def _archive_workspace(job_manager, workspace, job_id, client_names, fl_ctx):
+    """In place of ``job_archive.archive_workspace``, as the job runner calls it with the job store of its process."""
+    return job_manager.archive_empty_workspace(job_id, fl_ctx)
 
 
 class _JobEvents(FLComponent):
@@ -874,7 +886,6 @@ class _ServerProcess:
         self.sweep = self.server._stop_event.loop
         runner, engine, as_worker = self.runner, self.engine, threads.as_worker
         runner._deploy_job = self._deploy
-        runner._save_workspace = self._archive
         runner._job_complete_process = as_worker("finalizer", runner._job_complete_process, self, loop=self.finalizer)
         runner.stop = self._waking(runner.stop)
         runner.stop_all_runs = self._waking(runner.stop_all_runs)
@@ -1014,12 +1025,6 @@ class _ServerProcess:
             detail["reason"] = command_data.get_header(ServerCommandKey.REASON)
         self._transport.to_server_job(job_id, command_name, **detail)
 
-    def _archive(self, fl_ctx, finished_state=None, job_id=None):
-        """In place of ``JobRunner._save_workspace``: stores an empty workspace archive of the job."""
-        job_id = job_id or fl_ctx.get_prop(FLContextKey.CURRENT_JOB_ID)
-        self.at("archive")
-        self.jobs.save_workspace(job_id, b"", fl_ctx)
-
 
 class SPScenario:
     """A server parent that a test drives through its real admin handlers and cell callbacks.
@@ -1065,6 +1070,7 @@ class SPScenario:
         self.timeline = Timeline()
         self._threads = _Threads(self.clock, monkeypatch)
         self._transport = FakeTransport(self.timeline, hold=self._threads.at)
+        monkeypatch.delenv("NVFL_JOB_STORE_ROOT", raising=False)
         self._store = StoreProbe(tmp_path / "store", self.timeline)
         self._hold_scans()
         self._workspace_root = os.fspath(tmp_path / "workspace")
@@ -1074,6 +1080,7 @@ class SPScenario:
         self._tokens = {}
         # The audit service belongs to the test process, not to the server that a scenario stops.
         monkeypatch.setattr(server_engine_module, "security_close", lambda: None)
+        monkeypatch.setattr(job_runner_module, "archive_workspace", _archive_workspace)
         self._server = self._new_server()
         try:
             self._server.start()

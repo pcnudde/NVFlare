@@ -87,6 +87,9 @@ class JobMetaKey(str, Enum):
     STUDY = "study"
     JOB_LAUNCHER_SPEC = "launcher_spec"
     JOB_OUTPUTS_STORED = "job_outputs_stored"  # set by the server: the outputs are stored apart from the workspace
+    END_CAUSE = "end_cause"  # set by the server: why the run ended, which decides the final status
+    SJ_EXIT = "sj_exit"  # set by the server: how the server job process of the run exited
+    ARCHIVE = "archive"  # set by the server: how far the workspace archive of the run got
 
     def __repr__(self):
         return self.value

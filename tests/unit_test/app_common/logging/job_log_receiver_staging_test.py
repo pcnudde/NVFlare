@@ -34,7 +34,7 @@ from nvflare.apis.workspace import Workspace
 from nvflare.app_common.logging.constants import LIVE_LOG_TOPIC, Channels
 from nvflare.app_common.logging.job_log_receiver import JobLogReceiver
 from nvflare.app_common.streamers.log_streamer import KEY_FILE_NAME
-from nvflare.private.fed.server.job_runner import JobRunner
+from nvflare.private.fed.server.job_archive import ArchiveState, archive_workspace, remove_archive_sources
 
 
 def _allowed_client(name: str = "trusted_client", allow: bool = True):
@@ -350,7 +350,9 @@ def test_active_log_survives_job_runner_workspace_cleanup(tmp_path, external_log
     receiver = JobLogReceiver()
     stream = {KEY_FILE_NAME: "log.txt", StreamContextKey.RC: rc}
     receiver._on_chunk_received(b"before cleanup\n", stream, fl_ctx)
-    JobRunner(str(tmp_path))._save_workspace(fl_ctx, job_id="trusted_job")
+    manager = fl_ctx.get_engine().get_component.return_value
+    assert archive_workspace(manager, workspace, "trusted_job", (), fl_ctx) is ArchiveState.STORED
+    remove_archive_sources(workspace, "trusted_job")
     assert not job_log_root.exists()
     receiver._on_chunk_received(b"after cleanup\n", stream, fl_ctx)
     receiver._on_stream_done(stream, fl_ctx)
@@ -359,7 +361,6 @@ def test_active_log_survives_job_runner_workspace_cleanup(tmp_path, external_log
     if os.name == "posix":
         assert path.stat().st_mode & 0o777 == 0o600
         assert path.parent.stat().st_mode & 0o777 == 0o700
-    manager = fl_ctx.get_engine().get_component.return_value
     if rc == ReturnCode.OK:
         manager.set_client_data.assert_called_once_with(
             "trusted_job", str(path), "trusted_client", f"{DataTypes.LOG.value}_log.txt", fl_ctx

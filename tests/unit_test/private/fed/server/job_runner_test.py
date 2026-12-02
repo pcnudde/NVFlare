@@ -13,8 +13,8 @@
 # limitations under the License.
 
 import json
-from contextlib import nullcontext
-from unittest.mock import ANY, MagicMock, call, patch
+from contextlib import contextmanager, nullcontext
+from unittest.mock import DEFAULT, MagicMock, call, patch
 
 import pytest
 
@@ -32,6 +32,7 @@ from nvflare.fuel.utils.zip_utils import zip_directory_to_file
 from nvflare.private.admin_defs import Message, MsgHeader, ReturnCode
 from nvflare.private.fed.resource_stats.archive_reader import WorkspaceResourceStatsReader
 from nvflare.private.fed.resource_stats.handoff import terminal_handoff_path, write_terminal_handoff
+from nvflare.private.fed.server.job_archive import ArchiveState
 from nvflare.private.fed.server.job_runner import JobRunner
 from nvflare.private.fed.server.message_send import ClientReply
 from tests.resource_stats_report_test_utils import _participant_summary
@@ -50,6 +51,25 @@ def _patch_job_runner_sleep(side_effect):
         "nvflare.private.fed.server.job_runner.time",
         **{"sleep.side_effect": side_effect, "monotonic.return_value": 0.0},
     )
+
+
+@contextmanager
+def _patch_workspace_archive(**archive):
+    """Replace the two steps of the workspace archive as the finalizer calls them; yields both stand-ins.
+
+    The archive step reports the workspace as stored unless the test says otherwise.
+    """
+    archive.setdefault("return_value", ArchiveState.STORED)
+    with (
+        patch("nvflare.private.fed.server.job_runner.archive_workspace", **archive) as archive_workspace,
+        patch("nvflare.private.fed.server.job_runner.remove_archive_sources") as remove_archive_sources,
+    ):
+        yield archive_workspace, remove_archive_sources
+
+
+def _archive_call(engine, ctx, job_id="job-1", client_names=()):
+    """The call with which the finalizer archives the workspace of a job whose meta lists the given clients."""
+    return call(engine.get_component.return_value, ctx.get_workspace.return_value, job_id, set(client_names), ctx)
 
 
 def _make_runner_inputs(num_clients=1):
@@ -355,12 +375,18 @@ def test_job_completion_reports_unsupported_archiving_without_retrying(tmp_path)
     engine.new_context.side_effect = lambda: nullcontext(ctx)
     job = MagicMock(job_id="job-1", run_aborted=True)
     runner.running_jobs = {"job-1": job}
-    runner._save_workspace = MagicMock(side_effect=ArchivePlatformUnsupported("no-follow operations unavailable"))
     runner.ask_to_stop = False
-    with _patch_job_runner_sleep(lambda _: setattr(runner, "ask_to_stop", True)):
+    with (
+        _patch_workspace_archive(side_effect=ArchivePlatformUnsupported("no-follow operations unavailable")) as (
+            archive,
+            remove_sources,
+        ),
+        _patch_job_runner_sleep(lambda _: setattr(runner, "ask_to_stop", True)),
+    ):
         runner._job_complete_process(engine)
 
-    runner._save_workspace.assert_called_once()
+    archive.assert_called_once()
+    remove_sources.assert_not_called()
     runner.log_exception.assert_not_called()
     assert "Workspace sources were retained" in runner.log_error.call_args.args[1]
     job_manager.set_status.assert_called_once_with("job-1", RunStatus.FINISHED_ABORTED, ctx)
@@ -404,7 +430,7 @@ def test_job_complete_process_retries_cleanup_without_resaving_workspace(tmp_pat
             runner.ask_to_stop = True
 
     with (
-        patch("nvflare.private.fed.server.job_runner.shutil.rmtree", side_effect=_fail_cleanup_once),
+        patch("nvflare.private.fed.server.job_archive.shutil.rmtree", side_effect=_fail_cleanup_once),
         _patch_job_runner_sleep(_stop_after_second_pass),
     ):
         runner._job_complete_process(engine)
@@ -445,7 +471,7 @@ def test_job_complete_process_publishes_status_after_persistent_cleanup_failure(
             runner.ask_to_stop = True
 
     with (
-        patch("nvflare.private.fed.server.job_runner.shutil.rmtree", side_effect=PermissionError("denied")) as rmtree,
+        patch("nvflare.private.fed.server.job_archive.shutil.rmtree", side_effect=PermissionError("denied")) as rmtree,
         patch(
             "nvflare.private.fed.server.job_runner.time",
             **{"sleep.side_effect": _stop_after_second_pass, "monotonic.side_effect": [0.0, 60.0]},
@@ -475,7 +501,6 @@ def test_job_complete_process_saves_workspace_before_publishing_aborted_status()
     runner = JobRunner(workspace_root="/tmp")
     runner._fire_job_lifecycle_event = MagicMock()
     runner.log_debug = MagicMock()
-    runner._save_workspace = MagicMock()
     runner.ask_to_stop = False
 
     engine = MagicMock()
@@ -494,25 +519,52 @@ def test_job_complete_process_saves_workspace_before_publishing_aborted_status()
     runner.running_jobs = {"job-1": job}
 
     parent = MagicMock()
-    parent.attach_mock(runner._save_workspace, "save_workspace")
     parent.attach_mock(job_manager.set_status, "set_status")
     parent.attach_mock(runner._fire_job_lifecycle_event, "fire_job_lifecycle_event")
 
     def _stop_after_first_pass(_):
         runner.ask_to_stop = True
 
-    with _patch_job_runner_sleep(_stop_after_first_pass):
+    with _patch_workspace_archive() as (archive, remove_sources), _patch_job_runner_sleep(_stop_after_first_pass):
+        parent.attach_mock(archive, "archive_workspace")
+        parent.attach_mock(remove_sources, "remove_archive_sources")
         runner._job_complete_process(engine)
 
+    workspace = completion_ctx.get_workspace.return_value
     completion_ctx.set_prop.assert_called_once_with(FLContextKey.CURRENT_JOB_ID, "job-1", sticky=False)
     assert parent.mock_calls == [
-        call.save_workspace(completion_ctx, ANY, "job-1"),
+        call.archive_workspace(job_manager, workspace, "job-1", set(), completion_ctx),
+        call.remove_archive_sources(workspace, "job-1"),
         call.set_status("job-1", RunStatus.FINISHED_ABORTED, completion_ctx),
         call.fire_job_lifecycle_event(EventType.JOB_ABORTED, "job-1", completion_ctx),
         call.fire_job_lifecycle_event(EventType.JOB_COMPLETED, "job-1", completion_ctx),
     ]
     engine.remove_exception_process.assert_called_once_with("job-1")
     assert "job-1" not in runner.running_jobs
+
+
+def test_job_complete_process_archives_with_the_running_jobs_client_names():
+    runner = JobRunner(workspace_root="/tmp")
+    runner.fire_event = MagicMock()
+    runner.log_debug = MagicMock()
+    runner.ask_to_stop = False
+    engine = MagicMock()
+    engine.run_processes = {}
+    engine.exception_run_processes = {}
+    completion_ctx = MagicMock()
+    engine.new_context.return_value = nullcontext(completion_ctx)
+    # the job's clients are known to the running job only; the stored job meta lacks them
+    job = MagicMock(job_id="job-1", run_aborted=True)
+    job.meta = {JobMetaKey.JOB_CLIENTS: [{"name": "site-1"}, {"name": "site-2"}]}
+    runner.running_jobs = {"job-1": job}
+
+    with (
+        _patch_workspace_archive() as (archive, _remove_sources),
+        _patch_job_runner_sleep(lambda _: setattr(runner, "ask_to_stop", True)),
+    ):
+        runner._job_complete_process(engine)
+
+    assert archive.call_args_list == [_archive_call(engine, completion_ctx, client_names={"site-1", "site-2"})]
 
 
 def test_get_finished_job_status_maps_aborted_launcher_return_code_to_finished_aborted():
@@ -940,7 +992,6 @@ def test_aborted_launcher_without_statistics_finishes_while_another_job_waits(tm
     runner.log_debug = MagicMock()
     runner.log_info = MagicMock()
     runner.abort_client_run = MagicMock()
-    runner._save_workspace = MagicMock()
     runner.ask_to_stop = False
 
     engine = MagicMock()
@@ -969,10 +1020,10 @@ def test_aborted_launcher_without_statistics_finishes_while_another_job_waits(tm
     def _stop_after_first_pass(_):
         runner.ask_to_stop = True
 
-    with _patch_job_runner_sleep(_stop_after_first_pass):
+    with _patch_workspace_archive() as (archive, _), _patch_job_runner_sleep(_stop_after_first_pass):
         runner._job_complete_process(engine)
 
-    runner._save_workspace.assert_called_once_with(completion_ctx, ANY, "job-1")
+    assert archive.call_args_list == [_archive_call(engine, completion_ctx)]
     job_manager.set_status.assert_called_once_with("job-1", RunStatus.FINISHED_ABORTED, completion_ctx)
     assert runner.fire_event.call_args_list == [
         call(EventType.JOB_ABORTED, completion_ctx),
@@ -988,7 +1039,6 @@ def test_job_complete_process_finalizes_server_outcome_after_client_outcome_grac
     runner.fire_event = MagicMock()
     runner.logger = MagicMock()
     runner.log_debug = MagicMock()
-    runner._save_workspace = MagicMock()
     runner.ask_to_stop = False
 
     engine = MagicMock()
@@ -1011,9 +1061,12 @@ def test_job_complete_process_finalizes_server_outcome_after_client_outcome_grac
         if sleep_count == 2:
             runner.ask_to_stop = True
 
-    with patch(
-        "nvflare.private.fed.server.job_runner.time",
-        **{"sleep.side_effect": _stop_after_second_pass, "monotonic.side_effect": [0.0, 2.0]},
+    with (
+        _patch_workspace_archive(),
+        patch(
+            "nvflare.private.fed.server.job_runner.time",
+            **{"sleep.side_effect": _stop_after_second_pass, "monotonic.side_effect": [0.0, 2.0]},
+        ),
     ):
         runner._job_complete_process(engine)
 
@@ -1029,7 +1082,6 @@ def test_bad_server_handoff_preserves_client_reports_at_job_completion(tmp_path,
     runner.fire_event = MagicMock()
     runner.log_debug = MagicMock()
     runner.log_exception = MagicMock()
-    runner._save_workspace = MagicMock()
     run_dir = tmp_path / "run_job-1"
     runner.resource_stats.start_job("job-1", ["site-1"], run_dir)
     client = _participant_summary()
@@ -1054,7 +1106,10 @@ def test_bad_server_handoff_preserves_client_reports_at_job_completion(tmp_path,
     engine.new_context.return_value = nullcontext(completion_ctx)
     runner.running_jobs = {"job-1": MagicMock(job_id="job-1", run_aborted=False)}
 
-    with _patch_job_runner_sleep(lambda _: setattr(runner, "ask_to_stop", True)):
+    with (
+        _patch_workspace_archive() as (archive, _),
+        _patch_job_runner_sleep(lambda _: setattr(runner, "ask_to_stop", True)),
+    ):
         runner._job_complete_process(engine)
 
     summary = json.loads((run_dir / "resource_stats" / "resource_summary.json").read_text())
@@ -1064,7 +1119,7 @@ def test_bad_server_handoff_preserves_client_reports_at_job_completion(tmp_path,
     assert entries["server"]["status"] == "missing"
     assert entries["site-1"]["reported_at"] == client["reported_at"]
     assert not path.exists()
-    runner._save_workspace.assert_called_once_with(completion_ctx, ANY, "job-1")
+    assert archive.call_args_list == [_archive_call(engine, completion_ctx)]
     engine.get_component.return_value.set_status.assert_called_once_with(
         "job-1", RunStatus.FINISHED_COMPLETED, completion_ctx
     )
@@ -1076,7 +1131,6 @@ def test_job_complete_process_contains_resource_stats_finalization_write_failure
     runner.fire_event = MagicMock()
     runner.log_debug = MagicMock()
     runner.log_exception = MagicMock()
-    runner._save_workspace = MagicMock()
     runner._accept_server_resource_report = MagicMock()
     runner._fire_job_lifecycle_event = MagicMock()
     runner.ask_to_stop = False
@@ -1103,14 +1157,14 @@ def test_job_complete_process_contains_resource_stats_finalization_write_failure
     def _stop_after_first_pass(_):
         runner.ask_to_stop = True
 
-    with _patch_job_runner_sleep(_stop_after_first_pass) as clock:
+    with _patch_workspace_archive() as (archive, _), _patch_job_runner_sleep(_stop_after_first_pass) as clock:
         runner._job_complete_process(engine)
 
     runner.resource_stats.finalize_job.assert_called_once_with("job-1")
     clock.sleep.assert_called_once_with(1.0)
     runner._accept_server_resource_report.assert_called_once_with("job-1", completion_ctx)
     runner.resource_stats.discard_job_artifacts.assert_called_once_with("job-1")
-    runner._save_workspace.assert_called_once_with(completion_ctx, ANY, "job-1")
+    assert archive.call_args_list == [_archive_call(engine, completion_ctx)]
     job_manager.set_status.assert_called_once_with("job-1", RunStatus.FINISHED_ABORTED, completion_ctx)
     runner._fire_job_lifecycle_event.assert_has_calls(
         [
@@ -1130,7 +1184,6 @@ def test_job_completion_retires_parent_peers_after_final_report_archive_and_stat
     runner.log_debug = MagicMock()
     runner._get_finished_job_status = MagicMock(return_value=RunStatus.FINISHED_COMPLETED)
     runner._accept_server_resource_report = MagicMock(side_effect=lambda *_args: order.append("accept"))
-    runner._save_workspace = MagicMock(side_effect=lambda *_args: order.append("archive"))
     runner.resource_stats = MagicMock()
     runner.resource_stats.has_missing_client_reports.return_value = False
     runner.resource_stats.finalize_job.side_effect = lambda *_args: order.append("finalize")
@@ -1151,7 +1204,12 @@ def test_job_completion_retires_parent_peers_after_final_report_archive_and_stat
         assert job_id in runner.running_jobs
         order.append("retire")
 
+    def archive(*_args):
+        order.append("archive")
+        return DEFAULT
+
     with (
+        _patch_workspace_archive(side_effect=archive),
         _patch_job_runner_sleep(lambda _seconds: setattr(runner, "ask_to_stop", True)),
         patch("nvflare.private.fed.server.job_runner.retire_job_traffic", side_effect=retire_before_unregister),
     ):
@@ -1166,7 +1224,6 @@ def test_job_complete_process_keeps_processing_jobs_when_save_workspace_fails():
     runner.fire_event = MagicMock()
     runner.log_debug = MagicMock()
     runner.log_exception = MagicMock()
-    runner._save_workspace = MagicMock(side_effect=[RuntimeError("storage unavailable"), None])
     runner.ask_to_stop = False
 
     engine = MagicMock()
@@ -1191,10 +1248,16 @@ def test_job_complete_process_keeps_processing_jobs_when_save_workspace_fails():
     def _stop_after_first_pass(_):
         runner.ask_to_stop = True
 
-    with _patch_job_runner_sleep(_stop_after_first_pass):
+    with (
+        _patch_workspace_archive(side_effect=[RuntimeError("storage unavailable"), DEFAULT]) as (archive, _),
+        _patch_job_runner_sleep(_stop_after_first_pass),
+    ):
         runner._job_complete_process(engine)
 
-    assert runner._save_workspace.call_args_list == [call(first_ctx, ANY, "job-1"), call(second_ctx, ANY, "job-2")]
+    assert archive.call_args_list == [
+        _archive_call(engine, first_ctx, "job-1"),
+        _archive_call(engine, second_ctx, "job-2"),
+    ]
     runner.log_exception.assert_called_once()
     job_manager.set_status.assert_called_once_with("job-2", RunStatus.FINISHED_ABORTED, second_ctx)
     assert runner.fire_event.call_args_list == [
@@ -1213,7 +1276,6 @@ def test_job_complete_process_retries_save_without_recomputing_finished_status()
     runner.log_info = MagicMock()
     runner.log_exception = MagicMock()
     runner.abort_client_run = MagicMock()
-    runner._save_workspace = MagicMock(side_effect=[RuntimeError("storage unavailable"), None])
     runner.ask_to_stop = False
 
     engine = MagicMock()
@@ -1246,10 +1308,13 @@ def test_job_complete_process_retries_save_without_recomputing_finished_status()
         if sleep_count == 2:
             runner.ask_to_stop = True
 
-    with _patch_job_runner_sleep(_stop_after_second_pass):
+    with (
+        _patch_workspace_archive(side_effect=[RuntimeError("storage unavailable"), DEFAULT]) as (archive, _),
+        _patch_job_runner_sleep(_stop_after_second_pass),
+    ):
         runner._job_complete_process(engine)
 
-    assert runner._save_workspace.call_args_list == [call(first_ctx, ANY, "job-1"), call(second_ctx, ANY, "job-1")]
+    assert archive.call_args_list == [_archive_call(engine, first_ctx), _archive_call(engine, second_ctx)]
     runner.abort_client_run.assert_called_once_with("job-1", [], first_ctx)
     runner.log_exception.assert_called_once()
     job_manager.set_status.assert_called_once_with("job-1", RunStatus.FINISHED_ABORTED, second_ctx)
@@ -1270,7 +1335,6 @@ def test_job_complete_process_publishes_terminal_status_after_workspace_save_gra
     runner.log_exception = MagicMock()
     runner.log_info = MagicMock()
     runner.abort_client_run = MagicMock()
-    runner._save_workspace = MagicMock(side_effect=RuntimeError("storage unavailable"))
     runner.ask_to_stop = False
 
     engine = MagicMock()
@@ -1303,16 +1367,24 @@ def test_job_complete_process_publishes_terminal_status_after_workspace_save_gra
         if sleep_count == 2:
             runner.ask_to_stop = True
 
-    with patch(
-        "nvflare.private.fed.server.job_runner.time",
-        **{"sleep.side_effect": _stop_after_second_pass, "monotonic.side_effect": [0.0, 60.0]},
+    with (
+        _patch_workspace_archive(side_effect=RuntimeError("storage unavailable")) as (archive, remove_sources),
+        patch(
+            "nvflare.private.fed.server.job_runner.time",
+            **{"sleep.side_effect": _stop_after_second_pass, "monotonic.side_effect": [0.0, 60.0]},
+        ),
     ):
         runner._job_complete_process(engine)
 
-    assert runner._save_workspace.call_args_list == [call(first_ctx, ANY, "job-1"), call(second_ctx, ANY, "job-1")]
+    assert archive.call_args_list == [_archive_call(engine, first_ctx), _archive_call(engine, second_ctx)]
+    remove_sources.assert_not_called()
     runner.abort_client_run.assert_called_once_with("job-1", [], first_ctx)
     runner.log_exception.assert_called_once()
-    runner.log_error.assert_called_once()
+    runner.log_error.assert_called_once_with(
+        second_ctx,
+        "Workspace archival for finished job (job-1) kept failing for 60 seconds; publishing terminal status without "
+        "archived artifacts: RuntimeError: storage unavailable",
+    )
     job_manager.set_status.assert_called_once_with("job-1", RunStatus.FINISHED_EXECUTION_EXCEPTION, second_ctx)
     runner.fire_event.assert_called_once_with(EventType.JOB_COMPLETED, second_ctx)
     engine.remove_exception_process.assert_called_once_with("job-1")
@@ -1325,7 +1397,6 @@ def test_job_complete_process_retries_status_publish_without_resaving_workspace(
     runner.fire_event = MagicMock()
     runner.log_debug = MagicMock()
     runner.log_exception = MagicMock()
-    runner._save_workspace = MagicMock()
     runner.ask_to_stop = False
 
     engine = MagicMock()
@@ -1353,10 +1424,14 @@ def test_job_complete_process_retries_status_publish_without_resaving_workspace(
         if sleep_count == 2:
             runner.ask_to_stop = True
 
-    with _patch_job_runner_sleep(_stop_after_second_pass):
+    with (
+        _patch_workspace_archive() as (archive, remove_sources),
+        _patch_job_runner_sleep(_stop_after_second_pass),
+    ):
         runner._job_complete_process(engine)
 
-    runner._save_workspace.assert_called_once_with(first_ctx, ANY, "job-1")
+    assert archive.call_args_list == [_archive_call(engine, first_ctx)]
+    remove_sources.assert_called_once_with(first_ctx.get_workspace.return_value, "job-1")
     assert job_manager.set_status.call_args_list == [
         call("job-1", RunStatus.FINISHED_ABORTED, first_ctx),
         call("job-1", RunStatus.FINISHED_ABORTED, second_ctx),

@@ -29,6 +29,7 @@ from nvflare.private.fed.app.client import worker_process
 from nvflare.private.fed.app.server import runner_process
 from nvflare.private.fed.resource_stats.handoff import LAUNCH_GENERATION_OPTION
 from nvflare.private.fed.server import job_runner
+from nvflare.private.fed.server.job_archive import ArchiveState
 
 
 class _StartupObserved(Exception):
@@ -185,7 +186,7 @@ def test_parent_finalizes_before_archive_and_terminal_publication(failure_stage,
     engine.get_component.return_value = manager
     engine.run_processes = {}
     engine.exception_run_processes = {}
-    runner.running_jobs = {"job-1": SimpleNamespace(job_id="job-1", run_aborted=True)}
+    runner.running_jobs = {"job-1": SimpleNamespace(job_id="job-1", run_aborted=True, meta={})}
     runner.resource_stats.start_job("job-1", [], str(tmp_path))
     original_finalize = runner.resource_stats.finalize_job
 
@@ -197,6 +198,7 @@ def test_parent_finalizes_before_archive_and_terminal_publication(failure_stage,
         events.append("archive")
         if failure_stage == "archive" and events.count("archive") == 1:
             raise OSError("archive not ready")
+        return ArchiveState.STORED
 
     def publish(*_):
         events.append("status")
@@ -213,7 +215,8 @@ def test_parent_finalizes_before_archive_and_terminal_publication(failure_stage,
             assert runner._finished_job_states["job-1"].resource_stats_finalized is True
 
     monkeypatch.setattr(runner.resource_stats, "finalize_job", finalize)
-    monkeypatch.setattr(runner, "_save_workspace", archive)
+    monkeypatch.setattr(job_runner, "archive_workspace", archive)
+    monkeypatch.setattr(job_runner, "remove_archive_sources", lambda *_: None)
     manager.set_status.side_effect = publish
     monkeypatch.setattr(job_runner, "time", SimpleNamespace(sleep=next_pass, monotonic=lambda: 0.0))
     runner._job_complete_process(engine)

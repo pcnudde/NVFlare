@@ -12,17 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import io
 import os
-import posixpath
-import shutil
 import threading
 import time
-import zipfile
 from dataclasses import dataclass
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Tuple
 
-from nvflare.apis.client import Client, ClientDictKey
+from nvflare.apis.client import Client
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
@@ -34,11 +30,9 @@ from nvflare.apis.fl_constant import (
     SiteType,
     SystemComponents,
     SystemConfigs,
-    WorkspaceConstants,
 )
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import ALL_SITES, Job, JobMetaKey, RunStatus
-from nvflare.apis.job_def_manager_spec import JobDefManagerSpec
 from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.apis.job_scheduler_spec import DispatchInfo
 from nvflare.apis.workspace import Workspace
@@ -64,7 +58,12 @@ from nvflare.private.fed.resource_stats.handoff import (
 )
 from nvflare.private.fed.resource_stats.message_traffic import retire_job_traffic
 from nvflare.private.fed.server.admin import check_client_replies
-from nvflare.private.fed.server.job_outputs import link_job_outputs
+from nvflare.private.fed.server.job_archive import (
+    ArchiveState,
+    archive_workspace,
+    job_client_names,
+    remove_archive_sources,
+)
 from nvflare.private.fed.utils.app_deployer import AppDeployer
 from nvflare.private.fed.utils.fed_utils import extract_participants, require_signed_jobs, set_message_security_data
 from nvflare.private.fed.utils.job_cert_utils import (
@@ -72,7 +71,6 @@ from nvflare.private.fed.utils.job_cert_utils import (
     JobCertError,
     load_job_cert_issuer,
     pack_job_cert_header,
-    remove_job_cert,
     write_job_cert,
 )
 from nvflare.security.logging import secure_format_exception
@@ -87,9 +85,20 @@ class _FinishedJobState:
     resource_stats_finalized: bool = False
     workspace_archival_complete: bool = False
     workspace_save_started_at: float | None = None
-    workspace_archive_written: bool = False
-    workspace_archive_sources: Tuple[str, ...] = ()
+    archive: ArchiveState = ArchiveState.NONE
     report_deadline: float | None = None
+
+
+def _archive_finished_job(job_manager, job: Job, finished_state: _FinishedJobState, fl_ctx: FLContext):
+    """Archives the workspace of a finished job and removes its folders; a repeated call goes on where it failed."""
+    workspace = fl_ctx.get_workspace()
+    if finished_state.archive is ArchiveState.NONE:
+        finished_state.archive = archive_workspace(
+            job_manager, workspace, job.job_id, job_client_names(job.meta), fl_ctx
+        )
+    if finished_state.archive is ArchiveState.STORED:
+        remove_archive_sources(workspace, job.job_id)
+        finished_state.archive = ArchiveState.DONE
 
 
 def _send_to_clients(admin_server, client_sites: List[str], engine, message, timeout=None, optional=False):
@@ -654,7 +663,7 @@ class JobRunner(FLComponent):
                                                 )
                                     finished_state.resource_stats_finalized = True
                                 try:
-                                    self._save_workspace(completion_ctx, finished_state, job.job_id)
+                                    _archive_finished_job(job_manager, job, finished_state, completion_ctx)
                                 except ArchivePlatformUnsupported as e:
                                     self.log_error(
                                         completion_ctx,
@@ -672,7 +681,7 @@ class JobRunner(FLComponent):
                                             f"{secure_format_exception(e)}",
                                         )
                                         continue
-                                    if finished_state.workspace_archive_written:
+                                    if finished_state.archive is ArchiveState.STORED:
                                         self.log_error(
                                             completion_ctx,
                                             f"Workspace cleanup for finished job ({job.job_id}) kept failing for "
@@ -756,157 +765,6 @@ class JobRunner(FLComponent):
             )
             self.abort_client_run(job.job_id, active_client_sites_names, fl_ctx)
         return self._classify_finished_job_status(run_process)
-
-    def _save_workspace(
-        self, fl_ctx: FLContext, finished_state: _FinishedJobState | None = None, job_id: str | None = None
-    ):
-        if job_id is None:
-            job_id = fl_ctx.get_prop(FLContextKey.CURRENT_JOB_ID)
-        if finished_state and finished_state.workspace_archive_written:
-            ws_dirs = list(finished_state.workspace_archive_sources)
-        else:
-            workspace = fl_ctx.get_workspace()
-            run_dir, result_root, log_root, audit_root = workspace.get_job_archive_dirs(job_id)
-            # the archive is served by download_job; the job credential is dead and must not be in it
-            if not os.path.islink(run_dir) and os.path.isdir(run_dir):
-                remove_job_cert(run_dir)
-
-            ws_dirs = []
-            seen_paths = set()
-            for path in (run_dir, result_root, log_root, audit_root):
-                if path in seen_paths:
-                    continue
-                seen_paths.add(path)
-                if os.path.islink(path) or not os.path.isdir(path):
-                    self.log_warning(fl_ctx, f"Skipping unavailable workspace archive source for job {job_id}: {path}")
-                    continue
-                ws_dirs.append(path)
-
-            if not ws_dirs:
-                self.log_warning(fl_ctx, f"No workspace archive sources are available for finished job {job_id}")
-                return
-
-            engine = fl_ctx.get_engine()
-            job_manager = engine.get_component(SystemComponents.JOB_MANAGER)
-            # the job's outputs are stored apart from the rest, so each file is stored once
-            split = self._save_job_outputs(job_manager, job_id, ws_dirs, fl_ctx)
-            try:
-                location = job_manager.save_workspace(job_id, split.rest_dirs if split else ws_dirs, fl_ctx)
-            finally:
-                if split:
-                    self._remove_links(split, job_id, fl_ctx)
-            if finished_state:
-                # Latch the successful archive publication before cleanup so a cleanup retry cannot rewrite it from
-                # sources that an earlier cleanup attempt may have partially removed.
-                finished_state.workspace_archive_written = True
-                finished_state.workspace_archive_sources = tuple(ws_dirs)
-            self.log_debug(fl_ctx, f"Workspace {ws_dirs} saved to {location}")
-
-        # Only remove sources after the complete set has been archived successfully.
-        for d in ws_dirs:
-            try:
-                shutil.rmtree(d)
-            except FileNotFoundError:
-                self.log_warning(fl_ctx, f"Workspace archive source disappeared before cleanup for job {job_id}: {d}")
-
-    def _save_job_outputs(self, job_manager, job_id: str, ws_dirs: list, fl_ctx: FLContext):
-        """Store the job's outputs as their own archive, and return the split for the workspace archive.
-
-        The outputs and the rest of the workspace are named by folders of hard links beside the workspace folders,
-        so each file is stored once and the workspace folders are never changed. The outputs are linked and stored
-        first; the rest is then linked from a fresh walk, so a file created or replaced meanwhile is archived as it
-        is. The job's meta records that the outputs are stored apart (``job_outputs_stored``), which downloads rely
-        on. A retry rebuilds the links from the same files; a crash leaves only extra links behind.
-
-        The outputs are the files the job produced: everything but the unchanged files of the server app deployed
-        with it, its job files, and the server's logs and system files.
-
-        Returns:
-            The split, whose rest folders the workspace archive is built from; or None, in which case the workspace
-            folders are archived whole.
-        """
-        if getattr(type(job_manager), "save_job_outputs", None) is JobDefManagerSpec.save_job_outputs:
-            return None  # the job store does not store outputs apart
-        split = None
-        job = None
-        recorded = False  # whether the record may have been set, even if setting it raised
-        try:
-            job = job_manager.get_job(job_id, fl_ctx)
-            if not job:
-                # its deployed app is unknown: store the workspace whole, and clear a record an earlier attempt may
-                # have left
-                self.log_debug(fl_ctx, f"Job {job_id} cannot be read; storing its workspace whole")
-            else:
-                split = link_job_outputs(
-                    ws_dirs, self._deployed_files(job, fl_ctx), self._job_client_names(job_id, job)
-                )
-                if not split:
-                    self.log_info(fl_ctx, f"The outputs of job {job_id} are kept in its workspace archive")
-                elif not job_manager.save_job_outputs(job_id, split.output_dirs, fl_ctx):
-                    self.log_info(fl_ctx, f"The job store did not save the outputs of job {job_id} apart")
-                else:
-                    split.link_rest()
-                    # downloads rely on this record, not on listing components, to know the workspace lacks them
-                    recorded = True
-                    job_manager.update_meta(job_id, {JobMetaKey.JOB_OUTPUTS_STORED.value: True}, fl_ctx)
-                    self.log_debug(fl_ctx, f"{len(split.found)} outputs of job {job_id} saved")
-                    return split
-        except Exception as e:
-            self.log_warning(fl_ctx, f"Cannot save the outputs of job {job_id}: {secure_format_exception(e)}")
-        if split:
-            self._remove_links(split, job_id, fl_ctx)
-        self._clear_job_outputs_stored(job_manager, job, job_id, fl_ctx, recorded)
-        return None
-
-    def _job_client_names(self, job_id: str, stored_job: Job) -> Set[str]:
-        """The names of the job's clients, whose streamed logs the server keeps in ``<client>/`` folders.
-
-        Recorded in the running job's meta when the job started (the stored meta may lack them).
-        """
-        with self.lock:
-            running_job = self.running_jobs.get(job_id)
-        for job in (running_job, stored_job):
-            clients = job.meta.get(JobMetaKey.JOB_CLIENTS) if job else None
-            if isinstance(clients, list) and clients:
-                return {
-                    c.get(ClientDictKey.NAME)
-                    for c in clients
-                    if isinstance(c, dict) and isinstance(c.get(ClientDictKey.NAME), str)
-                }
-        return set()
-
-    @staticmethod
-    def _deployed_files(job: Job, fl_ctx: FLContext) -> Dict[str, Tuple[int, int]]:
-        """Run-folder path -> (size, CRC-32) of each file deployed with the job's server app, read from the stored job.
-
-        Raises when the app cannot be read: without this list, the job's own files would count as its outputs.
-        """
-        app_folder = WorkspaceConstants.APP_PREFIX + SiteType.SERVER
-        for app_name, participants in job.get_deployment().items():
-            sites = extract_participants(participants)
-            if SiteType.SERVER in sites or any(s.upper() == ALL_SITES for s in sites):
-                with zipfile.ZipFile(io.BytesIO(job.get_application(app_name, fl_ctx))) as z:
-                    return {
-                        posixpath.join(app_folder, info.filename): (info.file_size, info.CRC)
-                        for info in z.infolist()
-                        if not info.is_dir()
-                    }
-        return {}
-
-    def _clear_job_outputs_stored(self, job_manager, job, job_id: str, fl_ctx: FLContext, recorded: bool = False):
-        # an earlier attempt stored outputs apart, or this one may have recorded it before failing; this attempt
-        # archives the workspace whole, so downloads must not use that outputs archive. When the job could not be
-        # read, clear it anyway.
-        if not recorded and job is not None and job.meta.get(JobMetaKey.JOB_OUTPUTS_STORED.value) is not True:
-            return
-        # Not caught: if the record cannot be cleared, the archival fails and is retried, rather than leave an older
-        # outputs archive authoritative over this whole workspace.
-        job_manager.update_meta(job_id, {JobMetaKey.JOB_OUTPUTS_STORED.value: False}, fl_ctx)
-
-    def _remove_links(self, split, job_id: str, fl_ctx: FLContext):
-        failed = split.remove()
-        if failed:
-            self.log_warning(fl_ctx, f"Cannot remove output link folders of job {job_id}: {failed}")
 
     def run(self, fl_ctx: FLContext):
         """Starts job runner."""
