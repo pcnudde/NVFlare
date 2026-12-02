@@ -18,7 +18,6 @@ import os
 import socket
 import threading
 import time
-from abc import ABC, abstractmethod
 from threading import Lock
 from typing import Dict, List, Optional
 
@@ -143,7 +142,7 @@ def _normalize_admin_host(host: str) -> str:
     return normalized_host
 
 
-class BaseServer(ABC):
+class BaseServer:
     def __init__(
         self,
         project_name=None,
@@ -168,15 +167,11 @@ class BaseServer(ABC):
         self.cell = None
         self.admin_server = None
         self.lock = Lock()
-        self.snapshot_lock = Lock()
-        self.fl_ctx = FLContext()
-        self.platform = None
         self.shutdown_period = shutdown_period
 
         self.shutdown = False
         self.status = ServerStatus.NOT_STARTED
 
-        self.abort_signal = None
         self.executor = None
 
         self.logger = get_obj_logger(self)
@@ -191,10 +186,6 @@ class BaseServer(ABC):
 
     def get_cell(self):
         return self.cell
-
-    @abstractmethod
-    def remove_client_data(self, token):
-        pass
 
     def close(self):
         """Shutdown the server."""
@@ -327,7 +318,6 @@ class BaseServer(ABC):
 
     def logout_client(self, token):
         client = self.client_manager.remove_client(token)
-        self.remove_client_data(token)
         if self.admin_server:
             self.admin_server.client_dead(token)
         self.notify_dead_client(client)
@@ -394,16 +384,7 @@ class FederatedServer(BaseServer):
             shutdown_period=shutdown_period,
         )
 
-        self.contributed_clients = {}
-        self.tokens = None
-        self.round_started = time.time()
-
-        with self.lock:
-            self.reset_tokens()
-
         self.cmd_modules = cmd_modules
-
-        self.builder = None
 
         self.engine = self._create_server_engine(args)
         self.run_manager = None
@@ -411,14 +392,12 @@ class FederatedServer(BaseServer):
         self.command_agent = None
         self.check_engine_frequency = check_engine_frequency
 
-        self.processors = {}
         self.runner_config = None
         self.secure_train = secure_train
 
         self.workspace = args.workspace
         if isinstance(self.workspace, str):
             self.client_manager.set_disabled_clients_file(os.path.join(self.workspace, "disabled_clients.json"))
-        self.snapshot_location = None
         self.ssid: str = DEFAULT_SERVICE_SESSION_ID
 
         self.reg_lock = threading.Lock()
@@ -746,33 +725,6 @@ class FederatedServer(BaseServer):
 
         return cell
 
-    # @property
-    def task_meta_info(self, client_name):
-        """Task meta information.
-
-        The model_meta_info uniquely defines the current model,
-        it is used to reject outdated client's update.
-        """
-        meta_info = {
-            CellMessageHeaderKeys.PROJECT_NAME: self.project_name,
-            CellMessageHeaderKeys.CLIENT_NAME: client_name,
-        }
-        return meta_info
-
-    def remove_client_data(self, token):
-        self.tokens.pop(token, None)
-
-    def reset_tokens(self):
-        """Reset the token set.
-
-        After resetting, each client can take a token
-        and start fetching the current global model.
-        This function is not thread-safe.
-        """
-        self.tokens = dict()
-        for token, client in self.get_all_clients().items():
-            self.tokens[token] = self.task_meta_info(client.name)
-
     def _before_service(self, fl_ctx: FLContext):
         # before the service processing
         fl_ctx.remove_prop(FLContextKey.COMMUNICATION_ERROR)
@@ -921,10 +873,8 @@ class FederatedServer(BaseServer):
                             f"client {client.name} registered with site_config keys: "
                             f"{sorted(accepted_site_config.keys())}"
                         )
-                    if client_type == ClientType.REGULAR:
-                        self.tokens[client.token] = self.task_meta_info(client.name)
-                        if self.admin_server:
-                            self.admin_server.client_heartbeat(client.token, client.name, client.get_fqcn())
+                    if client_type == ClientType.REGULAR and self.admin_server:
+                        self.admin_server.client_heartbeat(client.token, client.name, client.get_fqcn())
 
                     token_signature = self.sign_auth_token(client.name, client.token)
 
@@ -1056,8 +1006,7 @@ class FederatedServer(BaseServer):
             client_fqcn = request.get_header(MessageHeaderKey.ORIGIN)
             if self.client_manager.is_client_disabled(client_name):
                 return make_cellnet_reply(rc=F3ReturnCode.UNAUTHENTICATED, error=f"Client '{client_name}' is disabled")
-            if self.client_manager.heartbeat(token, client_name, client_fqcn, fl_ctx, request=request):
-                self.tokens[token] = self.task_meta_info(client_name)
+            self.client_manager.heartbeat(token, client_name, client_fqcn, fl_ctx, request=request)
             unauthenticated = fl_ctx.get_prop(FLContextKey.UNAUTHENTICATED, None)
             if isinstance(unauthenticated, str) and unauthenticated:
                 return make_cellnet_reply(rc=F3ReturnCode.UNAUTHENTICATED, error=str(unauthenticated))

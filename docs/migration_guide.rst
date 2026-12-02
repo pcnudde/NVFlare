@@ -267,6 +267,15 @@ could reach:
   client's job outcome report, is removed. The server calls
   ``FederatedServer.process_job_outcome``; a subclass that overrides
   ``process_job_failure`` must override ``process_job_outcome`` instead.
+- ``FederatedServer`` loses ``tokens``, ``task_meta_info``, ``reset_tokens`` and
+  ``remove_client_data``: the server kept this per-client record up to date and
+  never read it. ``BaseServer`` no longer declares the abstract
+  ``remove_client_data`` and is no longer an abstract class. A subclass does
+  not have to define the method, and nothing calls it when a client is removed.
+- ``BaseServer`` loses the attributes ``snapshot_lock``, ``fl_ctx``,
+  ``platform`` and ``abort_signal``, and ``FederatedServer`` loses
+  ``contributed_clients``, ``round_started``, ``builder``, ``processors`` and
+  ``snapshot_location``. Each was assigned once and never read.
 - ``nvflare.private.fed.server.message_send.send_requests`` loses its ``job_id``
   argument.
 

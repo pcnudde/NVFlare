@@ -145,7 +145,6 @@ def test_registration_rejects_unexpected_cc_exceptions(stage, failure, caplog):
     server.client_manager.authenticate.return_value = Client(site, "registration-token")
     server.sign_auth_token = MagicMock(return_value="signature")
     server.project_name = "test-project"
-    server.tokens = {}
     server.admin_server = None
     server.ssid = "test-session"
 
@@ -168,7 +167,6 @@ def test_registration_rejects_unexpected_cc_exceptions(stage, failure, caplog):
     assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.UNAUTHENTICATED
     server.client_manager.authenticate.assert_not_called()
     server.sign_auth_token.assert_not_called()
-    assert not server.tokens
     if stage == "verification":
         issuer.generate_with_retry.assert_not_called()
         diagnostic = "CC verifier test"
@@ -343,11 +341,6 @@ def test_parent_accepts_server_job_and_simulator_self_heartbeat(parent_command_s
         server._set_job_aborted.assert_called_once_with("job-a")
 
 
-class _TestServer(BaseServer):
-    def remove_client_data(self, token):
-        pass
-
-
 @pytest.mark.parametrize(
     "enable_admin_listener, admin_port, admin_host, expected_root_urls",
     [
@@ -367,7 +360,7 @@ class _TestServer(BaseServer):
     ],
 )
 def test_base_server_deploy_admin_listener(enable_admin_listener, admin_port, admin_host, expected_root_urls):
-    server = _TestServer()
+    server = BaseServer()
     server_config = {"service": {"target": "localhost:8002", "scheme": "tcp"}}
     if admin_port is not None:
         server_config["admin_port"] = admin_port
@@ -391,7 +384,7 @@ def test_base_server_deploy_admin_listener(enable_admin_listener, admin_port, ad
 
 
 def test_insecure_non_loopback_admin_listener_emits_warning():
-    server = _TestServer()
+    server = BaseServer()
 
     with (
         patch("nvflare.private.fed.server.fed_server.Cell"),
@@ -413,7 +406,7 @@ def test_insecure_non_loopback_admin_listener_emits_warning():
 
 
 def test_advertised_admin_server_is_not_used_as_bind_host():
-    server = _TestServer()
+    server = BaseServer()
 
     with (
         patch("nvflare.private.fed.server.fed_server.Cell") as cell_cls,
@@ -437,7 +430,7 @@ def test_advertised_admin_server_is_not_used_as_bind_host():
 
 
 def test_non_loopback_ipv6_admin_host_is_rejected():
-    server = _TestServer()
+    server = BaseServer()
 
     with pytest.raises(ConfigError, match="IPv6 admin_host is not supported: 2001:db8::1"):
         server.deploy(
@@ -452,7 +445,7 @@ def test_non_loopback_ipv6_admin_host_is_rejected():
 
 
 def test_whitespace_padded_non_loopback_ipv6_admin_host_is_rejected():
-    server = _TestServer()
+    server = BaseServer()
 
     with pytest.raises(ConfigError, match="IPv6 admin_host is not supported"):
         server.deploy(
@@ -467,7 +460,7 @@ def test_whitespace_padded_non_loopback_ipv6_admin_host_is_rejected():
 
 
 def test_admin_host_requires_distinct_port_when_fl_listener_is_external():
-    server = _TestServer()
+    server = BaseServer()
 
     with pytest.raises(ConfigError, match="admin_port must differ from the FL service port"):
         server.deploy(
@@ -482,7 +475,7 @@ def test_admin_host_requires_distinct_port_when_fl_listener_is_external():
 
 @pytest.mark.parametrize("admin_host", ["", "   "])
 def test_empty_admin_host_is_rejected(admin_host):
-    server = _TestServer()
+    server = BaseServer()
 
     with pytest.raises(ConfigError, match="admin_host must not be empty"):
         server.deploy(
@@ -497,7 +490,7 @@ def test_empty_admin_host_is_rejected(admin_host):
 
 
 def test_non_string_admin_host_is_rejected_as_config_error():
-    server = _TestServer()
+    server = BaseServer()
 
     with pytest.raises(ConfigError, match="admin_host must be a string"):
         server.deploy(
@@ -512,7 +505,7 @@ def test_non_string_admin_host_is_rejected_as_config_error():
 
 
 def test_ipv6_loopback_admin_host_coercion_emits_warning():
-    server = _TestServer()
+    server = BaseServer()
 
     with (
         patch("nvflare.private.fed.server.fed_server.Cell"),
@@ -537,7 +530,7 @@ def test_ipv6_loopback_admin_host_coercion_emits_warning():
 
 
 def test_configured_ipv4_loopback_service_host_is_preserved():
-    server = _TestServer()
+    server = BaseServer()
 
     with (
         patch("nvflare.private.fed.server.fed_server.Cell") as cell_cls,
@@ -556,7 +549,7 @@ def test_configured_ipv4_loopback_service_host_is_preserved():
 
 
 def test_empty_service_host_preserves_wildcard_binding():
-    server = _TestServer()
+    server = BaseServer()
 
     with (
         patch("nvflare.private.fed.server.fed_server.Cell") as cell_cls,
@@ -575,7 +568,7 @@ def test_empty_service_host_preserves_wildcard_binding():
 
 
 def test_abbreviated_ipv4_loopback_service_host_is_not_exposed():
-    server = _TestServer()
+    server = BaseServer()
 
     with (
         patch("nvflare.private.fed.server.fed_server.Cell") as cell_cls,
@@ -594,7 +587,7 @@ def test_abbreviated_ipv4_loopback_service_host_is_not_exposed():
 
 
 def test_ipv4_mapped_ipv6_loopback_admin_host_is_normalized_consistently():
-    server = _TestServer()
+    server = BaseServer()
 
     with (
         patch("nvflare.private.fed.server.fed_server.Cell") as cell_cls,

@@ -319,10 +319,6 @@ class _FakeServer:
     def __init__(self):
         self.client_manager = _FakeClientManager()
         self.admin_server = None
-        self.removed_tokens = []
-
-    def remove_client_data(self, token):
-        self.removed_tokens.append(token)
 
 
 def test_disable_clients_reports_already_disabled_state():

@@ -605,7 +605,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
                 removed_tokens = self.server.client_manager.disable_client(client_name)
                 policy_applied = True
                 for token in removed_tokens:
-                    self.server.remove_client_data(token)
                     if self.server.admin_server:
                         self.server.admin_server.client_dead(token)
                 results.append(
@@ -647,8 +646,8 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
         return {"clients": results}
 
     def _remove_dead_client(self, token):
-        # Token removal is the operation; notification and data cleanup are later
-        # steps whose failure must not erase the already applied fact.
+        # Token removal is the operation; notifying the admin server is a later
+        # step whose failure must not erase the already applied fact.
         is_admin_removal = snapshot().command.rsplit(".", 1)[-1] == "remove_client"
         site = ""
         if is_admin_removal:
@@ -665,7 +664,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             outcome = "applied" if removed else "unchanged"
             record(f"client.remove.{outcome}", site=site, reason="active_entry")
         try:
-            self.server.remove_client_data(token)
             if self.server.admin_server:
                 self.server.admin_server.client_dead(token)
         except Exception:

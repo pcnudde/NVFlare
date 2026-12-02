@@ -71,7 +71,7 @@ def _manager(tmp_path):
 
 def _engine(manager):
     engine = ServerEngine.__new__(ServerEngine)
-    engine.server = SimpleNamespace(client_manager=manager, remove_client_data=MagicMock(), admin_server=MagicMock())
+    engine.server = SimpleNamespace(client_manager=manager, admin_server=MagicMock())
     engine.logger = MagicMock()
     return engine
 
@@ -153,7 +153,7 @@ def test_disable_persistence_precedes_cleanup_failure(tmp_path, audit_records):
     client = Client("site-1", "secret-token")
     manager.set_clients({client.token: client})
     engine = _engine(manager)
-    engine.server.remove_client_data.side_effect = RuntimeError("private-path")
+    engine.server.admin_server.client_dead.side_effect = RuntimeError("private-path")
     with _context("disable_client"), pytest.raises(RuntimeError):
         engine.disable_clients(["site-1"])
     assert manager.is_client_disabled("site-1")
@@ -203,7 +203,7 @@ def test_remove_command_preserves_validated_names_after_disconnect(tmp_path, aud
         if token == alive.token:
             conn.get_prop(module.TARGET_CLIENTS).pop(gone.token)
 
-    engine.server.remove_client_data.side_effect = cleanup
+    engine.server.admin_server.client_dead.side_effect = cleanup
     with _context("training.remove_client"):
         module.remove_client(conn, args)
         records = read()
@@ -212,7 +212,10 @@ def test_remove_command_preserves_validated_names_after_disconnect(tmp_path, aud
         assert "site=site-gone" in records[1]["message"]
         assert conn.buffer.data[-1][ProtoKey.TYPE] == ProtoKey.SUCCESS
         assert manager.clients == {}
-        assert [call.args[0] for call in engine.server.remove_client_data.call_args_list] == [alive.token, gone.token]
+        assert [call.args[0] for call in engine.server.admin_server.client_dead.call_args_list] == [
+            alive.token,
+            gone.token,
+        ]
 
         # A later direct engine call cannot reuse the command's target snapshot.
         assert engine.remove_clients([gone.token]) == ""
