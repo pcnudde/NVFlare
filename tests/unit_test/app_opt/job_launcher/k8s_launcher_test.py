@@ -2018,28 +2018,36 @@ class TestK8sJobLauncherLaunchJob:
         from nvflare.private.fed.client.client_executor import JobExecutor
         from nvflare.private.fed.client.client_status import ClientStatus
         from tests.client_executor_test_utils import attach_handle, register_run
+        from tests.timing_utils import wait_for
 
         patches = _make_k8s_launcher_patches()
         launcher, mock_api = self._setup(patches, pending_timeout=120)
         mock_api.read_namespaced_pod.return_value = _make_resource_pending_pod()
         mock_time.time.return_value = 0.0
         executor = JobExecutor(client=MagicMock(), startup="startup")
-        register_run(executor, _JOB_UUID, status=ClientStatus.STARTING)
+        run = register_run(executor, _JOB_UUID, status=ClientStatus.STARTING)
 
-        def abort(_seconds=None):
-            ClientEngine.abort_app(SimpleNamespace(client_executor=executor), _JOB_UUID)
-            mock_api.delete_namespaced_pod.assert_called_once()
+        def stop():
+            ClientEngine.stop_job(SimpleNamespace(client_executor=executor), _JOB_UUID, "aborted by server")
+
+        def stop_and_wait_for_the_kill(_seconds=None):
+            stop()
+            wait_for(lambda: mock_api.delete_namespaced_pod.call_count == 1)
 
         def register(handle):
             attach_handle(executor, _JOB_UUID, handle)
+            if abort_before_publish:
+                # The stop recorded before publication kills the runtime as soon as its handle is known.
+                wait_for(lambda: mock_api.delete_namespaced_pod.call_count == 1)
 
         context = _make_launch_fl_ctx()
         context.set_prop(FLContextKey.JOB_HANDLE_CALLBACK, register, private=True, sticky=False)
-        mock_time.sleep.side_effect = abort
+        mock_time.sleep.side_effect = stop_and_wait_for_the_kill
         try:
             if abort_before_publish:
-                executor.abort_app(_JOB_UUID)
+                stop()
             handle = launcher.launch_job(_make_launch_job_meta(), context)
+            run.join_threads()
             assert handle.poll() == JobReturnCode.ABORTED
             mock_api.delete_namespaced_pod.assert_called_once_with(
                 name=_EXPECTED_POD_NAME, namespace="test-ns", grace_period_seconds=0
@@ -4314,15 +4322,10 @@ def _monitor_cj(handle, tmp_path):
     replacement = MagicMock(spec=JobHandleSpec)
     replacement.poll.return_value = JobReturnCode.SUCCESS
 
-    def launch(fl_ctx):
-        assert fl_ctx.get_prop(FLContextKey.JOB_RESTART_HANDLE) is handle
-        return replacement
-
-    launches = stub_launches(executor, launch)
+    launches = stub_launches(executor, lambda _fl_ctx: replacement)
     # An abrupt CJ exit leaves no process.rc in CP's separate private workspace.
     run_monitor(executor, "job-1", client=client, workspace=str(tmp_path / "cp"), fl_ctx=ctx)
     assert not registered_jobs(executor)
-    assert ctx.get_prop(FLContextKey.JOB_RESTART_HANDLE) is None
     return launches.call_count, client.send_request_before_shutdown.call_args.kwargs["request"].payload
 
 

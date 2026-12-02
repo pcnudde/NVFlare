@@ -596,6 +596,11 @@ class ConfigVarName:
     # CJ: timeout for retrying status notification message from CJ to CP
     NOTIFY_CP_RETRY_TIMEOUT = "notify_cp_retry_timeout"
 
+    # client: after a client job reported its own end, a stop does not kill it before this long has passed, so
+    # that its end sequence (END_RUN handlers, log and result upload) can finish. Set in the site's resources
+    # or startup config.
+    CLIENT_JOB_END_TIMEOUT = "client_job_end_timeout"
+
     # SJ and CJ: per-msg timeout for streaming
     STREAMING_PER_REQUEST_TIMEOUT = "streaming_per_request_timeout"
 

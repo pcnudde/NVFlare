@@ -55,3 +55,24 @@ def test_deploy_hands_a_uuid_job_id_to_the_site_deployer(tmp_path):
     deployed = deployer.deploy.call_args.kwargs
     assert (deployed["job_id"], deployed["app_name"], deployed["job_meta"]) == (JOB_ID, "app", {"name": "job"})
     assert deployed["app_data"] == b"app content"
+
+
+@pytest.mark.parametrize("job_id", ["job-1", "simulate_job", JOB_ID.upper(), None])
+def test_delete_run_requires_uuid_job_id(tmp_path, job_id):
+    engine, _ = _engine_with_site_deployer(tmp_path)
+    engine.client_executor = MagicMock()
+
+    reply = engine.delete_run(job_id)
+
+    assert reply == f"{ERROR_MSG_PREFIX}: invalid job id"
+    engine.client_executor.delete_run.assert_not_called()
+
+
+def test_delete_run_hands_a_uuid_job_id_to_the_executor(tmp_path):
+    engine, _ = _engine_with_site_deployer(tmp_path)
+    engine.client_executor = MagicMock()
+
+    reply = engine.delete_run(JOB_ID)
+
+    engine.client_executor.delete_run.assert_called_once_with(JOB_ID, str(tmp_path / JOB_ID))
+    assert reply == f"Delete run folder: {tmp_path / JOB_ID}."

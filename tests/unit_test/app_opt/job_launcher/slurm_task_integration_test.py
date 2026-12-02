@@ -452,10 +452,8 @@ def test_cj_recovery_requires_proof_for_every_independent_execution(profile, lif
         native.can_restart.return_value = True
         assert handle.can_restart() is True
         handle.terminate()
-        handle._terminate_for_heartbeat_cleanup()
         handle.wait()
         native.terminate.assert_called_once_with()
-        native._terminate_for_heartbeat_cleanup.assert_called_once_with()
         native.wait.assert_called_once_with()
         assert handle.poll() == 1
 

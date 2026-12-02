@@ -12,9 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from nvflare.apis.fl_constant import FLContextKey, RunProcessKey
+from nvflare.apis.fl_constant import FLContextKey
 from nvflare.private.fed.client.client_engine import ClientEngine
-from nvflare.private.fed.client.client_status import ClientStatus
 from nvflare.private.fed.simulator.simulator_const import SimulatorConstants
 
 
@@ -23,17 +22,13 @@ class SimulatorParentClientEngine(ClientEngine):
         super().__init__(client, args, rank)
         fl_ctx = self.new_context()
         fl_ctx.set_prop(FLContextKey.SIMULATE_MODE, True, private=True, sticky=True)
-
-        self.client_executor.run_processes[SimulatorConstants.JOB_NAME] = {
-            RunProcessKey.JOB_HANDLE: None,
-            RunProcessKey.STATUS: ClientStatus.STARTED,
-        }
+        self._job_ids = {SimulatorConstants.JOB_NAME}
 
     def get_all_job_ids(self):
-        jobs = []
-        for job in self.client_executor.run_processes.keys():
-            jobs.append(job)
-        return jobs
+        return list(self._job_ids)
 
-    def abort_app(self, job_id: str) -> str:
-        return self.client_executor.run_processes.pop(job_id)
+    def stop_job(self, job_id: str, reason: str) -> str:
+        if job_id not in self._job_ids:
+            return "Client app already stopped."
+        self._job_ids.discard(job_id)
+        return "Abort signal has been sent to the client App."

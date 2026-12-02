@@ -44,7 +44,8 @@ class AbortAppProcessor(RequestProcessor):
         if not isinstance(engine, ClientEngineInternalSpec):
             raise TypeError("engine must be ClientEngineInternalSpec, but got {}".format(type(engine)))
         job_id = req.get_header(RequestHeader.JOB_ID)
-        result = engine.abort_app(job_id)
+        reason = req.get_header(RequestHeader.REASON) or "aborted by server"
+        result = engine.stop_job(job_id, reason)
         if not result:
             result = "OK"
         return ok_reply(topic=f"reply_{req.topic}", body=result)

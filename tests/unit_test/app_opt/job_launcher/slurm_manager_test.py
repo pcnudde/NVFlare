@@ -647,19 +647,14 @@ def test_terminal_squeue_row_moves_directly_to_accounting(tmp_path):
     assert not any(call[0] == "cancel" for call in adapter.calls)
 
 
-@pytest.mark.parametrize(
-    ("stop_method", "expected_result"),
-    [("terminate", JobReturnCode.ABORTED), ("_terminate_for_heartbeat_cleanup", JobReturnCode.SUCCESS)],
-    ids=["user_abort", "heartbeat_cleanup"],
-)
-def test_clean_completion_preserves_stop_intent(tmp_path, stop_method, expected_result):
+def test_clean_completion_preserves_stop_intent(tmp_path):
     clock = Clock()
     adapter = Adapter()
     adapter.live = _query(LookupStatus.NOT_FOUND)
     adapter.accounting_id = _query(LookupStatus.NOT_FOUND)
     manager = _manager(tmp_path, adapter, monotonic=clock)
     handle = manager.launch(_plan(tmp_path))
-    getattr(handle, stop_method)()
+    handle.terminate()
 
     adapter.accounting_id = _query(
         LookupStatus.FOUND,
@@ -667,7 +662,7 @@ def test_clean_completion_preserves_stop_intent(tmp_path, stop_method, expected_
     )
     clock.value = 7
 
-    assert handle.poll() == expected_result
+    assert handle.poll() == JobReturnCode.ABORTED
     assert not os.path.exists(handle.job_dir)
 
 
@@ -859,15 +854,13 @@ def test_real_slurm_handle_cancel_observation_fits_default_parent_cleanup_bound(
     import threading
 
     from nvflare.private.fed.client.client_executor import JobExecutor
-    from tests.client_executor_test_utils import register_run, roll_back_launch
-    from tests.timing_utils import ThreadGroup
+    from tests.client_executor_test_utils import on_retention, register_run
 
     adapter = Adapter()
     manager = _manager(tmp_path, adapter)
     manager.config = replace(manager.config, poll_interval=10.0)
     waiting = threading.Event()
-    completed = threading.Event()
-    results = []
+    unconfirmed = []
     active = adapter.active_by_id
 
     def query(*args, **kwargs):
@@ -888,25 +881,25 @@ def test_real_slurm_handle_cancel_observation_fits_default_parent_cleanup_bound(
     assert executor.job_launch_cleanup_timeout == handle.poll_interval == 10.0
     run = register_run(executor, "job-1", handle, client=executor.client, workspace=str(tmp_path), fl_ctx=MagicMock())
 
-    def cleanup():
-        results.append(roll_back_launch(executor, "job-1"))
-        completed.set()
-
     try:
-        with ThreadGroup() as threads:
+        with on_retention(executor, after=unconfirmed.append):
             try:
-                threads.start(cleanup)
+                monitor = run.start_monitor()
+                # The client job never checked in, so the stop cancels the allocation at once.
+                assert executor.stop_job("job-1", "launch failed")
                 assert waiting.wait(5)
-                # Completion watchdog, not a scheduler-release deadline. The former
-                # 10s wait cannot pass this guard; cancellation should requery in 1s.
-                assert completed.wait(5)
-                assert results == [True]
+                # Completion watchdog, not a scheduler-release deadline. A handle that waits a whole
+                # 10s poll interval cannot pass this guard; cancellation should requery in 1s.
+                monitor.join(5)
+                assert not monitor.is_alive()
+                assert run.released
+                assert not unconfirmed  # Never shown to the operator as "cleanup pending".
                 assert handle.terminal_result == JobReturnCode.ABORTED
                 assert not manager._handles
                 assert not Path(handle.job_dir).exists()
             finally:
                 # Drive genuine terminal scheduler evidence to wake the real handle,
-                # including when testing the old implementation's long wait.
+                # including when it would otherwise wait for its whole poll interval.
                 adapter.live = _query(LookupStatus.NOT_FOUND)
                 handle.accounting_last_query = float("-inf")
                 handle.poll()

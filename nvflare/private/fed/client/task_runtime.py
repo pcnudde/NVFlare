@@ -97,13 +97,6 @@ class JobHandleWithTaskWorkers(JobHandleSpec):
             return self.owner.terminate_cj()
         return self.handle.terminate()
 
-    def _terminate_for_heartbeat_cleanup(self):
-        self.owner.release()
-        if getattr(self.owner, "manage_cj", False):
-            return self.owner.terminate_cj()
-        cleanup = getattr(self.handle, "_terminate_for_heartbeat_cleanup", self.handle.terminate)
-        return cleanup()
-
     def can_restart(self):
         """Replace the CJ only after CP-owned workers have all settled."""
         if not self._allow_restart or self.handle.can_restart() is not True:

@@ -19,129 +19,161 @@ reported status, launch identity, monitor) and leaves the way JobExecutor stores
 """
 
 import threading
+import uuid
 from contextlib import contextmanager
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
-from nvflare.apis.fl_constant import RunProcessKey
-from nvflare.private.fed.client.client_executor import (
-    _ABORT_REQUESTED_KEY,
-    _RESTART_KEY,
-    _RUN_STATE_KEY,
-    JobExecutor,
-    _JobRestart,
-    _PendingJobHandle,
-    _RunPhase,
-    _RunState,
-)
-from tests.timing_utils import WAIT_TIMEOUT, join_thread
-
-NO_HANDLE = object()
+from nvflare.apis.job_launcher_spec import JobHandleSpec, JobProcessArgs, JobReturnCode
+from nvflare.private.fed.client import client_executor as subject
+from nvflare.private.fed.client.client_executor import CJReport, JobExecutor, _Execution, _Stop, _StopReason
+from nvflare.private.fed.client.client_status import ClientStatus
+from tests.timing_utils import WAIT_TIMEOUT, join_thread, wait_for
 
 _start_thread = threading.Thread.start
-_UNRESOLVED = {_RunPhase.CLEANUP_PENDING: "cleanup", _RunPhase.OBSERVATION_PENDING: "observation"}
+_MONITOR_THREAD_PREFIX = "cj-monitor-"
+_LAUNCHED = threading.Event()
+_LAUNCHED.set()
 
 
 class RunRecord:
     """What a JobExecutor holds for one run. It stays readable after the executor released the run."""
 
-    def __init__(self, executor, job_id, process):
+    def __init__(self, executor, run):
         self._executor = executor
-        self._job_id = job_id
-        self._process = process
+        self._run = run
 
     def __eq__(self, other):
-        return isinstance(other, RunRecord) and other._process is self._process
+        return isinstance(other, RunRecord) and other._run is self._run
 
     def __hash__(self):
-        return id(self._process)
-
-    @property
-    def _state(self):
-        return self._process[_RUN_STATE_KEY]
+        return id(self._run)
 
     @property
     def launch_id(self):
         """Identity of the current physical launch."""
-        return self._process[_RESTART_KEY].launch_id
+        return self._run.execution.launch_id
 
     @property
     def restart_attempts(self):
         """Replacement launches since the client job last reported ready."""
-        return self._process[_RESTART_KEY].attempts
+        return self._run.restart_attempts
 
     @property
     def launcher(self):
-        return self._process[_RESTART_KEY].launcher
-
-    @property
-    def held_handle(self):
-        """The handle object the executor passes to its own stop steps."""
-        return self._process[RunProcessKey.JOB_HANDLE]
+        return self._run.launcher
 
     @property
     def handle(self):
         """The handle the launcher published; None while the launch has not published one."""
-        return self.held_handle._job_handle
+        return self._run.execution.handle
 
     @property
     def cancel(self):
-        """The latest stop call on the handle; None when none was started."""
-        return self.held_handle.cancel_call
+        """The latest terminate call on the handle; None when none was started or a retry is due."""
+        return self._run.execution.cancel
+
+    @property
+    def observation(self):
+        """The latest wait call on the handle; None when none was started or a retry is due."""
+        return self._run.execution.observe
+
+    @property
+    def stop(self):
+        """The recorded stop (text, reason, kill_at); None when no stop was requested."""
+        return self._run.stop
 
     @property
     def stop_requested(self):
-        return self._process.get(_ABORT_REQUESTED_KEY, False)
+        return self._run.stop is not None
+
+    @property
+    def checked_in(self):
+        return self._run.execution.checked_in
+
+    @property
+    def report_at(self):
+        """Monotonic time at which the client job reported its end; None when it did not report."""
+        execution = self._run.execution
+        return execution.report_at if execution.report is not None else None
 
     @property
     def prior_attempt_incomplete(self):
-        return self._state.prior_attempt_incomplete
+        return self._run.prior_attempt_incomplete
 
     @property
     def admission(self):
         """(allocated resources, reservation token, resource manager) the run still owns."""
-        return self._state.monitor_args[2:5]
+        return self._run.allocated_resource, self._run.token, self._run.resource_manager
 
     @property
     def monitor(self):
         """The thread that observes the run; None when none was started."""
-        return self._state.monitor
-
-    @property
-    def handed_to_monitor(self):
-        return self._state.handoff.is_set()
+        return self._run.monitor
 
     @property
     def unresolved(self):
         """Why the executor retains the run: "cleanup" or "observation"; None when it does not."""
-        return _UNRESOLVED.get(self._state.phase)
+        if self._run.unresolved_since is None:
+            return None
+        return "cleanup" if self._run.stop is not None else "observation"
 
     @property
     def unresolved_since(self):
         """Monotonic time since which the executor retains the run; None when it does not."""
-        return self._state.cleanup_since
+        return self._run.unresolved_since
 
     @property
     def released(self):
-        return self._state.phase == _RunPhase.RELEASED
+        return self._executor.runs.get(self._run.job_id) is not self._run
 
-    def replace_wake(self, wake):
-        """Substitute the event the monitor sleeps on between retries."""
-        self._state.wake = wake
+    @property
+    def sleeps(self):
+        """The timeout of every sleep the monitor entered so far; None for a sleep that only an event ends.
+
+        The sleep record, wait_until_sleeping_for and wait_until_idle need a run created inside owned_monitors.
+        """
+        return self._run.wake.timeouts
+
+    def wake_monitor(self):
+        """Make the monitor look at the run again, as it does when a deadline passes."""
+        self._run.wake.set()
+
+    def wait_until_sleeping_for(self, timeout):
+        """Return once the monitor has handled every event so far and sleeps with the given timeout."""
+
+        def resting():
+            wake = self._run.wake
+            if not wake.idle or not wake.timeouts:
+                return False
+            current = wake.timeouts[-1]
+            return current is timeout if timeout is None or current is None else abs(current - timeout) < 1e-6
+
+        wait_for(resting, message=f"the monitor did not go to sleep for {timeout}; its sleeps: {self.sleeps[-5:]}")
+
+    def wait_until_idle(self):
+        """Return once the monitor has handled every event so far and sleeps. Returns the timeout of that sleep."""
+        wait_for(lambda: self._run.wake.idle, message="the monitor did not come to rest")
+        return self._run.wake.timeouts[-1]
 
     def start_monitor(self):
-        """Hand the run to a monitor thread."""
-        self._state.handoff.set()
-        self._executor._start_monitor(self._job_id, self._state)
+        """Hand a registered run to a monitor thread."""
+        self._run.monitor = threading.Thread(
+            target=self._executor._monitor,
+            args=(self._run, _LAUNCHED),
+            name=f"{_MONITOR_THREAD_PREFIX}{self._run.job_id}",
+            daemon=True,
+        )
+        self._run.monitor.start()
+        return self._run.monitor
 
     def run_monitor(self):
         """Enter the monitor on the calling thread with what the run was started or registered with."""
-        return self._executor._wait_child_process_finish(*self._state.monitor_args)
+        return self._executor._monitor(self._run, _LAUNCHED)
 
     def join_threads(self):
-        """Release the monitor from the start caller's decision; join it and the latest stop call."""
-        self._state.handoff.set()
-        cancel = self.cancel
-        for thread in (self.monitor, cancel.thread if cancel else None):
+        """Join the monitor and the latest launcher calls of the run."""
+        execution = self._run.execution
+        for thread in (self.monitor, *(call.thread for call in (execution.observe, execution.cancel) if call)):
             if thread is not None and thread.ident:
                 join_thread(thread)
 
@@ -165,106 +197,111 @@ def register_run(
     """Register a run with the executor without launching anything.
 
     Args:
-        handle: the handle the launcher published; None for a launch that has not published one; NO_HANDLE for
-            a registration that holds no handle at all.
-        status: the ClientStatus the client job last reported; None when nothing was recorded.
-        stop_requested: a stop of the run was already requested.
-        launch_id, launcher: launch identity and launcher of the run. A run registered with neither cannot be
-            replaced and has no resource-statistics generation.
+        handle: the handle the launcher published; None for a launch that has not published one.
+        status: the ClientStatus the client job last reported; None when it reported nothing.
+        stop_requested: the server already asked for the run to stop.
+        launch_id, launcher: launch identity and launcher of the run.
         workspace, fl_ctx, client, allocated_resource, token, resource_manager: what the run's monitor works
-            with. Needed by RunRecord.start_monitor, RunRecord.run_monitor and roll_back_launch; run_monitor
-            can also be given them directly.
+            with. Needed by RunRecord.start_monitor and RunRecord.run_monitor; run_monitor can also be given
+            them directly.
     """
-    process = {_RUN_STATE_KEY: _RunState()}
-    if handle is not NO_HANDLE:
-        held = _PendingJobHandle()
-        if handle is not None:
-            held.attach(handle)
-        process[RunProcessKey.JOB_HANDLE] = held
-    if status is not None:
-        process[RunProcessKey.STATUS] = status
-    if stop_requested:
-        process[_ABORT_REQUESTED_KEY] = True
-    if launch_id is not None or launcher is not None:
-        restart = _JobRestart(launcher if launcher is not None else Mock(), {}, {})
-        if launch_id is not None:
-            restart.launch_id = launch_id
-        process[_RESTART_KEY] = restart
-    if workspace is not None:
-        process[_RUN_STATE_KEY].monitor_args = (
-            client,
-            job_id,
-            allocated_resource,
-            token,
-            resource_manager,
-            workspace,
-            fl_ctx,
-        )
+    execution = _Execution(launch_id or uuid.uuid4().hex, handle=handle)
+    if status in (ClientStatus.STARTED, ClientStatus.READY, ClientStatus.STOPPED):
+        execution.checked_in = True
+    if status == ClientStatus.STOPPED:
+        execution.report = CJReport("", "", "")
+        execution.report_at = subject.time.monotonic()
+    run = subject._Run(
+        job_id=job_id,
+        launcher=launcher if launcher is not None else Mock(),
+        meta={},
+        args={
+            JobProcessArgs.OPTIONS: ("--set", ""),
+            JobProcessArgs.AUTH_TOKEN: ("-t", ""),
+            JobProcessArgs.TOKEN_SIGNATURE: ("-ts", ""),
+            JobProcessArgs.SSID: ("-d", ""),
+        },
+        client=client if client is not None else executor.client,
+        allocated_resource=allocated_resource,
+        token=token,
+        resource_manager=resource_manager,
+        workspace=workspace,
+        fl_ctx=fl_ctx if fl_ctx is not None else MagicMock(),
+        execution=execution,
+        replied=True,
+    )
     with executor.lock:
-        executor.run_processes[job_id] = process
-    return RunRecord(executor, job_id, process)
+        if stop_requested:
+            now = subject.time.monotonic()
+            run.stop = _Stop("stop requested", _StopReason.STOP_REQUESTED, executor._kill_time(execution, now))
+        executor.runs[job_id] = run
+    return RunRecord(executor, run)
 
 
 def run_record(executor, job_id):
     """The record of a registered run; None when the executor holds no registration for the job."""
-    process = executor.run_processes.get(job_id)
-    return None if process is None else RunRecord(executor, job_id, process)
+    run = executor.runs.get(job_id)
+    return None if run is None else RunRecord(executor, run)
 
 
 def is_registered(executor, job_id):
-    return job_id in executor.run_processes
+    return job_id in executor.runs
 
 
 def registered_jobs(executor):
     """Jobs with a registration. get_run_processes_keys() also lists released runs that are still finalizing."""
-    return list(executor.run_processes)
+    return list(executor.runs)
 
 
 def unregister_run(executor, job_id):
-    """Drop a registration behind the executor's back, as an operator reconciliation or an exited worker would."""
+    """Drop a registration behind the executor's back, as an operator reconciliation would."""
     with executor.lock:
-        executor.run_processes.pop(job_id)
+        executor.runs.pop(job_id)
 
 
 def reported_status(executor, job_id):
     """The ClientStatus the client job last reported; STOPPED for a job without a registration."""
-    return executor.get_status(job_id)
+    with executor.lock:
+        run = executor.runs.get(job_id)
+        return ClientStatus.STOPPED if run is None else executor._status(run.execution)
 
 
 def attach_handle(executor, job_id, handle):
-    """Publish a launcher's handle to a registered run and apply a stop that was requested before publication."""
-    saved_stop = executor.run_processes[job_id][RunProcessKey.JOB_HANDLE].attach(handle)
-    if saved_stop is not None:
-        executor.abort_app(job_id, heartbeat_cleanup=saved_stop)
+    """Publish a launcher's handle to a registered run, as the launch step does for the launcher."""
+    run = executor.runs[job_id]
+    executor._attach(run, run.execution, handle)
 
 
-def retain_cleanup(executor, job_id):
-    """Put a registered run into the state the executor keeps while its cleanup is unconfirmed."""
-    executor._retain_cleanup_owner(job_id)
+def retain_unresolved(executor, job_id, operation="cleanup"):
+    """Put a registered run into the state the executor keeps while its backend confirmed nothing.
+
+    Args:
+        operation: "cleanup" for a stopped run whose kill is unconfirmed; "observation" for a run nobody
+            stopped whose completion cannot be observed.
+    """
+    run = executor.runs[job_id]
+    if operation == "cleanup":
+        with executor.lock:
+            if run.stop is None:
+                run.stop = _Stop("stop requested", _StopReason.STOP_REQUESTED, subject.time.monotonic())
+    executor._mark_unresolved(run)
 
 
 @contextmanager
 def on_retention(executor, before=None, after=None):
     """Call before(job_id) and after(job_id) around each decision of the executor to retain an unconfirmed run."""
-    retain = executor._retain_cleanup_owner
+    mark = executor._mark_unresolved
 
-    def retained(job_id, expected_owner=None, **kwargs):
-        if before:
-            before(job_id)
-        retain(job_id, expected_owner, **kwargs)
-        if after:
-            after(job_id)
+    def marked(run):
+        first = run.unresolved_since is None
+        if first and before:
+            before(run.job_id)
+        mark(run)
+        if first and after:
+            after(run.job_id)
 
-    with patch.object(executor, "_retain_cleanup_owner", side_effect=retained):
+    with patch.object(executor, "_mark_unresolved", side_effect=marked):
         yield
-
-
-def roll_back_launch(executor, job_id):
-    """Cancel and observe a registered run as the start caller does after a failed launch.
-
-    Returns whether the runtime was confirmed gone within the executor's cleanup timeout.
-    """
-    return executor._cleanup_failed_launch(job_id, executor.run_processes[job_id][RunProcessKey.JOB_HANDLE])
 
 
 def run_monitor(
@@ -278,40 +315,46 @@ def run_monitor(
     workspace=None,
     fl_ctx=None,
 ):
-    """Run the completion monitor of a job on the calling thread.
+    """Run the monitor of a registered job on the calling thread, from supervision to release.
 
     Without a workspace the monitor works with what the run was started or registered with.
     """
-    if workspace is None:
-        return run_record(executor, job_id).run_monitor()
-    return executor._wait_child_process_finish(
-        client, job_id, allocated_resource, token, resource_manager, workspace, fl_ctx
-    )
+    run = executor.runs[job_id]
+    if workspace is not None:
+        run.client = client
+        run.allocated_resource = allocated_resource
+        run.token = token
+        run.resource_manager = resource_manager
+        run.workspace = workspace
+        run.fl_ctx = fl_ctx
+    return executor._monitor(run, _LAUNCHED)
 
 
 def monitor_until_unresolved(executor, job_id, **monitor_context):
     """Run the monitor on its own thread; return once it retains the run because completion is unconfirmed."""
     unresolved = threading.Event()
     with on_retention(executor, after=lambda _job_id: unresolved.set()):
-        thread = threading.Thread(target=run_monitor, args=(executor, job_id), kwargs=monitor_context)
+        thread = threading.Thread(
+            target=run_monitor,
+            args=(executor, job_id),
+            kwargs=monitor_context,
+            name=f"{_MONITOR_THREAD_PREFIX}{job_id}",
+            daemon=True,
+        )
+        executor.runs[job_id].monitor = thread
         thread.start()
-        assert unresolved.wait(5)
+        assert unresolved.wait(WAIT_TIMEOUT)
     return thread
 
 
 def is_monitor_thread(thread):
-    """Whether a thread about to be started is a run's completion monitor."""
-    return getattr(thread._target, "__name__", "") == "_wait_child_process_finish"
+    """Whether a thread about to be started is a run's monitor."""
+    return thread.name.startswith(_MONITOR_THREAD_PREFIX)
 
 
 def _leave_monitor_to_the_test(thread):
-    if is_monitor_thread(thread):
-        executor = thread._target.__self__
-        state = executor.run_processes[thread._args[1]][_RUN_STATE_KEY]
-        if state.phase == _RunPhase.MONITORING:
-            state.monitor = None
-            return
-    _start_thread(thread)
+    if not is_monitor_thread(thread):
+        _start_thread(thread)
 
 
 @contextmanager
@@ -321,49 +364,83 @@ def manual_monitor():
         yield
 
 
+class _MonitorAbandoned(BaseException):
+    """Ends a monitor whose test is over; it is not an error of the run."""
+
+
+class MonitorWake(threading.Event):
+    """The event a run's monitor sleeps on, with a record of its sleeps.
+
+    timeouts lists the timeout of every sleep the monitor entered: None for a sleep that only an event ends.
+    """
+
+    def __init__(self, abandoned):
+        super().__init__()
+        self._abandoned = abandoned
+        self._sleeping = False
+        self.timeouts = []
+
+    def wait(self, timeout=None):
+        if self._abandoned.is_set():
+            raise _MonitorAbandoned()
+        self.timeouts.append(timeout)
+        self._sleeping = True
+        try:
+            result = super().wait(timeout)
+        finally:
+            self._sleeping = False
+        if self._abandoned.is_set():
+            raise _MonitorAbandoned()
+        return result
+
+    @property
+    def idle(self):
+        """The monitor has handled every event so far and sleeps."""
+        return self._sleeping and not self.is_set()
+
+
 @contextmanager
 def owned_monitors(monkeypatch):
-    """Own the monitors and stop calls of every JobExecutor created inside; release and join them at exit.
+    """Own the monitors and launcher calls of every JobExecutor created inside; end and join them at exit.
 
-    Runtime gates remain the individual test's responsibility.
+    Runtime gates remain the individual test's responsibility: a launcher call a test left blocked fails the
+    join.
     """
-    executors = []
-    states = []
-    original_start_monitor = JobExecutor._start_monitor
-    original_init = JobExecutor.__init__
+    abandoned = threading.Event()
+    runs = []
+    calls = []
+    monitor = JobExecutor._monitor
 
-    def init(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        self.job_cleanup_poll_interval = 0.01
-        executors.append(self)
+    class OwnedRun(subject._Run):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.wake = MonitorWake(abandoned)
+            runs.append(self)
 
-    def start_monitor(self, job_id, state):
-        if all(existing is not state for existing in states):
-            states.append(state)
-        return original_start_monitor(self, job_id, state)
+    class OwnedCall(subject._Call):
+        def __init__(self, *args, **kwargs):
+            calls.append(self)
+            super().__init__(*args, **kwargs)
 
-    monkeypatch.setattr(JobExecutor, "__init__", init)
-    monkeypatch.setattr(JobExecutor, "_start_monitor", start_monitor)
+    def owned_monitor(self, run, first_launch_done):
+        try:
+            monitor(self, run, first_launch_done)
+        except _MonitorAbandoned:
+            pass
+
+    monkeypatch.setattr(subject, "_Run", OwnedRun)
+    monkeypatch.setattr(subject, "_Call", OwnedCall)
+    monkeypatch.setattr(JobExecutor, "_monitor", owned_monitor)
     try:
         yield
     finally:
-        for executor in executors:
-            with executor.lock:
-                owners = list(executor.run_processes.values())
-                executor.run_processes.clear()
-            for owner in owners:
-                state = owner.get(_RUN_STATE_KEY)
-                if state and all(existing is not state for existing in states):
-                    states.append(state)
-                handle = owner.get(RunProcessKey.JOB_HANDLE)
-                if isinstance(handle, _PendingJobHandle) and handle.cancel_call and handle.cancel_call.thread.ident:
-                    join_thread(handle.cancel_call.thread)
-        for state in states:
-            state.phase = _RunPhase.RELEASED
-            state.handoff.set()
-            state.wake.set()
-            if state.monitor and state.monitor.ident and state.monitor is not threading.current_thread():
-                join_thread(state.monitor)
+        abandoned.set()
+        for run in runs:
+            run.wake.set()
+        threads = [call.thread for call in calls] + [run.monitor for run in runs if run.monitor is not None]
+        for thread in threads:
+            if thread.ident and thread is not threading.current_thread():
+                join_thread(thread)
 
 
 def stub_launches(executor, launch):
@@ -372,11 +449,12 @@ def stub_launches(executor, launch):
     Returns the mock that records the launches.
     """
 
-    def launch_job(_job_id, _restart, held_handle, fl_ctx):
-        held_handle.attach(launch(fl_ctx))
+    def launch_step(run, execution):
+        executor._attach(run, execution, launch(run.fl_ctx))
+        return True
 
-    executor._launch_job = Mock(side_effect=launch_job)
-    return executor._launch_job
+    executor._launch = Mock(side_effect=launch_step)
+    return executor._launch
 
 
 class LaunchAttempt:
@@ -384,73 +462,38 @@ class LaunchAttempt:
 
     def __init__(self, executor, job_id, launcher, meta, job_args):
         self._executor = executor
-        self._job_id = job_id
-        self._restart = _JobRestart(launcher, meta, job_args)
-        self._held_handle = _PendingJobHandle()
+        self._run = subject._Run(
+            job_id=job_id,
+            launcher=launcher,
+            meta=meta,
+            args=job_args,
+            client=executor.client,
+            allocated_resource=None,
+            token=None,
+            resource_manager=None,
+            workspace=None,
+            fl_ctx=None,
+            execution=_Execution(uuid.uuid4().hex),
+        )
 
     def launch(self, fl_ctx):
-        self._executor._launch_job(self._job_id, self._restart, self._held_handle, fl_ctx)
+        """Launch; raise the launcher's error text when the launch failed, with or without a runtime."""
+        self._run.fl_ctx = fl_ctx
+        self._executor._launch(self._run, self._run.execution)
+        error = self._run.launch_error or (self._run.stop.text if self._run.stop else None)
+        if error is not None:
+            raise RuntimeError(error)
 
     @property
     def handle(self):
         """The handle the launcher published; None when it published none."""
-        return self._held_handle._job_handle
+        return self._run.execution.handle
 
-
-class ControlledCleanupDeadlines:
-    """Expire caller waits only after the test observes its blocked backend boundary.
-
-    Completion waits retain an independent real watchdog. Monitor waits and test
-    readiness waits use their original events; only the product's caller budget
-    is intercepted. No deadline depends on a worker being scheduled in 0.1s.
-    """
-
-    def __init__(self, monkeypatch, subject):
-        self.timeout = 10.0
-        self.cancel_pending = None
-        self.observation_pending = None
-        self.before_observation_result = None
-        controller = self
-        original_call = subject._CleanupCall
-        original_state = subject._RunState
-
-        class CleanupCall(original_call):
-            def __init__(self, operation):
-                super().__init__(operation)
-                controller._watch(self.done, "cancel")
-
-        class RunState(original_state):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                controller._watch(self.observation_done, "observation")
-
-        monkeypatch.setattr(subject, "_CleanupCall", CleanupCall)
-        monkeypatch.setattr(subject, "_RunState", RunState)
-
-    def _watch(self, event, operation):
-        original_wait = event.wait
-
-        def wait(timeout=None):
-            if timeout is None:
-                result = original_wait(WAIT_TIMEOUT)
-                assert result, f"unbounded {operation} wait exceeded the independent watchdog"
-                return result
-            if timeout != self.timeout:
-                return original_wait(timeout)
-            ready = getattr(self, operation + "_pending")
-            if event.is_set():
-                result = True
-            elif ready is None:
-                result = original_wait(WAIT_TIMEOUT)
-                assert result, f"{operation} did not complete within the independent watchdog"
-            else:
-                assert ready.wait(WAIT_TIMEOUT), f"{operation} never reached its blocked boundary"
-                result = event.is_set()
-            if operation == "observation" and self.before_observation_result:
-                self.before_observation_result()
-            return result
-
-        event.wait = wait
+    def join_threads(self):
+        """Join the kill that the executor starts for a runtime whose launch failed."""
+        cancel = self._run.execution.cancel
+        if cancel is not None and cancel.thread.ident:
+            join_thread(cancel.thread)
 
 
 class ControlledProcessAdapter:
@@ -483,3 +526,50 @@ class ControlledProcessAdapter:
 
     def poll(self):
         return 9 if self.exited.is_set() else None
+
+
+class ControlledRuntime(JobHandleSpec):
+    """A client job runtime that runs until the test, or a terminate call, ends it.
+
+    Args:
+        on_terminate: called as on_terminate(runtime, attempt) for every terminate call instead of ending
+            the runtime, for a terminate that blocks, fails or has no effect.
+        can_restart: what the launcher answers when asked whether the runtime is gone for good.
+    """
+
+    def __init__(self, on_terminate=None, can_restart=False):
+        self._on_terminate = on_terminate
+        self._can_restart = can_restart
+        self._code = JobReturnCode.UNKNOWN
+        self._lock = threading.Lock()
+        self.exited = threading.Event()
+        self.wait_entered = threading.Event()
+        self.terminate_count = 0
+        self.wait_count = 0
+
+    def exit(self, code=JobReturnCode.ABORTED):
+        with self._lock:
+            if not self.exited.is_set():
+                self._code = code
+                self.exited.set()
+
+    def terminate(self):
+        with self._lock:
+            self.terminate_count += 1
+            attempt = self.terminate_count
+        if self._on_terminate is None:
+            self.exit()
+        else:
+            self._on_terminate(self, attempt)
+
+    def poll(self):
+        return self._code
+
+    def wait(self):
+        with self._lock:
+            self.wait_count += 1
+        self.wait_entered.set()
+        self.exited.wait()
+
+    def can_restart(self):
+        return self._can_restart

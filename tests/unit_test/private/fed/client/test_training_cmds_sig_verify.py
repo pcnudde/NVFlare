@@ -69,7 +69,7 @@ class _StubEngine(ClientEngineInternalSpec):
     def notify_job_status(self, job_id, job_status):
         pass
 
-    def abort_app(self, job_id: str) -> str:
+    def stop_job(self, job_id: str, reason: str) -> str:
         return ""
 
     def shutdown(self) -> str:

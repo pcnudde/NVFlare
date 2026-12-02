@@ -75,7 +75,7 @@ def _heartbeat_engine():
     return engine
 
 
-def _run_heartbeat_loop(communicator, monkeypatch, interval, replies):
+def _run_heartbeat_loop(communicator, monkeypatch, interval, replies, engine=None):
     """Run the heartbeat loop over scripted replies, without waiting; it has to end in the wait after the last one.
 
     A reply is a cell message, or an exception for the request to raise. Returns the timeouts of the waits on the
@@ -96,7 +96,7 @@ def _run_heartbeat_loop(communicator, monkeypatch, interval, replies):
         return reply
 
     _fail_on_sleep(monkeypatch)
-    engine = _heartbeat_engine()
+    engine = engine or _heartbeat_engine()
     communicator.cell = Mock()
     communicator.cell.send_request.side_effect = send_request
     communicator.send_heartbeat([], "project", "token", "session", "site-1", engine, interval)
@@ -312,6 +312,15 @@ def test_heartbeat_interval_is_clamped(monkeypatch, interval):
     assert loop.waits == [1.0, 1.0]
 
 
+def test_heartbeat_interval_is_limited_to_the_longest_wait(monkeypatch):
+    communicator = Communicator(client_config={"client_name": "site-1"})
+
+    loop = _run_heartbeat_loop(communicator, monkeypatch, float("inf"), replies=[_reply(ReturnCode.OK)] * 2)
+
+    assert communicator.cell.send_request.call_count == 2
+    assert loop.waits == [threading.TIMEOUT_MAX] * 2
+
+
 @pytest.mark.parametrize("failure", ["rejected", "request-raises"])
 def test_heartbeat_failure_waits_on_the_event(monkeypatch, failure):
     communicator = Communicator(client_config={"client_name": "site-1"})
@@ -332,12 +341,37 @@ def test_rejected_heartbeat_still_stops_the_jobs_the_server_names(monkeypatch, s
 
     loop = _run_heartbeat_loop(communicator, monkeypatch, interval=30, replies=[rejected])
 
-    assert loop.engine.abort_app.call_args_list == [
-        call("job-1", heartbeat_cleanup=True),
-        call("job-2", heartbeat_cleanup=True),
+    assert loop.engine.stop_job.call_args_list == [
+        call("job-1", "job is not running on the server"),
+        call("job-2", "job is not running on the server"),
     ]
     assert communicator._authenticator.challenge_server.call_count == (1 if secure_train else 0)
     assert loop.waits == [5.0]
+
+
+@pytest.mark.parametrize(
+    "abort_jobs", ["job-1", ["job-1", 7], {"job-1": True}], ids=["a-string", "a-non-string-entry", "a-dict"]
+)
+def test_malformed_abort_jobs_stops_nothing_and_does_not_fail_the_heartbeat(monkeypatch, abort_jobs):
+    communicator = Communicator(client_config={"client_name": "site-1"})
+    replies = [_reply(ReturnCode.OK, **{CellMessageHeaderKeys.ABORT_JOBS: abort_jobs}), _reply(ReturnCode.OK)]
+
+    loop = _run_heartbeat_loop(communicator, monkeypatch, interval=30, replies=replies)
+
+    loop.engine.stop_job.assert_not_called()
+    assert loop.waits == [30.0, 30.0]
+
+
+def test_job_that_cannot_be_stopped_does_not_fail_the_heartbeat(monkeypatch):
+    communicator = Communicator(client_config={"client_name": "site-1"})
+    replies = [_reply(ReturnCode.OK, **{CellMessageHeaderKeys.ABORT_JOBS: ["job-1", "job-2"]}), _reply(ReturnCode.OK)]
+    engine = _heartbeat_engine()
+    engine.stop_job.side_effect = RuntimeError("executor unavailable")
+
+    loop = _run_heartbeat_loop(communicator, monkeypatch, interval=30, replies=replies, engine=engine)
+
+    engine.stop_job.assert_called_once_with("job-1", "job is not running on the server")
+    assert loop.waits == [30.0, 30.0]
 
 
 def test_heartbeat_done_ends_the_wait(monkeypatch):

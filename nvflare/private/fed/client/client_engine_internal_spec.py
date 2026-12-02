@@ -86,8 +86,12 @@ class ClientEngineInternalSpec(ClientEngineSpec, ABC):
         pass
 
     @abstractmethod
-    def abort_app(self, job_id: str) -> str:
-        """Aborts the app execution for the specified run.
+    def stop_job(self, job_id: str, reason: str) -> str:
+        """Tells the client job of the specified run to end, and returns at once.
+
+        Args:
+            job_id: job_id
+            reason: why the run has to end
 
         Returns:
             A string message.

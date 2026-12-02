@@ -370,10 +370,6 @@ class ClientEngine(ClientEngineInternalSpec, StreamableEngine):
         token: str = None,
         resource_manager=None,
     ) -> str:
-        status = self.client_executor.check_start_app(job_id)
-        if status == ClientStatus.STARTED:
-            return "Client app already started."
-
         workspace = Workspace(
             self.args.workspace,
             site_name=self.client.client_name,
@@ -403,21 +399,10 @@ class ClientEngine(ClientEngineInternalSpec, StreamableEngine):
     def get_client_name(self):
         return self.client.client_name
 
-    def abort_app(self, job_id: str, heartbeat_cleanup: bool = False) -> str:
-        status = self.client_executor.get_status(job_id)
-        # A CJ reports STOPPED after its runner returns, before process-local
-        # archival and communication teardown finish.  Keep treating it as a
-        # live job while the executor still owns its handle so a server-side
-        # failure can reclaim a CJ that hangs in that final teardown window.
-        if status == ClientStatus.STOPPED and job_id not in self.client_executor.get_run_processes_keys():
-            return "Client app already stopped."
-
-        if status == ClientStatus.NOT_STARTED:
-            return "Client app has not started."
-
-        self.client_executor.abort_app(job_id, heartbeat_cleanup=heartbeat_cleanup)
-
-        return "Abort signal has been sent to the client App."
+    def stop_job(self, job_id: str, reason: str) -> str:
+        if self.client_executor.stop_job(job_id, reason):
+            return "Abort signal has been sent to the client App."
+        return "Client app already stopped."
 
     def send_to_job(
         self,
@@ -498,6 +483,9 @@ class ClientEngine(ClientEngineInternalSpec, StreamableEngine):
         return ""
 
     def delete_run(self, job_id: str) -> str:
+        if not is_valid_job_id(job_id):
+            return f"{ERROR_MSG_PREFIX}: invalid job id"
+
         ws = Workspace(self.args.workspace)
         job_id_folder = ws.get_run_dir(job_id)
         try:

@@ -21,18 +21,18 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from enum import Enum, auto
+from dataclasses import dataclass, field, replace
+from typing import Callable, Dict, Optional
 
 from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import (
     AdminCommandNames,
+    ConfigVarName,
     ConnPropKey,
     FLContextKey,
     JobConstants,
     ReservedKey,
-    RunProcessKey,
     SystemConfigs,
     WorkspaceConstants,
 )
@@ -74,77 +74,114 @@ REPORTABLE_JOB_FAILURES = {
     JobReturnCode.ABORTED: "aborted",
 }
 
-_ABORT_REQUESTED_KEY = "_abort_requested"
 _CPU_ATTEMPT_DIR = ".resource_stats_cpu_attempts"
-_RESTART_KEY = "_restart"
-_RUN_STATE_KEY = "_run_state"
 _CLEANUP_REMINDER_INTERVAL = 300.0
+_RESTARTABLE_CODES = (
+    JobReturnCode.EXECUTION_ERROR,
+    ProcessExitCode.EXCEPTION,
+    ProcessExitCode.INFRASTRUCTURE_ERROR,
+)
 
 
-class _RunPhase(Enum):
-    """Client-parent control phases, independent of the CJ-reported ClientStatus."""
-
-    LAUNCHING = auto()
-    MONITORING = auto()
-    CANCELLING = auto()
-    CLEANUP_PENDING = auto()
-    OBSERVATION_PENDING = auto()
-    RELEASED = auto()
+class _StopReason:
+    STOP_REQUESTED = "stop_requested"  # the server asked: train.abort or heartbeat ABORT_JOBS
+    LAUNCH_FAILED = "launch_failed"  # the client parent itself: a launch failed after the start was answered
 
 
-@dataclass
-class _RunState:
-    """Coordinate one logical run's monitor, cleanup and ownership handoff."""
+@dataclass(frozen=True)
+class _Stop:
+    """Why a run has to end. Set once per run; only the kill time may move, and only earlier."""
 
-    monitor_args: tuple = ()
-    phase: _RunPhase = _RunPhase.LAUNCHING
-    monitor: threading.Thread | None = None
-    # The initial caller decides whether rollback or the monitor owns release.
-    handoff: threading.Event = field(default_factory=threading.Event)
-    observation_done: threading.Event = field(default_factory=threading.Event)
-    wake: threading.Event = field(default_factory=threading.Event)
-    observed: bool = False
-    prior_attempt_incomplete: bool = False
-    launch_failed: bool = False
-    retry_active: bool = False
-    cleanup_since: float | None = None
-    reminded_at: float = 0.0
+    text: str  # sent to the client job; the detail of the outcome when the client job did not report
+    reason: str
+    kill_at: float  # time.monotonic()
 
 
-class JobCleanupPending(RuntimeError):
-    """Launch failed with a runtime still owned by JobExecutor, including its admission resources."""
+@dataclass(frozen=True)
+class CJReport:
+    """What a client job said about its own end."""
+
+    outcome: str
+    reason: str
+    detail: str
 
 
-class _CleanupCall:
-    """One control operation; a stuck launcher must not block its parent or CP shutdown."""
+class _Call:
+    """One blocking launcher call on its own daemon thread, so that a stuck backend blocks nothing else."""
 
-    def __init__(self, operation):
-        self.error = None
+    def __init__(self, operation: Callable[[], object], wake: threading.Event):
+        self.error: Optional[BaseException] = None
         self.done = threading.Event()
+        self.started_at = time.monotonic()
+        self.done_at: Optional[float] = None
+
+        def finish(error=None):
+            self.error = error
+            self.done_at = time.monotonic()
+            self.done.set()
+            wake.set()
 
         def run():
             try:
                 operation()
             except BaseException as e:
-                self.error = e
-            finally:
-                self.done.set()
+                finish(e)
+            else:
+                finish()
 
         self.thread = threading.Thread(target=run, daemon=True)
         try:
             self.thread.start()
         except BaseException as e:
-            self.error = e
-            self.done.set()
+            finish(e)
+
+    @property
+    def ok(self) -> bool:
+        return self.done.is_set() and self.error is None
+
+    @property
+    def failed(self) -> bool:
+        return self.done.is_set() and self.error is not None
 
 
-@dataclass
-class _JobRestart:
+@dataclass(eq=False)
+class _Execution:
+    """One physical client job: the first launch of a run or a replacement."""
+
+    launch_id: str
+    handle: Optional[JobHandleSpec] = None  # set once, when the launcher publishes or returns it
+    checked_in: bool = False  # the client job announced itself
+    report: Optional[CJReport] = None  # set once
+    report_at: float = 0.0  # time.monotonic() when the report was accepted
+    observe: Optional[_Call] = None  # handle.wait(); None = start one
+    cancel: Optional[_Call] = None  # handle.terminate(); None = none wanted yet, or a retry is due
+
+
+@dataclass(eq=False)
+class _Run:
+    """One logical run of a job on this site, from START_JOB to its release. Guarded by JobExecutor.lock."""
+
+    job_id: str
     launcher: JobLauncherSpec
     meta: dict
-    args: dict
-    launch_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    attempts: int = 0  # Replacement launches since the last successful initialization.
+    args: dict  # job process arguments shared by every launch of the run
+    client: object
+    allocated_resource: object
+    token: object
+    resource_manager: Optional[ResourceManagerSpec]
+    workspace: str
+    fl_ctx: FLContext
+    execution: _Execution
+    stop: Optional[_Stop] = None
+    restart_attempts: int = 0  # replacements since a client job last reported ready
+    restart_handle: Optional[JobHandleSpec] = None  # the handle of the execution that was replaced
+    prior_attempt_incomplete: bool = False
+    unresolved_since: Optional[float] = None  # the backend has not confirmed observation or cancellation
+    reminded_at: float = 0.0
+    replied: bool = False  # the START_JOB handler has its answer
+    launch_error: Optional[str] = None  # the first launch ended without a runtime before START_JOB was answered
+    wake: threading.Event = field(default_factory=threading.Event)
+    monitor: Optional[threading.Thread] = None
 
 
 def _log_resource_warning(logger, message: str) -> None:
@@ -262,71 +299,6 @@ def _build_participant_resource_report(
                 )
 
 
-class _PendingJobHandle(JobHandleSpec):
-    """Hold abort intent until a launcher publishes or returns the real handle."""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._job_handle = None
-        self._pending_heartbeat_cleanup: bool | None = None
-        self.cancel_call = None
-
-    def attach(self, job_handle: JobHandleSpec) -> bool | None:
-        with self._lock:
-            if self._job_handle is not None:
-                if self._job_handle is not job_handle:
-                    raise RuntimeError("launcher published a different job handle")
-                return None
-            self._job_handle = job_handle
-            heartbeat_cleanup = self._pending_heartbeat_cleanup
-            self._pending_heartbeat_cleanup = None
-            return heartbeat_cleanup
-
-    def terminate(self, heartbeat_cleanup=False):
-        with self._lock:
-            job_handle = self._job_handle
-            if job_handle is None:
-                # Preserve a real abort if stop requests race before attachment.
-                if self._pending_heartbeat_cleanup is None or not heartbeat_cleanup:
-                    self._pending_heartbeat_cleanup = heartbeat_cleanup
-                return
-        if heartbeat_cleanup:
-            terminate_for_heartbeat_cleanup = getattr(job_handle, "_terminate_for_heartbeat_cleanup", None)
-            if terminate_for_heartbeat_cleanup:
-                return terminate_for_heartbeat_cleanup()
-        return job_handle.terminate()
-
-    def start_cancel(self, heartbeat_cleanup=False, retry_completed=True):
-        """Save or start cancellation while the executor lock guards ownership."""
-        if self._job_handle is None:
-            self.terminate(heartbeat_cleanup=heartbeat_cleanup)  # Save intent until publication.
-            return None
-        cancel = self.cancel_call
-        if cancel is None or (cancel.done.is_set() and (retry_completed or cancel.error is not None)):
-            cancel = _CleanupCall(lambda: self.terminate(heartbeat_cleanup=heartbeat_cleanup))
-            self.cancel_call = cancel
-        return cancel
-
-    def poll(self):
-        with self._lock:
-            job_handle = self._job_handle
-        if job_handle is None:
-            return None
-        return job_handle.poll()
-
-    def wait(self):
-        with self._lock:
-            job_handle = self._job_handle
-        if job_handle is None:
-            raise RuntimeError("cannot wait for a pending job handle before it is attached")
-        return job_handle.wait()
-
-    def can_restart(self):
-        with self._lock:
-            job_handle = self._job_handle
-        return job_handle is not None and job_handle.can_restart() is True
-
-
 class ClientExecutor(ABC):
     @abstractmethod
     def start_app(
@@ -366,11 +338,15 @@ class ClientExecutor(ABC):
         pass
 
     @abstractmethod
-    def abort_app(self, job_id):
-        """Aborts the running app.
+    def stop_job(self, job_id, reason) -> bool:
+        """Records that the run has to end and tells the running app.
 
         Args:
             job_id: the job_id
+            reason: why the run has to end
+
+        Returns:
+            Whether a run is registered for the job.
         """
         pass
 
@@ -430,13 +406,14 @@ class JobExecutor(ClientExecutor):
         self.client = client
         self.logger = get_obj_logger(self)
         self.startup = startup
-        self.run_processes = {}
+        self.runs: Dict[str, _Run] = {}
         self._cpu_seen_job_launches: set[str] = set()
         # Keep heartbeat presence until the server's pending outcome is resolved.
         self._finalizing_runs = set()
         self._deleting_runs = set()
         self.lock = threading.Lock()
         self.job_cleanup_poll_interval = 10.0
+        self.stop_grace = 10.0
 
         self.job_query_timeout = ConfigService.get_float_var(
             name="job_query_timeout", conf=SystemConfigs.APPLICATION_CONF, default=5.0
@@ -451,6 +428,14 @@ class JobExecutor(ClientExecutor):
         )
         if not math.isfinite(self.job_launch_cleanup_timeout) or self.job_launch_cleanup_timeout <= 0:
             raise ValueError("job_launch_cleanup_timeout must be finite and positive")
+
+        self.end_grace = ConfigService.get_float_var(
+            name=ConfigVarName.CLIENT_JOB_END_TIMEOUT,
+            conf=[SystemConfigs.STARTUP_CONF, SystemConfigs.RESOURCES_CONF],
+            default=300.0,
+        )
+        if not math.isfinite(self.end_grace) or self.end_grace < 0:
+            raise ValueError(f"{ConfigVarName.CLIENT_JOB_END_TIMEOUT} must be finite and nonnegative")
 
     def start_app(
         self,
@@ -475,6 +460,9 @@ class JobExecutor(ClientExecutor):
             resource_manager: resource manager
             fl_ctx: FLContext
         """
+        with self.lock:
+            self._require_unregistered(job_id)
+
         # use a deep copy of the args for operation since its content will be changed!
         args = copy.deepcopy(args)
 
@@ -557,221 +545,173 @@ class JobExecutor(ClientExecutor):
                 job_args[JobProcessArgs.PARENT_CONN_SEC] = ("--parent_conn_sec", parent_conn_sec)
 
         fl_ctx.set_prop(JOB_PARENT_ENVIRONMENT, dict(os.environ), private=True, sticky=False)
-        restart = _JobRestart(job_launcher, copy.deepcopy(job_meta), job_args)
-        pending_handle = _PendingJobHandle()
-        state = _RunState(
-            monitor_args=(client, job_id, allocated_resource, token, resource_manager, args.workspace, fl_ctx)
+        run = _Run(
+            job_id=job_id,
+            launcher=job_launcher,
+            meta=copy.deepcopy(job_meta),
+            args=job_args,
+            client=client,
+            allocated_resource=allocated_resource,
+            token=token,
+            resource_manager=resource_manager,
+            workspace=args.workspace,
+            fl_ctx=fl_ctx,
+            execution=_Execution(launch_id=uuid.uuid4().hex),
         )
         with self.lock:
-            if job_id in self._deleting_runs:
-                raise RuntimeError(f"job {job_id}: deletion in progress")
-            if job_id in self.run_processes:
-                raise RuntimeError(f"client app for job '{job_id}' is still registered")
+            self._require_unregistered(job_id)
             # Scheduling retries can occur without any prior client execution.
-            state.prior_attempt_incomplete = job_id in self._cpu_seen_job_launches
+            run.prior_attempt_incomplete = job_id in self._cpu_seen_job_launches
             self._cpu_seen_job_launches.add(job_id)
-            self.run_processes[job_id] = {
-                RunProcessKey.JOB_HANDLE: pending_handle,
-                RunProcessKey.STATUS: ClientStatus.STARTING,
-                _ABORT_REQUESTED_KEY: False,
-                _RESTART_KEY: restart,
-                _RUN_STATE_KEY: state,
-            }
-        state.prior_attempt_incomplete |= _record_client_cpu_attempt(workspace, job_id, self.logger)
+            self.runs[job_id] = run
+        run.prior_attempt_incomplete |= _record_client_cpu_attempt(workspace, job_id, self.logger)
+        client.multi_gpu = False
+
+        # The monitor exists before anything is launched, so that a runtime is never without its observer.
+        first_launch_done = threading.Event()
+        run.monitor = threading.Thread(
+            target=self._monitor, args=(run, first_launch_done), name=f"cj-monitor-{job_id}", daemon=True
+        )
         try:
-            self._launch_job(job_id, restart, pending_handle, fl_ctx)
-        except JobCleanupPending:
-            raise  # The monitor owns release, even if it finished before this raise.
+            run.monitor.start()
         except BaseException:
             with self.lock:
-                if self.run_processes.get(job_id, {}).get(RunProcessKey.JOB_HANDLE) is pending_handle:
+                if self.runs.get(job_id) is run:
                     retire_job_traffic(client.cell, job_id)
-                    self.run_processes.pop(job_id, None)
+                    self.runs.pop(job_id)
             raise
-
-        client.multi_gpu = False
-        state.phase = _RunPhase.MONITORING
-        state.handoff.set()
         try:
-            self._start_monitor(job_id, state)
-        except BaseException as e:
-            self.logger.error(f"job {job_id}: monitor startup failed: {secure_format_exception(e)}")
-            state.handoff.clear()
-            if not self._cleanup_failed_launch(job_id, pending_handle):
-                raise JobCleanupPending(f"job {job_id}: monitor startup failed; cleanup remains owned by CP") from e
-            raise
-
-    def _start_monitor(self, job_id, state):
-        with self.lock:
-            if state.monitor is not None:
-                return
-            if not state.monitor_args:
-                raise RuntimeError(f"job {job_id}: monitor context is unavailable")
-            thread = threading.Thread(target=self._wait_child_process_finish, args=state.monitor_args, daemon=True)
-            state.monitor = thread
-            try:
-                thread.start()
-            except BaseException:
-                state.monitor = None
-                raise
-
-    def _retain_cleanup_owner(self, job_id, expected_owner=None, observation_only=False):
-        now = time.monotonic()
-        with self.lock:
-            process = self.run_processes.get(job_id)
-            if process is None or (expected_owner is not None and process is not expected_owner):
-                return
-            state = process.setdefault(_RUN_STATE_KEY, _RunState())
-            handle = process.get(RunProcessKey.JOB_HANDLE)
-            if isinstance(handle, _PendingJobHandle) and handle.cancel_call is not None:
-                observation_only = False
-            first = state.cleanup_since is None
-            if first:
-                state.cleanup_since = now
-                state.reminded_at = now
-            state.phase = _RunPhase.OBSERVATION_PENDING if observation_only else _RunPhase.CLEANUP_PENDING
-            monitor_available = state.monitor is not None
-        if first:
-            operation = "observation" if observation_only else "cleanup"
-            continuation = (
-                "Background observation will continue; operator attention is required if cleanup remains pending. "
-                if monitor_available
-                else "Automatic observation unavailable; later cleanup requests retry monitor startup. "
-                "Operator attention is required. "
-            )
-            self.logger.critical(
-                f"job {job_id}: {operation} unconfirmed (age 0s); retaining handle, admission resources and credentials. "
-                f"{continuation}"
-                "Do not remove the run or restart CP while its runtime is unresolved."
-            )
-
-    def _cleanup_failed_launch(self, job_id, pending_handle, retry=False, heartbeat_cleanup=False):
-        with self.lock:
-            process = self.run_processes.get(job_id)
-            if process is None or process.get(RunProcessKey.JOB_HANDLE) is not pending_handle:
-                return True
-            state = process[_RUN_STATE_KEY]
-            if not retry:
-                state.phase = _RunPhase.CANCELLING
-                state.launch_failed = True
-            cancel = pending_handle.start_cancel(heartbeat_cleanup, retry_completed=retry)
-
-        # A replacement is already on the monitor thread. It will observe the new
-        # handle in its next iteration; never create a second observer or wait on itself.
-        if state.monitor is threading.current_thread():
-            self._retain_cleanup_owner(job_id, process)
-            return False
-        try:
-            self._start_monitor(job_id, state)
-        except BaseException as e:
-            self.logger.error(f"job {job_id}: cannot start cleanup monitor: {secure_format_exception(e)}")
-        if heartbeat_cleanup:
-            # The stop and monitor run independently of the heartbeat loop.
-            return False
-        cancel.done.wait(self.job_launch_cleanup_timeout)
-        state.observation_done.wait(self.job_launch_cleanup_timeout)
-        with self.lock:
-            # An ordinary abort can have installed a new stop during observation.
-            cancel = pending_handle.cancel_call
-            settled = cancel.done.is_set() and state.observed
-            if not retry and settled:
-                # Synchronous rollback belongs to the start caller. The observer
-                # cannot finalize until this ownership decision is published.
-                if self.run_processes.get(job_id) is process:
-                    retire_job_traffic(self.client.cell, job_id)
-                    self.run_processes.pop(job_id)
-                state.phase = _RunPhase.RELEASED
-            elif not retry:
-                state.phase = _RunPhase.CLEANUP_PENDING
-            state.handoff.set()
-        if not cancel.done.is_set():
-            self.logger.error(f"job {job_id}: launch cleanup cancellation exceeded job_launch_cleanup_timeout")
-        elif cancel.error is not None:
-            self.logger.error(
-                f"job {job_id}: launch cleanup cancellation failed: {secure_format_exception(cancel.error)}"
-            )
-        if not settled:
-            self._retain_cleanup_owner(job_id, process)
-        return settled
-
-    def _launch_job(self, job_id, restart, pending_handle, fl_ctx):
-        job_args = dict(restart.args)
-        launch_option = f"{RequestHeader.CJ_LAUNCH_ID}={restart.launch_id}"
-        flag, options = job_args[JobProcessArgs.OPTIONS]
-        job_args[JobProcessArgs.OPTIONS] = (flag, f"{options} {launch_option}")
-        # Container launchers take their --set list from ARGS instead of JOB_PROCESS_ARGS.
-        parent_args = fl_ctx.get_prop(FLContextKey.ARGS)
-        args = copy.copy(parent_args)
-        args.set = [option for option in args.set if not option.startswith(f"{RequestHeader.CJ_LAUNCH_ID}=")]
-        args.set.append(launch_option)
-        # CP may have refreshed its registration while the previous allocation ran.
-        for key, value in (
-            (JobProcessArgs.AUTH_TOKEN, self.client.token),
-            (JobProcessArgs.TOKEN_SIGNATURE, self.client.token_signature),
-            (JobProcessArgs.SSID, self.client.ssid),
-        ):
-            job_args[key] = (job_args[key][0], value)
-        fl_ctx.set_prop(FLContextKey.JOB_PROCESS_ARGS, job_args, private=True, sticky=False)
-        job_handle = None
-        saved_cancel = None
-
-        def register_handle(handle):
-            nonlocal job_handle, saved_cancel
+            self._launch(run, run.execution)
+        finally:
             with self.lock:
-                heartbeat_cleanup = pending_handle.attach(handle)
-                job_handle = handle
-                cancel = None
-                if heartbeat_cleanup is not None:
-                    cancel = saved_cancel = pending_handle.start_cancel(heartbeat_cleanup)
-            if cancel is not None:
-                cancel.done.wait(self.job_launch_cleanup_timeout)
-                # Do not raise through publication: some launchers catch callback
-                # errors and enter their own blocking cleanup. Check after return.
+                run.replied = True
+                error = run.launch_error
+            first_launch_done.set()
+        if error is not None:
+            raise RuntimeError(f"job {job_id}: launch failed: {error}")
 
-        # Initial and replacement launches can both wait after acquiring a
-        # runtime. Publish its handle before that wait so abort remains live.
-        fl_ctx.set_prop(FLContextKey.JOB_HANDLE_CALLBACK, register_handle, private=True, sticky=False)
+    def _require_unregistered(self, job_id) -> None:
+        if job_id in self._deleting_runs:
+            raise RuntimeError(f"job {job_id}: deletion in progress")
+        if job_id in self.runs:
+            raise RuntimeError(f"client app for job '{job_id}' is still registered")
+
+    def _launch(self, run: _Run, ex: _Execution) -> bool:
+        """Launch one execution. Returns whether the monitor has a runtime to supervise."""
+        job_id = run.job_id
+        with self.lock:
+            stop = run.stop
+        if stop is not None:
+            return self._not_created(run, ex, f"stopped before launch: {stop.text}", cp_failure=False)
+
+        fl_ctx = run.fl_ctx
+        parent_args = fl_ctx.get_prop(FLContextKey.ARGS)
+        error = None
         try:
+            launch_option = f"{RequestHeader.CJ_LAUNCH_ID}={ex.launch_id}"
+            job_args = dict(run.args)
+            flag, options = job_args[JobProcessArgs.OPTIONS]
+            job_args[JobProcessArgs.OPTIONS] = (flag, f"{options} {launch_option}")
+            # Container launchers take their --set list from ARGS instead of JOB_PROCESS_ARGS.
+            args = copy.copy(parent_args)
+            args.set = [option for option in args.set if not option.startswith(f"{RequestHeader.CJ_LAUNCH_ID}=")]
+            args.set.append(launch_option)
+            # CP may have refreshed its registration while the previous allocation ran.
+            for key, value in (
+                (JobProcessArgs.AUTH_TOKEN, self.client.token),
+                (JobProcessArgs.TOKEN_SIGNATURE, self.client.token_signature),
+                (JobProcessArgs.SSID, self.client.ssid),
+            ):
+                job_args[key] = (job_args[key][0], value)
+            fl_ctx.set_prop(FLContextKey.JOB_PROCESS_ARGS, job_args, private=True, sticky=False)
             fl_ctx.set_prop(FLContextKey.ARGS, args, private=True, sticky=False)
-            handle = launch_job(restart.launcher, copy.deepcopy(restart.meta), fl_ctx)
+            if run.restart_handle is not None:
+                fl_ctx.set_prop(FLContextKey.JOB_RESTART_HANDLE, run.restart_handle, private=True, sticky=False)
+            # A launcher may wait after it created the runtime. It publishes the handle before
+            # that wait, so that a stop can reach the runtime while the launcher is still busy.
+            fl_ctx.set_prop(
+                FLContextKey.JOB_HANDLE_CALLBACK,
+                lambda handle: self._attach(run, ex, handle),
+                private=True,
+                sticky=False,
+            )
+            handle = launch_job(run.launcher, copy.deepcopy(run.meta), fl_ctx)
             if handle is None:
                 raise RuntimeError(f"job launcher returned no job handle for job '{job_id}'")
-            register_handle(handle)
-            if saved_cancel is not None:
-                if not saved_cancel.done.is_set():
-                    raise TimeoutError("saved abort did not complete within job_launch_cleanup_timeout")
-                if saved_cancel.error is not None:
-                    raise saved_cancel.error
-            self.logger.info(f"Launched job {job_id} with job launcher: {type(restart.launcher)}")
-            fl_ctx.set_prop(FLContextKey.JOB_META, restart.meta, private=True, sticky=False)
+            self._attach(run, ex, handle)
+            self.logger.info(f"Launched job {job_id} with job launcher: {type(run.launcher)}")
+            fl_ctx.set_prop(FLContextKey.JOB_META, run.meta, private=True, sticky=False)
             fl_ctx.get_engine().fire_event(EventType.AFTER_JOB_LAUNCH, fl_ctx)
         except BaseException as e:
-            # Once launched, retain ownership until the worker has exited.
-            if job_handle is not None:
-                self.logger.error(f"job {job_id}: launch failed: {secure_format_exception(e)}")
-                if not self._cleanup_failed_launch(job_id, pending_handle):
-                    raise JobCleanupPending(f"job {job_id}: launch failed; cleanup remains owned by CP") from e
-            raise
+            error = secure_format_exception(e)
         finally:
             fl_ctx.remove_prop(FLContextKey.JOB_HANDLE_CALLBACK)
+            fl_ctx.remove_prop(FLContextKey.JOB_RESTART_HANDLE)
             fl_ctx.set_prop(FLContextKey.ARGS, parent_args, private=True, sticky=False)
+
+        if error is None:
+            return True
+        with self.lock:
+            created = ex.handle is not None
+        if not created:
+            return self._not_created(run, ex, error, cp_failure=True)
+        # A runtime exists: it is killed now, observed until it is gone, and released like any other.
+        self.logger.error(f"job {job_id}: launch failed: {error}")
+        self._record_cp_stop(run, _StopReason.LAUNCH_FAILED, error)
+        return True
+
+    def _attach(self, run: _Run, ex: _Execution, handle: JobHandleSpec) -> None:
+        with self.lock:
+            if ex.handle is not None:
+                if ex.handle is not handle:
+                    raise RuntimeError("launcher published a different job handle")
+                return
+            ex.handle = handle
+            self._start_cancel_if_due(run, time.monotonic())
+
+    def _not_created(self, run: _Run, ex: _Execution, text: str, cp_failure: bool) -> bool:
+        """A launch ended without a runtime: answer START_JOB with the error, or release the run."""
+        with self.lock:
+            in_reply = not run.replied
+            if in_reply:
+                run.launch_error = text
+                if self.runs.get(run.job_id) is run:
+                    retire_job_traffic(self.client.cell, run.job_id)
+                    self.runs.pop(run.job_id)
+        if not in_reply:
+            self.logger.error(f"job {run.job_id}: no client job was launched: {text}")
+            if cp_failure:
+                self._record_cp_stop(run, _StopReason.LAUNCH_FAILED, text)
+            self._release(run, ex, None, "")
+        return False
 
     def notify_job_status(self, job_id, job_status, launch_id=None):
         with self.lock:
-            run_process = self.run_processes.get(job_id)
-            if not run_process or run_process.get(RunProcessKey.STATUS) == ClientStatus.STOPPED:
+            run = self.runs.get(job_id)
+            if run is None:
                 return
-            restart = run_process.get(_RESTART_KEY)
-            if restart:
-                # Older CJs and custom launchers may omit the launch ID.
-                if launch_id is not None and launch_id != restart.launch_id:
-                    return  # delayed notification from an earlier physical execution
+            ex = run.execution
+            # Older CJs and custom launchers may omit the launch ID.
+            if launch_id is not None and launch_id != ex.launch_id:
+                return  # delayed notification from an earlier physical execution
+            if job_status == ClientStatus.STOPPED:
+                if ex.report is None:
+                    ex.report = CJReport("", "", "")
+                    ex.report_at = time.monotonic()
+                    run.wake.set()
+            elif job_status in (ClientStatus.STARTED, ClientStatus.READY):
+                ex.checked_in = True
                 if job_status == ClientStatus.READY:
-                    restart.attempts = 0
-            run_process[RunProcessKey.STATUS] = ClientStatus.STARTED if job_status == ClientStatus.READY else job_status
+                    run.restart_attempts = 0
 
     def _job_fqcn(self, job_id: str):
         return FQCN.join([self.client.cell.get_fqcn(), job_id])
+
+    @staticmethod
+    def _status(ex: _Execution) -> int:
+        if ex.report is not None:
+            return ClientStatus.STOPPED
+        return ClientStatus.STARTED if ex.checked_in else ClientStatus.STARTING
 
     def check_status(self, job_id):
         """Checks the status of the running client.
@@ -784,23 +724,15 @@ class JobExecutor(ClientExecutor):
         """
         try:
             with self.lock:
-                process = self.run_processes.get(job_id, {})
-                state = process.get(_RUN_STATE_KEY)
                 if job_id in self._finalizing_runs:
                     return get_status_message(ClientStatus.STOPPED)
-                if state and state.phase in (
-                    _RunPhase.CANCELLING,
-                    _RunPhase.CLEANUP_PENDING,
-                    _RunPhase.OBSERVATION_PENDING,
-                ):
-                    operation = "observation" if state.phase == _RunPhase.OBSERVATION_PENDING else "cleanup"
-                    age = (
-                        f" (age {time.monotonic() - state.cleanup_since:.0f}s)"
-                        if state.cleanup_since is not None
-                        else ""
-                    )
-                    return f"{operation} pending{age}"
-                return get_status_message(process.get(RunProcessKey.STATUS, ClientStatus.NOT_STARTED))
+                run = self.runs.get(job_id)
+                if run is None:
+                    return get_status_message(ClientStatus.NOT_STARTED)
+                if run.unresolved_since is not None:
+                    operation = "cleanup" if run.stop is not None else "observation"
+                    return f"{operation} pending (age {time.monotonic() - run.unresolved_since:.0f}s)"
+                return get_status_message(self._status(run.execution))
         except Exception as e:
             self.logger.error(f"check_status execution exception: {secure_format_exception(e)}.")
             secure_log_traceback()
@@ -920,84 +852,79 @@ class JobExecutor(ClientExecutor):
             self.logger.error(f"reset_errors execution exception: {secure_format_exception(e)}.")
             secure_log_traceback()
 
-    def abort_app(self, job_id, heartbeat_cleanup=False):
-        """Aborts the running app.
+    def stop_job(self, job_id: str, reason: str) -> bool:
+        """Record that a run has to end and tell its client job.
+
+        The only stop entry, for a server request and for heartbeat cleanup alike. It never waits: the grace
+        period and the kill belong to the run's monitor. The first reason is kept; a repeated request tells the
+        client job again and retries a kill or an observation that has failed.
 
         Args:
             job_id: the job_id
-            heartbeat_cleanup: whether heartbeat cleanup requested the abort rather than a user or administrator
+            reason: why the run has to end
+
+        Returns:
+            Whether a run is registered for the job.
         """
-        # When the HeartBeat cleanup process try to abort the worker process, the job maybe already terminated,
-        # Use retry to avoid print out the error stack trace.
-        retry = 1
-        while retry >= 0:
-            with self.lock:
-                process = self.run_processes.get(job_id)
-                if process:
-                    process[_ABORT_REQUESTED_KEY] = True
-                process_status = (
-                    process.get(RunProcessKey.STATUS, ClientStatus.NOT_STARTED) if process else ClientStatus.NOT_STARTED
+        with self.lock:
+            run = self.runs.get(job_id)
+            if run is None:
+                return False
+            ex, now = run.execution, time.monotonic()
+            first = run.stop is None
+            if first:
+                run.stop = _Stop(reason, _StopReason.STOP_REQUESTED, self._kill_time(ex, now))
+            if ex.cancel is not None and ex.cancel.done.is_set():
+                ex.cancel = None
+            if ex.observe is not None and ex.observe.failed:
+                ex.observe = None
+            self._start_cancel_if_due(run, now)
+            tell = ex.checked_in and ex.report is None and ex.cancel is None
+            text = run.stop.text
+            run.wake.set()
+        if first:
+            self.logger.info(f"job {job_id}: stop requested: {text}")
+        if tell:
+            try:
+                self.client.cell.fire_and_forget(
+                    targets=self._job_fqcn(job_id),
+                    channel=CellChannel.CLIENT_COMMAND,
+                    topic=AdminCommandNames.ABORT,
+                    message=new_cell_message({}, {}),
+                    optional=True,
                 )
-                job_handle = process.get(RunProcessKey.JOB_HANDLE) if process else None
-                state = process.get(_RUN_STATE_KEY) if process else None
-                # An observation outage alone still gets ordinary teardown grace.
-                cleanup_pending = state is not None and state.phase == _RunPhase.CLEANUP_PENDING
-            if cleanup_pending:
-                with self.lock:
-                    if self.run_processes.get(job_id) is not process or state.retry_active:
-                        return
-                    # A completed stop may have failed or returned ineffectively.
-                    # Heartbeat cleanup remains reachable after the server drops
-                    # the job, so it must be able to retry that stop. Reuse an
-                    # in-flight call; if monitor startup failed, also retry startup.
-                    cancel = job_handle.cancel_call
-                    if heartbeat_cleanup and cancel and not cancel.done.is_set() and state.monitor is not None:
-                        return
-                    state.retry_active = True
-                    state.wake.set()
-                try:
-                    try:
-                        self.client.cell.fire_and_forget(
-                            targets=self._job_fqcn(job_id),
-                            channel=CellChannel.CLIENT_COMMAND,
-                            topic=AdminCommandNames.ABORT,
-                            message=new_cell_message({}, {}),
-                            optional=True,
-                        )
-                    except Exception as e:
-                        self.logger.warning(f"job {job_id}: cannot send abort: {secure_format_exception(e)}")
-                    self._cleanup_failed_launch(job_id, job_handle, retry=True, heartbeat_cleanup=heartbeat_cleanup)
-                finally:
-                    with self.lock:
-                        state.retry_active = False
-                return
-            if process_status in (ClientStatus.STARTING, ClientStatus.STARTED, ClientStatus.STOPPED):
-                try:
-                    if process_status == ClientStatus.STARTING:
-                        self._cancel_registered_job(job_handle, job_id, heartbeat_cleanup)
-                    else:
-                        if process_status == ClientStatus.STARTED:
-                            self.client.cell.fire_and_forget(
-                                targets=self._job_fqcn(job_id),
-                                channel=CellChannel.CLIENT_COMMAND,
-                                topic=AdminCommandNames.ABORT,
-                                message=new_cell_message({}, {}),
-                                optional=True,
-                            )
-                        # Give a started or stopped worker its normal grace period for teardown.
-                        self._terminate_job(job_handle, job_id, heartbeat_cleanup)
-                    break
-                except Exception as e:
-                    if retry == 0:
-                        self.logger.error(
-                            f"abort_worker_process execution exception: {secure_format_exception(e)} for run: {job_id}."
-                        )
-                        secure_log_traceback()
-                    retry -= 1
-                    time.sleep(5.0)
+            except Exception as e:
+                self.logger.warning(f"job {job_id}: cannot send abort: {secure_format_exception(e)}")
+        return True
+
+    def _kill_time(self, ex: _Execution, now: float) -> float:
+        """When a stop that the server requested may kill the client job."""
+        if not ex.checked_in:
+            return now  # nobody to tell
+        if ex.report is not None:
+            # It ended by itself and is in its end sequence (handlers, log and result upload).
+            return max(now + self.stop_grace, ex.report_at + self.end_grace)
+        return now + self.stop_grace
+
+    def _start_cancel_if_due(self, run: _Run, now: float) -> None:
+        """Start the kill when its time has come. The only place a terminate is started; the lock is held."""
+        ex, stop = run.execution, run.stop
+        if stop is None or ex.handle is None or ex.cancel is not None or now < stop.kill_at:
+            return
+        if ex.observe is not None and ex.observe.ok:
+            return  # it has exited: never signal it
+        ex.cancel = _Call(ex.handle.terminate, run.wake)
+
+    def _record_cp_stop(self, run: _Run, reason: str, text: str) -> None:
+        """A stop that the client parent itself decided: the client job is killed now."""
+        with self.lock:
+            now = time.monotonic()
+            if run.stop is None:
+                run.stop = _Stop(text, reason, now)
             else:
-                self.logger.info(f"Client worker process for run: {job_id} was already terminated.")
-                break
+                run.stop = replace(run.stop, kill_at=min(run.stop.kill_at, now))
+            self._start_cancel_if_due(run, now)
+            run.wake.set()
 
     def send_to_job(
         self,
@@ -1031,199 +958,219 @@ class JobExecutor(ClientExecutor):
             optional=optional,
         )
 
-    def _terminate_job(self, job_handle, job_id, heartbeat_cleanup=False):
-        max_wait = 10.0
-        start = time.time()
+    def _monitor(self, run: _Run, first_launch_done: threading.Event) -> None:
+        """Own one run until its release: the only thread that supervises, replaces and releases it."""
+        first_launch_done.wait()
+        with self.lock:
+            launched = self.runs.get(run.job_id) is run
+        if not launched:
+            return
+        self.logger.info(f"run ({run.job_id}): waiting for child worker process to finish.")
         while True:
-            with self.lock:
-                process = self.run_processes.get(job_id)
-            if not process or process.get(RunProcessKey.JOB_HANDLE) is not job_handle:
-                # already finished gracefully
+            ex = run.execution
+            if not launched and not self._launch(run, ex):
                 return
+            launched = False
+            code = self._supervise_guarded(run, ex)
+            why_not = self._replace(run, ex, code)
+            if why_not is None:
+                continue
+            return self._release(run, ex, code, why_not)
 
-            if time.time() - start > max_wait:
-                # waited enough
-                break
+    def _retry_interval(self, ex: _Execution) -> float:
+        return getattr(ex.handle, "poll_interval", self.job_cleanup_poll_interval)
 
-            time.sleep(0.05)  # we want to quickly check
-
-        self._cancel_registered_job(job_handle, job_id, heartbeat_cleanup)
-
-    def _cancel_registered_job(self, job_handle, job_id, heartbeat_cleanup):
-        with self.lock:
-            process = self.run_processes.get(job_id)
-            if process is None or process.get(RunProcessKey.JOB_HANDLE) is not job_handle:
-                return
-            cancel = job_handle.start_cancel(heartbeat_cleanup)
-            state = process.get(_RUN_STATE_KEY)
-            if cancel is not None and state and state.phase == _RunPhase.OBSERVATION_PENDING:
-                state.phase = _RunPhase.CLEANUP_PENDING
-                state.wake.set()
-        if cancel is not None:
-            if not cancel.done.wait(self.job_launch_cleanup_timeout):
-                self.logger.warning(f"job {job_id}: cancellation still running after caller timeout")
-            elif cancel.error is not None:
-                self.logger.warning(f"job {job_id}: cancellation failed: {secure_format_exception(cancel.error)}")
-
-    def _restart_job(self, job_id, job_handle, return_code, fl_ctx):
-        # A replacement cannot reconstruct an intermediate CJ's child-result receipts.
-        if not fl_ctx.get_prop(ReservedKey.IS_LEAF, True):
-            return False
-        if not self.max_cj_restart_failures or return_code not in (
-            JobReturnCode.EXECUTION_ERROR,
-            ProcessExitCode.EXCEPTION,
-            ProcessExitCode.INFRASTRUCTURE_ERROR,
-        ):
-            return False
-        if job_handle.can_restart() is not True:
-            return False
-        with self.lock:
-            process = self.run_processes.get(job_id, {})
-            restart = process.get(_RESTART_KEY)
-            if (
-                not restart
-                or process.get(_ABORT_REQUESTED_KEY)
-                or process.get(RunProcessKey.STATUS) == ClientStatus.STOPPED
-            ):
-                return False
-            if restart.attempts >= self.max_cj_restart_failures:
-                self.logger.error(f"job {job_id}: exhausted {restart.attempts} consecutive failed CJ restarts")
-                return False
-            restart.attempts += 1
-            previous_generation = restart.launch_id
-            restart.launch_id = uuid.uuid4().hex
-            pending_handle = _PendingJobHandle()
-            process[RunProcessKey.JOB_HANDLE] = pending_handle
-            process[RunProcessKey.STATUS] = ClientStatus.STARTING
-            state = process[_RUN_STATE_KEY]
-            state.prior_attempt_incomplete = True
-            state.phase = _RunPhase.LAUNCHING
-            state.observation_done.clear()
-            state.observed = False
-        self.logger.info(f"job {job_id}: restarting CJ (attempt {restart.attempts}/{self.max_cj_restart_failures})")
-        try:
-            # The next process must not inherit an earlier process's final
-            # measurements if its own handoff is lost.
-            remove_terminal_handoff(
-                Workspace.run_dir_path(restart.args[JobProcessArgs.WORKSPACE][1], job_id),
-                expected_generation=previous_generation,
-            )
-        except Exception as e:
-            _log_resource_warning(self.logger, f"could not retire prior resource handoff: {secure_format_exception(e)}")
-        previous = job_handle._job_handle if isinstance(job_handle, _PendingJobHandle) else job_handle
-        fl_ctx.set_prop(FLContextKey.JOB_RESTART_HANDLE, previous, private=True, sticky=False)
-        try:
-            self._launch_job(job_id, restart, pending_handle, fl_ctx)
-        finally:
-            fl_ctx.remove_prop(FLContextKey.JOB_RESTART_HANDLE)
-        return True
-
-    def _wait_child_process_finish(
-        self, client, job_id, allocated_resource, token, resource_manager, workspace, fl_ctx
-    ):
-        self.logger.info(f"run ({job_id}): waiting for child worker process to finish.")
-        with self.lock:
-            process = self.run_processes.get(job_id)
-            if process is None:
-                return
-            state = process.setdefault(_RUN_STATE_KEY, _RunState())
-            if not state.monitor_args:  # Also support direct monitor invocation.
-                state.monitor_args = (client, job_id, allocated_resource, token, resource_manager, workspace, fl_ctx)
-                state.handoff.set()
-            if state.monitor is None:
-                state.monitor = threading.current_thread()
-            elif state.monitor is not threading.current_thread():
-                return
-        run_dir = Workspace.run_dir_path(workspace, job_id)
+    def _supervise_guarded(self, run: _Run, ex: _Execution):
+        """Supervise one execution; the run is never left without its observer."""
         while True:
-            with self.lock:
-                if self.run_processes.get(job_id) is not process or state.phase == _RunPhase.RELEASED:
-                    return
-                job_handle = process.get(RunProcessKey.JOB_HANDLE)
-            if job_handle is None:
-                return
-            backend_handle = job_handle._job_handle if isinstance(job_handle, _PendingJobHandle) else job_handle
-            interval = getattr(backend_handle, "poll_interval", self.job_cleanup_poll_interval)
             try:
-                if not state.observed:
-                    job_handle.wait()
-                    state.observed = True
+                return self._supervise(run, ex)
             except Exception as e:
-                if state.cleanup_since is None:
-                    self.logger.error(f"job {job_id}: cannot observe CJ completion: {secure_format_exception(e)}")
-                state.observation_done.set()
-                state.handoff.wait()
-                if state.phase == _RunPhase.RELEASED:
-                    return
-                self._retain_cleanup_owner(job_id, process, observation_only=not state.launch_failed)
-                state.wake.wait(interval)
-                state.wake.clear()
-                continue
-            state.observation_done.set()
-            state.handoff.wait()
-            if state.phase == _RunPhase.RELEASED:
-                return
-            cancel = job_handle.cancel_call if isinstance(job_handle, _PendingJobHandle) else None
-            if cancel is not None and not cancel.done.wait(interval):
-                self._retain_cleanup_owner(job_id, process)
-                continue
-            try:
-                return_code = get_return_code(job_handle, job_id, workspace, self.logger)
-            except Exception as e:
-                if state.cleanup_since is None:
-                    self.logger.error(f"job {job_id}: cannot query CJ result: {secure_format_exception(e)}")
-                self._retain_cleanup_owner(job_id, process, observation_only=not state.launch_failed)
-                state.wake.wait(interval)
-                state.wake.clear()
-                continue
+                self.logger.error(f"job {run.job_id}: supervision failed: {secure_format_exception(e)}")
+                secure_log_traceback(self.logger)
+                self._mark_unresolved(run)
+                run.wake.wait(self._retry_interval(ex))
+                run.wake.clear()
+
+    def _supervise(self, run: _Run, ex: _Execution):
+        """Wait for one execution to end. Returns its code once the exit is confirmed and no kill is running.
+
+        An event loop on run.wake: a pass that changes nothing sleeps until an event (a launcher call
+        finished, a stop, a report) or a deadline that is still ahead.
+        """
+        job_id = run.job_id
+        interval = self._retry_interval(ex)
+        limit = self.job_launch_cleanup_timeout
+        poll_retry_at = 0.0
+        logged = set()
+
+        def log_once(what: str, error: BaseException):
+            if what not in logged:
+                logged.add(what)
+                self.logger.error(f"job {job_id}: {what}: {secure_format_exception(error)}")
+
+        while True:
+            now = time.monotonic()
             with self.lock:
-                if state.phase == _RunPhase.OBSERVATION_PENDING:
-                    state.phase = _RunPhase.MONITORING
-                    state.cleanup_since = None
-                    state.reminded_at = 0.0
-            if not state.launch_failed and state.phase != _RunPhase.CLEANUP_PENDING:
+                if ex.observe is not None and ex.observe.failed and now >= ex.observe.done_at + interval:
+                    ex.observe = None
+                if ex.observe is None:
+                    ex.observe = _Call(ex.handle.wait, run.wake)
+                exited = ex.observe.ok
+                if (
+                    not exited
+                    and ex.cancel is not None
+                    and ex.cancel.done.is_set()
+                    and now >= ex.cancel.done_at + interval
+                ):
+                    ex.cancel = None  # it did not end the runtime: call it again
+                self._start_cancel_if_due(run, now)
+                observe, cancel, stop = ex.observe, ex.cancel, run.stop
+            cancelling = cancel is not None and not cancel.done.is_set()
+            if exited and not cancelling and now >= poll_retry_at:
                 try:
-                    if self._restart_job(job_id, job_handle, return_code, fl_ctx):
-                        state.phase = _RunPhase.MONITORING
-                        continue
-                except JobCleanupPending:
-                    continue  # Observe the published replacement on this same monitor.
+                    code = get_return_code(ex.handle, job_id, run.workspace, self.logger)
                 except Exception as e:
-                    # Acceptance before publication remains outside this ownership contract.
-                    self.logger.error(f"job {job_id}: cannot restart CJ: {secure_format_exception(e)}")
-                    return_code = ProcessExitCode.INFRASTRUCTURE_ERROR
-            # A stop may have started while we read the result. Retry only the
-            # release check: get_return_code already consumed the CJ result file.
-            while True:
-                with self.lock:
-                    if self.run_processes.get(job_id) is not process:
-                        return
-                    cancel = job_handle.cancel_call if isinstance(job_handle, _PendingJobHandle) else None
-                    if cancel is None or cancel.done.is_set():
-                        process_status = process.get(RunProcessKey.STATUS)
-                        abort_requested = process.get(_ABORT_REQUESTED_KEY, False)
-                        self.run_processes.pop(job_id)
-                        self._finalizing_runs.add(job_id)
-                        state.phase = _RunPhase.RELEASED
-                        # Fence the directory until credentials and outcome handling finish.
-                        self._deleting_runs.add(job_id)
-                        break
-                if not cancel.done.wait(interval):
-                    self._retain_cleanup_owner(job_id, process)
-            break
+                    poll_retry_at = now + interval
+                    log_once("cannot query CJ result", e)
+                else:
+                    self._resolved(run)
+                    return code
 
-        # Removing the exact registration above is the sole release commit point.
-        # All completion paths use this monitor, including late launch cleanup.
+            wake_at, unresolved = [], False
+            if observe.failed:
+                log_once("cannot observe CJ completion", observe.error)
+                unresolved = True
+                wake_at.append(observe.done_at + interval)
+            if exited and not cancelling:
+                unresolved = True
+                wake_at.append(poll_retry_at)
+            if cancel is not None:
+                late = now >= cancel.started_at + limit
+                if cancelling:
+                    if late:
+                        unresolved = True  # its completion wakes the monitor
+                    else:
+                        wake_at.append(cancel.started_at + limit)
+                elif not exited:
+                    if cancel.error is not None:
+                        log_once("cancellation failed", cancel.error)
+                    unresolved = unresolved or late
+                    wake_at.append(cancel.done_at + interval)
+            elif stop is not None and not exited:
+                wake_at.append(stop.kill_at)
+            if unresolved:
+                self._mark_unresolved(run)
+            run.wake.wait(min(wake_at) - now if wake_at else None)
+            run.wake.clear()
+
+    def _mark_unresolved(self, run: _Run) -> None:
+        now = time.monotonic()
+        with self.lock:
+            if run.unresolved_since is not None:
+                return
+            run.unresolved_since = now
+            run.reminded_at = now
+            operation = "cleanup" if run.stop is not None else "observation"
+        self.logger.critical(
+            f"job {run.job_id}: {operation} unconfirmed (age 0s); retaining handle, admission resources and "
+            "credentials. Background observation will continue; operator attention is required if cleanup remains "
+            "pending. Do not remove the run or restart CP while its runtime is unresolved."
+        )
+
+    def _resolved(self, run: _Run) -> None:
+        with self.lock:
+            since = run.unresolved_since
+            run.unresolved_since = None
+            run.reminded_at = 0.0
+        if since is not None:
+            self.logger.info(
+                f"job {run.job_id}: backend completion confirmed after {time.monotonic() - since:.0f}s "
+                "of pending cleanup"
+            )
+
+    def _replace(self, run: _Run, ex: _Execution, code) -> Optional[str]:
+        """Swap in a new execution for one that ended. Returns None when replaced, else why not. Never raises."""
+        job_id = run.job_id
         try:
-            if state.cleanup_since is not None:
-                self.logger.info(
-                    f"job {job_id}: backend completion confirmed after {time.monotonic() - state.cleanup_since:.0f}s "
-                    "of pending cleanup; finalizing registration, admission resources and credentials"
+            why_not = self._why_not_replaced(run, ex, code)
+            if why_not is None:
+                with self.lock:
+                    if run.stop is not None:
+                        why_not = "stop requested"
+                    else:
+                        run.restart_attempts += 1
+                        attempt = run.restart_attempts
+                        run.prior_attempt_incomplete = True
+                        run.restart_handle = ex.handle
+                        run.execution = _Execution(uuid.uuid4().hex)
+        except Exception as e:
+            why_not = f"restart check failed: {secure_format_exception(e)}"
+            self.logger.error(f"job {job_id}: {why_not}")
+        if why_not is None:
+            self.logger.info(f"job {job_id}: restarting CJ (attempt {attempt}/{self.max_cj_restart_failures})")
+            try:
+                # The next process must not inherit an earlier process's final
+                # measurements if its own handoff is lost. A run that is not
+                # replaced reports from this handoff, so it is kept until the swap.
+                remove_terminal_handoff(Workspace.run_dir_path(run.workspace, job_id), expected_generation=ex.launch_id)
+            except Exception as e:
+                _log_resource_warning(
+                    self.logger, f"could not retire prior resource handoff: {secure_format_exception(e)}"
                 )
-            if allocated_resource:
+        return why_not
+
+    def _why_not_replaced(self, run: _Run, ex: _Execution, code) -> Optional[str]:
+        # A replacement cannot reconstruct an intermediate CJ's child-result receipts.
+        if not run.fl_ctx.get_prop(ReservedKey.IS_LEAF, True):
+            return "not a leaf site"
+        if not self.max_cj_restart_failures:
+            return "restart is disabled"
+        with self.lock:
+            stop, report, attempts = run.stop, ex.report, run.restart_attempts
+        if stop is not None:
+            return "stop requested"
+        if report is not None:
+            return "the client job reported its end"
+        if code not in _RESTARTABLE_CODES:
+            return f"exit code {code} is not restartable"
+        if attempts >= self.max_cj_restart_failures:
+            self.logger.error(f"job {run.job_id}: exhausted {attempts} consecutive failed CJ restarts")
+            return f"exhausted {attempts} consecutive failed restarts"
+        if ex.handle.can_restart() is not True:
+            return "the launcher did not confirm that the previous runtime is gone"
+        return None
+
+    def _legacy_outcome(self, run: _Run, ex: _Execution, code):
+        """Code and reason of the outcome message, in the form the server reads."""
+        stop = run.stop
+        server_stop = stop is not None and stop.reason == _StopReason.STOP_REQUESTED
+        if stop is not None and not server_stop:
+            code = ProcessExitCode.INFRASTRUCTURE_ERROR
+        elif code is None:
+            code = JobReturnCode.ABORTED
+        elif code == JobReturnCode.EXECUTION_ERROR and not server_stop and ex.report is None:
+            # A generic RC 1 is actionable only while a checked-in worker is still active. Before check-in
+            # it is an infrastructure failure; teardown noise after the worker stopped is left as it is.
+            code = ProcessExitCode.EXCEPTION if ex.checked_in else ProcessExitCode.INFRASTRUCTURE_ERROR
+        return code, REPORTABLE_JOB_FAILURES.get(code)
+
+    def _release(self, run: _Run, ex: _Execution, code, why_not: str) -> None:
+        """Give up what the run holds and tell the server how it ended."""
+        job_id, client, fl_ctx = run.job_id, run.client, run.fl_ctx
+        with self.lock:
+            # Removing the exact registration is the sole release commit point.
+            if self.runs.get(job_id) is not run:
+                return
+            self.runs.pop(job_id)
+            self._finalizing_runs.add(job_id)
+            # Fence the directory until credentials and outcome handling finish.
+            self._deleting_runs.add(job_id)
+        try:
+            if run.allocated_resource:
                 try:
-                    resource_manager.free_resources(
-                        resources=allocated_resource, token=token, fl_ctx=client.engine.new_context()
+                    run.resource_manager.free_resources(
+                        resources=run.allocated_resource, token=run.token, fl_ctx=client.engine.new_context()
                     )
                 except Exception as e:
                     self.logger.critical(
@@ -1231,42 +1178,37 @@ class JobExecutor(ClientExecutor):
                         f"{secure_format_exception(e)}"
                     )
             try:
-                remove_job_cert(run_dir)
+                remove_job_cert(Workspace.run_dir_path(run.workspace, job_id))
             except OSError as e:
                 self.logger.critical(
                     f"job {job_id}: runtime completed but credential removal failed; operator reconciliation required: "
                     f"{secure_format_exception(e)}"
                 )
-            # A generic RC 1 is actionable only while a checked-in worker is still active.
-            # STARTING remains an infrastructure failure, while STOPPED teardown noise and
-            # launcher UNKNOWN retain their existing non-reportable behavior.
-            if state.launch_failed:
-                return_code = JobReturnCode.ABORTED if abort_requested else ProcessExitCode.INFRASTRUCTURE_ERROR
-            elif return_code == JobReturnCode.EXECUTION_ERROR and not abort_requested:
-                if process_status == ClientStatus.STARTING:
-                    return_code = ProcessExitCode.INFRASTRUCTURE_ERROR
-                elif process_status == ClientStatus.STARTED:
-                    return_code = ProcessExitCode.EXCEPTION
+            try:
+                return_code, failure_reason = self._legacy_outcome(run, ex, code)
+            except Exception as e:
+                self.logger.error(f"job {job_id}: outcome could not be determined: {secure_format_exception(e)}")
+                return_code = ProcessExitCode.EXCEPTION
+                failure_reason = REPORTABLE_JOB_FAILURES[return_code]
 
-            self.logger.info(f"run ({job_id}): child worker process finished with RC {return_code}")
+            not_replaced = f"; not replaced: {why_not}" if why_not else ""
+            self.logger.info(f"run ({job_id}): child worker process finished with RC {return_code}{not_replaced}")
 
             # Every terminal result resolves the server's pending client outcome, including success.
-            failure_reason = REPORTABLE_JOB_FAILURES.get(return_code)
             payload = {
                 JobOutcomeMsgKey.JOB_ID: job_id,
                 JobOutcomeMsgKey.CODE: return_code,
                 JobOutcomeMsgKey.REASON: failure_reason,
             }
-            restart = process.get(_RESTART_KEY)
             participant_summary = None
             try:
                 participant_summary = _build_participant_resource_report(
                     job_id=job_id,
                     participant_name=client.client_name,
-                    workspace=workspace,
+                    workspace=run.workspace,
                     logger=self.logger,
-                    expected_generation=restart.launch_id if restart else "",
-                    prior_attempt_incomplete=state.prior_attempt_incomplete,
+                    expected_generation=ex.launch_id,
+                    prior_attempt_incomplete=run.prior_attempt_incomplete,
                 )
             except Exception as e:
                 _log_resource_warning(
@@ -1298,7 +1240,7 @@ class JobExecutor(ClientExecutor):
                 elif isinstance(reply.payload, dict):
                     report_status = reply.payload.get(JobOutcomeMsgKey.RESOURCE_REPORT_STATUS)
                     if report_status in ("accepted", "duplicate"):
-                        if _remove_cpu_attempt_marker(workspace, job_id):
+                        if _remove_cpu_attempt_marker(run.workspace, job_id):
                             with self.lock:
                                 self._cpu_seen_job_launches.discard(job_id)
                     elif report_status:
@@ -1315,38 +1257,19 @@ class JobExecutor(ClientExecutor):
             fl_ctx.set_prop(FLContextKey.CLIENT_NAME, client.client_name, private=True, sticky=False)
             engine.fire_event(EventType.JOB_COMPLETED, fl_ctx)
             self.logger.debug(f"Fired event JOB_COMPLETED {EventType.JOB_COMPLETED}")
+        except Exception as e:
+            self.logger.error(f"job {job_id}: release did not complete: {secure_format_exception(e)}")
+            secure_log_traceback(self.logger)
         finally:
             with self.lock:
                 retire_job_traffic(client.cell, job_id)
                 self._finalizing_runs.discard(job_id)
                 self._deleting_runs.discard(job_id)
 
-    def check_start_app(self, job_id):
-        """Reject a retained owner before the engine's already-started shortcut."""
-        with self.lock:
-            if job_id in self._deleting_runs:
-                raise RuntimeError(f"job {job_id}: deletion in progress")
-            process = self.run_processes.get(job_id, {})
-            state = process.get(_RUN_STATE_KEY)
-            if state and state.phase in (
-                _RunPhase.CANCELLING,
-                _RunPhase.CLEANUP_PENDING,
-                _RunPhase.OBSERVATION_PENDING,
-            ):
-                # This request owns a new admission allocation, not the retained
-                # one. An ordinary error lets its caller release only that retry.
-                raise RuntimeError(f"job {job_id}: cleanup remains unconfirmed; operator reconciliation required")
-            return process.get(RunProcessKey.STATUS, ClientStatus.STOPPED)
-
-    def get_status(self, job_id):
-        """Return the existing CJ-reported status independently of parent cleanup."""
-        with self.lock:
-            return self.run_processes.get(job_id, {}).get(RunProcessKey.STATUS, ClientStatus.STOPPED)
-
     def delete_run(self, job_id, job_dir):
         """Remove files only after the client parent has released the run."""
         with self.lock:
-            if job_id in self.run_processes:
+            if job_id in self.runs:
                 raise RuntimeError(f"job {job_id}: still registered; cannot delete an owned run")
             if job_id in self._deleting_runs:
                 raise RuntimeError(f"job {job_id}: deletion in progress")
@@ -1362,13 +1285,12 @@ class JobExecutor(ClientExecutor):
         now = time.monotonic()
         reminders = []
         with self.lock:
-            for job_id, process in self.run_processes.items():
-                state = process.get(_RUN_STATE_KEY)
-                if state and state.cleanup_since is not None and now - state.reminded_at >= _CLEANUP_REMINDER_INTERVAL:
-                    state.reminded_at = now
-                    operation = "observation" if state.phase == _RunPhase.OBSERVATION_PENDING else "cleanup"
-                    reminders.append((job_id, now - state.cleanup_since, operation))
-            jobs = list(self.run_processes) + sorted(self._finalizing_runs.difference(self.run_processes))
+            for job_id, run in self.runs.items():
+                since = run.unresolved_since
+                if since is not None and now - run.reminded_at >= _CLEANUP_REMINDER_INTERVAL:
+                    run.reminded_at = now
+                    reminders.append((job_id, now - since, "cleanup" if run.stop is not None else "observation"))
+            jobs = list(self.runs) + sorted(self._finalizing_runs.difference(self.runs))
         for job_id, age, operation in reminders:
             self.logger.warning(
                 f"job {job_id}: {operation} still pending (age {age:.0f}s); admission resources and credentials remain held. "

@@ -315,6 +315,8 @@ def test_lost_docker_start_response_retains_owner_until_cleanup(
         container.stop.assert_called()
     finally:
         allow_cleanup.set()
+        if via_executor:
+            attempt.join_threads()
         service = service or getattr(p.cell, "_slurm_task_service", None)
         if service:
             assert service.shutdown(timeout=5) == ()
@@ -605,15 +607,6 @@ def test_cp_host_restart_policy_preserves_owner_even_after_physical_exit(profile
     assert not handle.can_restart()
     p.native.can_restart.assert_not_called()
     assert not handle.owner.released
-
-
-def test_heartbeat_cleanup_stops_docker_cj_and_seals_task_owner(profile):
-    p = profile
-    handle = launch_job(p.launcher, p.meta, p.context)
-    assert not hasattr(p.native, "_terminate_for_heartbeat_cleanup")
-    handle._terminate_for_heartbeat_cleanup()
-    assert handle.owner.closed and handle.owner.released
-    p.native.terminate.assert_called_once_with()
 
 
 def test_cp_host_admission_does_not_reserve_compute_gpus(profile):

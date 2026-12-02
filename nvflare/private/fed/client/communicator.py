@@ -707,7 +707,7 @@ class Communicator:
         fl_ctx = engine.new_context()
         simulate_mode = fl_ctx.get_prop(FLContextKey.SIMULATE_MODE, False)
         # max() keeps its first argument when the comparison is false, so the minimum also replaces a NaN interval.
-        period = max(MIN_HEARTBEAT_INTERVAL, float(interval))
+        period = min(max(MIN_HEARTBEAT_INTERVAL, float(interval)), threading.TIMEOUT_MAX)
         num_heartbeats_sent = 0
         heartbeats_log_interval = 10
         site_config = self._get_site_config(fl_ctx)
@@ -765,12 +765,14 @@ class Communicator:
                 self._heartbeat_stop.wait(HEARTBEAT_RETRY_INTERVAL)
 
     def _clean_up_runs(self, engine, abort_runs):
-        # abort_runs = list(set(response.abort_jobs))
-        display_runs = ",".join(abort_runs)
+        """Tell the engine to stop the jobs that the server no longer runs. Returns without waiting for any of them."""
+        if not abort_runs:
+            return
         try:
-            if abort_runs:
-                for job in abort_runs:
-                    engine.abort_app(job, heartbeat_cleanup=True)
-                self.logger.debug(f"These runs: {display_runs} are not running on the server. Aborted them.")
-        except:
-            self.logger.debug(f"Failed to clean up the runs: {display_runs}")
+            if not isinstance(abort_runs, list) or not all(isinstance(job, str) for job in abort_runs):
+                raise TypeError(f"expected a list of job ids but got {type(abort_runs).__name__}")
+            for job in abort_runs:
+                engine.stop_job(job, "job is not running on the server")
+            self.logger.debug(f"These runs: {','.join(abort_runs)} are not running on the server. Stopping them.")
+        except Exception as e:
+            self.logger.warning(f"Failed to clean up the runs {abort_runs!r}: {secure_format_exception(e)}")
