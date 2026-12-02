@@ -309,6 +309,22 @@ def test_filter_result_boundaries_and_immutable_task_identity(system, monkeypatc
     assert event["reference"] == receipt["event_id"]
     assert 'task_id="task-1"' in event["message"]
     assert _actions(path)[-1] == "task.result.prepared"
+    if failure == "unsafe":
+        submitted = []
+
+        def submit(reply, fl_ctx, **_kwargs):
+            submitted.append(reply.get_return_code())
+            fl_ctx.set_prop(FLContextKey.TASK_RESULT_RECEIPT, TaskResultReceipt.RECEIVED, private=True, sticky=False)
+            return True
+
+        runner._check_task_once = Mock(return_value=subject._TASK_CHECK_RESULT_OK)
+        runner.engine.send_task_result = submit
+        monkeypatch.setattr(subject, "delete_msg_root", lambda _msg: None)
+        runner._send_task_result(result, task.task_id, ctx)
+        prepared, published = _records(path)[-2:]
+        assert (prepared["action"], published["action"]) == ("task.result.prepared", "task.publication.received")
+        assert published["reference"] == prepared["reference"]
+        assert submitted == [ReturnCode.UNSAFE_JOB]
 
 
 def test_custom_application_code_is_not_exposed_as_audit_detail(system):

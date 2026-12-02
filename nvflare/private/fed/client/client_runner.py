@@ -487,8 +487,6 @@ class ClientRunner(TBI):
             self.log_exception(fl_ctx, "UnsafeJobError from Task Data Filters")
             executor.unsafe = True
             fl_ctx.set_job_is_unsafe()
-            self._run_abort_requested = True
-            self.run_abort_signal.trigger(True)
             return self._reply_and_audit(
                 reply=make_reply(ReturnCode.UNSAFE_JOB),
                 ref=server_audit_event_id,

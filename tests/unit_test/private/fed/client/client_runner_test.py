@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from nvflare.apis.event_type import EventType
+from nvflare.apis.filter import Filter
 from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
     ConfigVarName,
@@ -722,6 +723,53 @@ def test_fetch_and_run_processes_task_and_exposes_publication_outcome(send_succe
     assert runner.fetch_and_run_one_task(fl_ctx) == (2.0, True)
     runner._send_task_result.assert_called_once()
     assert observed[-1] == (EventType.AFTER_SEND_TASK_RESULT, send_success)
+
+
+class _RejectsJobAsUnsafe(Filter):
+    def process(self, shareable, fl_ctx):
+        raise UnsafeJobError("site policy rejects this job")
+
+
+@pytest.mark.parametrize("rejected_by", ["data_filter", "executor", "result_filter"])
+def test_unsafe_job_from_data_filter_is_submitted(rejected_by):
+    runner = _runner()
+    executor = MagicMock()
+    executor.execute.return_value = make_reply(ReturnCode.OK)
+    if rejected_by == "data_filter":
+        runner.task_data_filters = {f"train{FilterKey.DELIMITER}{FilterKey.IN}": [_RejectsJobAsUnsafe()]}
+    elif rejected_by == "executor":
+        executor.execute.side_effect = UnsafeJobError("executor rejects this job")
+    else:
+        runner.task_result_filters = {f"train{FilterKey.DELIMITER}{FilterKey.OUT}": [_RejectsJobAsUnsafe()]}
+    runner.task_router.add_executor(["train"], executor)
+    peer_ctx = FLContext()
+    peer_ctx.set_prop(ReservedKey.RUN_NUM, "job-1", private=False, sticky=False)
+    fl_ctx = FLContext()
+    fl_ctx.set_peer_context(peer_ctx)
+    runner.engine.get_task_assignment.return_value = _task()
+    runner.engine.send_aux_request.return_value = {"server": make_reply(ReturnCode.OK)}
+    submitted = []
+
+    def submit(result, _fl_ctx, **_kwargs):
+        submitted.append((result.get_return_code(), result.get_header(ReservedHeaderKey.TASK_ID)))
+        return True
+
+    runner.engine.send_task_result.side_effect = submit
+
+    with (
+        patch("nvflare.private.fed.client.client_runner.add_job_audit_event", return_value="audit-id"),
+        patch("nvflare.private.fed.client.client_runner.delete_msg_root"),
+    ):
+        _, processed = runner.fetch_and_run_one_task(fl_ctx)
+
+    assert processed
+    assert submitted == [(ReturnCode.UNSAFE_JOB, "task-1")]
+    assert fl_ctx.get_prop(FLContextKey.TASK_RESULT_SEND_SUCCESS) is True
+    assert executor.execute.call_count == (0 if rejected_by == "data_filter" else 1)
+    assert fl_ctx.is_job_unsafe()
+    # The server ends the run of a job that a site rejected; until then the client keeps its run going.
+    assert not runner.run_abort_signal.triggered
+    assert runner._run_abort_requested is False
 
 
 @pytest.mark.parametrize(
