@@ -32,6 +32,7 @@ from nvflare.fuel.sec import task_audit
 from nvflare.fuel.sec.audit import Auditor, AuditService
 from nvflare.private.defs import SpecialTaskName
 from nvflare.private.fed.server import server_runner as subject
+from nvflare.private.fed.utils.end_cause import ProcessEndCause
 
 FIELDS = {"event_id", "reference", "timestamp", "user", "action", "job", "scope", "message"}
 
@@ -68,6 +69,9 @@ def _runner():
     runner = subject.ServerRunner.__new__(subject.ServerRunner)
     runner.job_id = "job-1"
     runner.status = "started"
+    runner._status_lock = threading.Lock()
+    runner._start_run_fired = True
+    runner.end_cause = ProcessEndCause()
     runner.wf_lock = threading.RLock()
     runner._processing_tasks_lock = threading.Lock()
     runner._processing_tasks = {}
@@ -335,6 +339,7 @@ def test_workflow_lifecycle_separates_return_abort_and_finalization(audit_file, 
     assert ("workflow.finalization.error" in actions) == (failure in {"stop", "finalize"})
     assert ("workflow.finalization.returned" in actions) == (failure not in {"stop", "finalize"})
     assert runner.current_wf is None
+    workflow.controller.communicator.finalize_run.assert_called_once()
     assert EventType.END_WORKFLOW in [call.args[0] for call in runner.fire_event.call_args_list]
     if failure != "initialize":
         origin = next(e for e in events if e["action"] == "workflow.execution.initialized")["event_id"]

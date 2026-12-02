@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import threading
 import time
 from contextlib import nullcontext
 from threading import Event, Lock
@@ -27,6 +28,7 @@ from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import (
     ConnPropKey,
     FLContextKey,
+    MachineStatus,
     ReservedKey,
     RunProcessKey,
     SecureTrainConst,
@@ -64,7 +66,9 @@ from nvflare.private.fed.server.fed_server import DEFAULT_SERVICE_SESSION_ID, Ba
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_commands import GetTaskCommand
 from nvflare.private.fed.server.server_engine import ServerEngine
-from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup, wait_for
+from nvflare.private.fed.server.server_runner import ServerRunner
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
+from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup, isolate_time, join_thread, wait_for
 
 
 def assert_client_outcome_unresolved(job_runner):
@@ -520,6 +524,31 @@ def test_sweep_ends_as_soon_as_the_server_stops(monkeypatch, stop):
 
         sweep.join(WAIT_TIMEOUT)
         assert not sweep.is_alive(), "the sweep kept waiting for its next pass after the server stopped"
+
+
+class _RunOverAtStart(threading.Thread):
+    """A run thread whose work is over when start() returns: the shortest run a server job can have."""
+
+    def start(self):
+        super().start()
+        join_thread(self)
+
+
+def test_start_run_returns_when_the_run_is_over_before_its_thread_start_returns(monkeypatch):
+    server = _server_with_fake_engine()
+    server.create_run_manager = MagicMock()
+    runner = MagicMock(spec=ServerRunner)
+    runner.run.side_effect = lambda: server.end_cause.set(EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
+    monkeypatch.setattr(fed_server, "ServerRunner", MagicMock(return_value=runner))
+    monkeypatch.setattr(fed_server, "Workspace", MagicMock())
+    monkeypatch.setattr(fed_server, "threading", SimpleNamespace(**{**vars(threading), "Thread": _RunOverAtStart}))
+    still_waiting = AssertionError("start_run waits for a run that is over")
+    monkeypatch.setattr(isolate_time(monkeypatch, fed_server), "sleep", MagicMock(side_effect=still_waiting))
+
+    server.start_run("job-1", "run-root", MagicMock(), MagicMock())
+
+    runner.run.assert_called_once_with()
+    assert server.engine.engine_info.status == MachineStatus.STOPPED
 
 
 @pytest.mark.parametrize(

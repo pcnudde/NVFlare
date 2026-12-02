@@ -47,6 +47,7 @@ from nvflare.private.fed.client.communicator import Communicator
 from nvflare.private.fed.server.server_commands import GetTaskCommand, SubmitUpdateCommand
 from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.server.server_runner import ServerRunner
+from nvflare.private.fed.utils.end_cause import ProcessEndCause
 
 
 def _make_engine():
@@ -86,6 +87,9 @@ def _make_server_runner_for_submission(status="started"):
     runner = ServerRunner.__new__(ServerRunner)
     runner.wf_lock = threading.RLock()
     runner.status = status
+    runner._status_lock = threading.Lock()
+    runner._start_run_fired = True
+    runner.end_cause = ProcessEndCause()
     runner.current_wf = MagicMock()
     runner.log_info = MagicMock()
     runner._report_client_active = MagicMock()
@@ -127,6 +131,40 @@ class TestLateSubmissionAdmission:
         fl_ctx.set_prop.assert_called_once_with(
             FLContextKey.TASK_RESULT_RECEIPT, TaskResultReceipt.TASK_CLOSED, private=True, sticky=False
         )
+
+
+def _workflow_runner(controller):
+    runner = _make_server_runner_for_submission()
+    runner.job_id = "job-1"
+    runner.abort_signal = Signal()
+    runner.current_wf = None
+    runner.current_wf_index = 0
+    runner.config = SimpleNamespace(workflows=[SimpleNamespace(id="workflow", controller=controller)])
+    runner.engine = MagicMock()
+    runner.engine.new_context.side_effect = FLContextManager(identity_name="server", job_id="job-1").new_context
+    for name in ("log_debug", "log_exception", "fire_event", "system_panic"):
+        setattr(runner, name, MagicMock())
+    return runner
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError("cannot save the model"), SystemExit(1)], ids=["RuntimeError", "SystemExit"]
+)
+def test_stop_controller_failure_still_finalizes(error):
+    controller = MagicMock()
+    controller.stop_controller.side_effect = error
+    runner = _workflow_runner(controller)
+
+    if isinstance(error, Exception):
+        runner._execute_run()
+        runner.log_exception.assert_called_once()
+        assert EventType.END_WORKFLOW in [call.args[0] for call in runner.fire_event.call_args_list]
+        runner.system_panic.assert_not_called()
+    else:
+        with pytest.raises(SystemExit):
+            runner._execute_run()
+
+    controller.communicator.finalize_run.assert_called_once()
 
 
 def _submission_command_context(runner):

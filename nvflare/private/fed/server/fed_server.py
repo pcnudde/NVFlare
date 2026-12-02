@@ -77,6 +77,7 @@ from nvflare.private.fed.server.auth_registry import NonRegularAuthRegistry
 from nvflare.private.fed.server.cred_keeper import CredKeeper
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_runner import ServerRunner
+from nvflare.private.fed.utils.end_cause import ProcessEndCause
 from nvflare.private.fed.utils.identity_utils import TokenVerifier
 from nvflare.private.fed.utils.job_cert_utils import workspace_transfer_cell_name
 from nvflare.security.logging import secure_format_exception, secure_log_traceback
@@ -378,6 +379,7 @@ class FederatedServer(BaseServer):
         self.engine = self._create_server_engine(args)
         self.run_manager = None
         self.server_runner = None
+        self.end_cause = ProcessEndCause()
         self.command_agent = None
         self.check_engine_frequency = check_engine_frequency
 
@@ -1149,7 +1151,9 @@ class FederatedServer(BaseServer):
         self.run_manager.add_handler(fed_event_runner)
 
         try:
-            self.server_runner = ServerRunner(config=self.runner_config, job_id=job_id, engine=self.engine)
+            self.server_runner = ServerRunner(
+                config=self.runner_config, job_id=job_id, engine=self.engine, end_cause=self.end_cause
+            )
             self.run_manager.add_handler(self.server_runner)
             self.run_manager.add_component("_Server_Runner", self.server_runner)
 
@@ -1162,10 +1166,11 @@ class FederatedServer(BaseServer):
                 fl_ctx.set_prop(FLContextKey.SECURE_MODE, self.secure_train, private=True, sticky=True)
                 fl_ctx.set_prop(FLContextKey.RUNNER, self.server_runner, private=True, sticky=True)
 
+            # Before the thread starts: a run that ends at once must not have its STOPPED overwritten.
+            self.engine.engine_info.status = MachineStatus.STARTED
             engine_thread = threading.Thread(target=self.run_engine)
             engine_thread.start()
 
-            self.engine.engine_info.status = MachineStatus.STARTED
             while self.engine.engine_info.status != MachineStatus.STOPPED:
                 if self.engine.asked_to_stop:
                     self.engine.engine_info.status = MachineStatus.STOPPED

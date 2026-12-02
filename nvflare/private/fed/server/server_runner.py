@@ -14,11 +14,20 @@
 
 import threading
 from dataclasses import replace
+from typing import Optional
 
 from nvflare.apis.client import Client
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
-from nvflare.apis.fl_constant import FilterKey, FLContextKey, ReservedKey, ReservedTopic, ReturnCode, TaskResultReceipt
+from nvflare.apis.fl_constant import (
+    FedEventHeader,
+    FilterKey,
+    FLContextKey,
+    ReservedKey,
+    ReservedTopic,
+    ReturnCode,
+    TaskResultReceipt,
+)
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.server_engine_spec import ServerEngineSpec
 from nvflare.apis.shareable import ReservedHeaderKey, Shareable, make_reply
@@ -32,8 +41,9 @@ from nvflare.fuel.utils.fobs.decomposers.via_downloader import contains_lazy_dow
 from nvflare.fuel.utils.job_utils import build_client_hierarchy
 from nvflare.private.defs import SpecialTaskName, TaskConstant
 from nvflare.private.fed.tbi import TBI
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
 from nvflare.private.privacy_manager import Scope
-from nvflare.security.logging import secure_format_exception
+from nvflare.security.logging import secure_format_exception, secure_log_traceback
 from nvflare.widgets.info_collector import GroupInfoCollector, InfoCollector
 
 
@@ -87,18 +97,23 @@ class ServerRunner(TBI):
         ReturnCode.UNSAFE_JOB,
     ]
 
-    def __init__(self, config: ServerRunnerConfig, job_id: str, engine: ServerEngineSpec):
+    # A status is never left for an earlier one.
+    _STATUS_ORDER = ("init", "started", "done")
+
+    def __init__(self, config: ServerRunnerConfig, job_id: str, engine: ServerEngineSpec, end_cause: ProcessEndCause):
         """Server runner class.
 
         Args:
             config (ServerRunnerConfig): configuration of server runner
             job_id (str): The number to distinguish each experiment
             engine (ServerEngineSpec): server engine
+            end_cause (ProcessEndCause): the end cause of this job process, where the runner records how its run ended
         """
         TBI.__init__(self)
         self.job_id = job_id
         self.config = config
         self.engine = engine
+        self.end_cause = end_cause
         self.abort_signal = Signal()
         # Result receipt and workflow teardown share this gate. It is
         # reentrant because process_submission delegates to existing workflow
@@ -107,6 +122,8 @@ class ServerRunner(TBI):
         self.current_wf = None
         self.current_wf_index = 0
         self.status = "init"
+        self._status_lock = threading.Lock()  # leaf lock: nothing is called while it is held
+        self._start_run_fired = False
         # track tasks currently being processed (during filtering) to prevent duplicate assignments
         self._processing_tasks = {}  # client_name => task_id
         self._processing_tasks_lock = threading.Lock()  # protect _processing_tasks from race conditions
@@ -135,7 +152,7 @@ class ServerRunner(TBI):
         )
 
     def _execute_run(self):
-        while self.current_wf_index < len(self.config.workflows):
+        while self.current_wf_index < len(self.config.workflows) and not self.abort_signal.triggered:
             wf = self.config.workflows[self.current_wf_index]
             audit_context = task_audit.prepare(lambda: self._audit_context(workflow_id=wf.id))
             stage = "initialize"
@@ -191,37 +208,69 @@ class ServerRunner(TBI):
                         self.current_wf = None
 
                     self.log_info(fl_ctx, f"Workflow: {wf.id} finalizing ...")
-                    finalize_stage = "stop_controller"
+                    stopped = False
                     try:
                         wf.controller.stop_controller(fl_ctx)
-                        finalize_stage = "finalize_run"
-                        wf.controller.communicator.finalize_run(fl_ctx)
-                        task_audit.record("workflow.finalization.returned", context=audit_context)
+                        stopped = True
                     except Exception as e:
-                        task_audit.record(
-                            "workflow.finalization.error",
-                            context=audit_context,
-                            reason="processing_error",
-                            stage=finalize_stage,
-                        )
-                        self.log_exception(
-                            fl_ctx, "Error finalizing workflow {}: {}".format(wf.id, secure_format_exception(e))
-                        )
+                        self._report_finalization_error(wf, "stop_controller", e, audit_context, fl_ctx)
+                    finally:
+                        # The communicator is finalized whatever stop_controller did.
+                        try:
+                            wf.controller.communicator.finalize_run(fl_ctx)
+                            if stopped:
+                                task_audit.record("workflow.finalization.returned", context=audit_context)
+                        except Exception as e:
+                            self._report_finalization_error(wf, "finalize_run", e, audit_context, fl_ctx)
 
                     self.log_debug(fl_ctx, "firing event EventType.END_WORKFLOW")
                     self.fire_event(EventType.END_WORKFLOW, fl_ctx)
 
-                # Stopped the server runner from the current responder, not continue the following responders.
-            if self.abort_signal.triggered:
-                break
             self.current_wf_index += 1
 
+    def _report_finalization_error(self, wf, stage: str, error: Exception, audit_context, fl_ctx: FLContext):
+        task_audit.record("workflow.finalization.error", context=audit_context, reason="processing_error", stage=stage)
+        self.log_exception(fl_ctx, "Error finalizing workflow {}: {}".format(wf.id, secure_format_exception(error)))
+
+    def _set_status(self, new_status: str) -> bool:
+        """Moves the runner forward to a later status.
+
+        Returns: whether the status changed
+        """
+        with self._status_lock:
+            if self._STATUS_ORDER.index(new_status) <= self._STATUS_ORDER.index(self.status):
+                return False
+            self.status = new_status
+            return True
+
     def run(self):
+        """Runs the workflows, records how the run ended and runs the end sequence.
+
+        Nothing is raised for a failure of the run: it is recorded in the end cause.
+        """
+        try:
+            self._start_run()
+            if self._set_status("started"):
+                self._execute_run()
+            self.end_cause.set(EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
+        except BaseException as e:
+            detail = secure_format_exception(e)
+            self.end_cause.set(EndOutcome.EXECUTION_EXCEPTION, EndReason.RUNNER_FAILED, detail)
+            self.logger.error(f"Error executing RUN: {detail}")
+            secure_log_traceback(self.logger)
+        finally:
+            self._end_run()
+
+    def _start_run(self):
+        if self.abort_signal.triggered:
+            return
+
         with self.engine.new_context() as fl_ctx:
             ReliableMessage.enable(fl_ctx)
             self.log_info(fl_ctx, "Server runner starting ...")
             self.log_debug(fl_ctx, "firing event EventType.START_RUN")
             fl_ctx.set_prop(ReservedKey.RUN_ABORT_SIGNAL, self.abort_signal, private=True, sticky=True)
+            self._start_run_fired = True
             self.fire_event(EventType.START_RUN, fl_ctx)
 
             # get children clients
@@ -230,21 +279,21 @@ class ServerRunner(TBI):
             forest = build_client_hierarchy(list(client_dict.values()))
             fl_ctx.set_prop(FLContextKey.CLIENT_HIERARCHY, forest, private=True, sticky=True)
 
-        self.status = "started"
-        try:
-            self._execute_run()
-        except Exception as e:
+    def _end_run(self):
+        # Close result submissions atomically with workflow teardown.
+        with self.wf_lock:
+            self._set_status("done")
             with self.engine.new_context() as fl_ctx:
-                self.log_exception(fl_ctx, f"Error executing RUN: {secure_format_exception(e)}")
-        finally:
-            # Close result submissions atomically with workflow teardown.
-            with self.wf_lock:
-                self.status = "done"
-                with self.engine.new_context() as fl_ctx:
+                if self.end_cause.outcome == EndOutcome.EXECUTION_EXCEPTION:
+                    fl_ctx.set_prop(key=FLContextKey.FATAL_SYSTEM_ERROR, value=True, private=True, sticky=True)
+
+                # Components hear the end of the run only if they heard its start.
+                if self._start_run_fired:
                     self.fire_event(EventType.ABOUT_TO_END_RUN, fl_ctx)
                     self.log_info(fl_ctx, "ABOUT_TO_END_RUN fired")
 
-                    # ask all clients to end run!
+                # Clients are always asked to end the run: they may be waiting for a run that never started.
+                try:
                     self.engine.send_aux_request(
                         targets=None,
                         topic=ReservedTopic.END_RUN,
@@ -254,17 +303,20 @@ class ServerRunner(TBI):
                         optional=True,
                         secure=False,
                     )
+                except Exception as e:
+                    self.log_exception(fl_ctx, f"Error asking clients to end the run: {secure_format_exception(e)}")
 
+                if self._start_run_fired:
                     self.check_end_run_readiness(fl_ctx)
 
                     # Now ready to end the run!
                     self.fire_event(EventType.END_RUN, fl_ctx)
                     self.log_info(fl_ctx, "END_RUN fired")
 
-            ReliableMessage.shutdown()
-            self.engine.shutdown_streamer()
-            DownloadService.shutdown()
-            self.log_info(fl_ctx, "Server runner finished.")
+        ReliableMessage.shutdown()
+        self.engine.shutdown_streamer()
+        DownloadService.shutdown()
+        self.log_info(fl_ctx, "Server runner finished.")
 
     def handle_event(self, event_type: str, fl_ctx: FLContext):
         if event_type == InfoCollector.EVENT_TYPE_GET_STATS:
@@ -281,9 +333,23 @@ class ServerRunner(TBI):
                         )
         elif event_type == EventType.FATAL_SYSTEM_ERROR:
             fl_ctx.set_prop(key=FLContextKey.FATAL_SYSTEM_ERROR, value=True, private=True, sticky=True)
-            reason = fl_ctx.get_prop(key=FLContextKey.EVENT_DATA, default="")
-            self.log_error(fl_ctx, "Aborting current RUN due to FATAL_SYSTEM_ERROR received: {}".format(reason))
+            detail = self._fatal_error_detail(fl_ctx.get_prop(key=FLContextKey.EVENT_DATA, default=""))
+            self.log_error(fl_ctx, "Aborting current RUN due to FATAL_SYSTEM_ERROR received: {}".format(detail))
+            self.end_cause.set(EndOutcome.EXECUTION_EXCEPTION, EndReason.FATAL_SYSTEM_ERROR, detail)
             self.abort(fl_ctx)
+
+    @staticmethod
+    def _fatal_error_detail(event_data) -> str:
+        """Returns the text of a fatal error from the data of its event.
+
+        A panic raised in this process carries its reason; one reported by another site arrives as a
+        federation event, which names the site.
+        """
+        if isinstance(event_data, Shareable):
+            return f"fatal system error reported by {event_data.get_header(FedEventHeader.ORIGIN, 'a client')}"
+        if isinstance(event_data, str) and event_data:
+            return event_data
+        return "fatal system error"
 
     def _task_try_again(self) -> (str, str, Shareable):
         task_data = Shareable()
@@ -777,7 +843,18 @@ class ServerRunner(TBI):
             reply.set_return_code(ReturnCode.OK)
             return reply
 
-    def abort(self, fl_ctx: FLContext):
-        self.status = "done"
+    def abort(self, fl_ctx: Optional[FLContext] = None):
+        """Stops the run: no workflow is started any more and the running one is told to stop.
+
+        It can be called from any thread, more than once, before and after the run started.
+        """
+        first = not self.abort_signal.triggered
+        # The signal goes first: once it is triggered the run thread starts no workflow.
         self.abort_signal.trigger(value=True)
-        self.log_info(fl_ctx, "asked to abort - triggered abort_signal to stop the RUN")
+        self._set_status("done")
+        if first:
+            msg = "asked to abort - triggered abort_signal to stop the RUN"
+            if fl_ctx is None:
+                self.logger.info(msg)
+            else:
+                self.log_info(fl_ctx, msg)

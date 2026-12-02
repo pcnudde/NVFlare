@@ -424,14 +424,15 @@ class ReliableMessage:
 
     @classmethod
     def shutdown(cls):
-        """Shutdown ReliableMessage.
+        """Shutdown ReliableMessage. It can be called whether or not ReliableMessage was enabled.
 
         Returns:
 
         """
         if not cls._shutdown_asked:
             cls._shutdown_asked = True
-            cls._executor.shutdown(wait=False)
+            if cls._executor is not None:
+                cls._executor.shutdown(wait=False)
             cls._logger.info("ReliableMessage is shutdown")
 
     @classmethod
