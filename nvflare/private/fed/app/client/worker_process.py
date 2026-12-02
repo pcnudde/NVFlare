@@ -18,16 +18,18 @@ import argparse
 import os
 import sys
 import threading
+from types import SimpleNamespace
 
 from nvflare.apis.fl_constant import ConfigVarName, FLContextKey, JobConstants, SiteType, SystemConfigs
 from nvflare.apis.job_launcher_spec import JobProcessEnv, pop_credential_env
 from nvflare.apis.workspace import Workspace
 from nvflare.app_opt.job_launcher.workspace_cell_transfer import download_workspace, upload_results_on_shutdown
+from nvflare.fuel.common.excepts import ComponentNotAuthorized, ConfigError
 from nvflare.fuel.f3.mpm import MainProcessMonitor as mpm
 from nvflare.fuel.utils.argument_utils import parse_vars
 from nvflare.fuel.utils.config_service import ConfigService
 from nvflare.fuel.utils.log_utils import configure_logging, get_script_logger
-from nvflare.private.defs import RequestHeader
+from nvflare.private.defs import ClientEndReason, RequestHeader
 from nvflare.private.fed.app.fl_conf import FLClientStarterConfiger
 from nvflare.private.fed.app.job_process_cleanup import shutdown_job_process_runtime
 from nvflare.private.fed.app.utils import monitor_parent_process
@@ -36,6 +38,7 @@ from nvflare.private.fed.client.client_status import ClientStatus
 from nvflare.private.fed.resource_stats.collector import JobResourceCollector
 from nvflare.private.fed.resource_stats.handoff import launch_generation_from_options, write_terminal_handoff
 from nvflare.private.fed.resource_stats.message_traffic import snapshot_message_traffic
+from nvflare.private.fed.utils.end_cause import EndOutcome, ProcessEndCause
 from nvflare.private.fed.utils.fed_utils import (
     create_stats_pool_files_for_job,
     fobs_initialize,
@@ -43,11 +46,23 @@ from nvflare.private.fed.utils.fed_utils import (
     security_init_for_job,
     set_stats_pool_config_for_job,
 )
-from nvflare.security.logging import secure_format_exception
+from nvflare.security.logging import secure_format_exception, secure_log_traceback
 from nvflare.utils.job_launcher_utils import refresh_custom_dir_import_path
+
+# The parent monitor ends as soon as it is told to stop: the bound only guards against a monitor that hangs.
+PARENT_MONITOR_JOIN_TIMEOUT = 2.0
+
+
+def _failure_reason(error: BaseException, run_started: bool) -> str:
+    if isinstance(error, ConfigError):
+        return ClientEndReason.CONFIG_ERROR
+    if isinstance(error, ComponentNotAuthorized):
+        return ClientEndReason.UNSAFE_JOB
+    return ClientEndReason.RUNNER_FAILED if run_started else ClientEndReason.BOOT_FAILED
 
 
 def main(args):
+    end_cause = ProcessEndCause()
     launch_generation = launch_generation_from_options(args.set, option_name=RequestHeader.CJ_LAUNCH_ID)
     kv_list = parse_vars(args.set)
 
@@ -81,7 +96,7 @@ def main(args):
     # initialize security processing and ensure that content in the startup has not been tampered with.
     security_init_for_job(secure_train, workspace, SiteType.CLIENT, args.job_id)
 
-    thread = None
+    parent_monitor = None
     stop_event = threading.Event()
     deployer = None
     client_app_runner = None
@@ -123,18 +138,35 @@ def main(args):
         federated_client.fl_ctx.set_prop(FLContextKey.CLIENT_NAME, args.client_name, private=False)
         federated_client.fl_ctx.set_prop(FLContextKey.WORKSPACE_ROOT, args.workspace, private=True)
 
-        client_app_runner = ClientAppRunner(time_out=kv_list.get("app_runner_timeout", 60.0))
-        # start parent process checking thread
-        thread = threading.Thread(target=monitor_parent_process, args=(client_app_runner, parent_pid, stop_event))
-        thread.start()
+        client_app_runner = ClientAppRunner(end_cause=end_cause)
+        parent_monitor = threading.Thread(
+            target=monitor_parent_process,
+            args=(SimpleNamespace(stop=client_app_runner.parent_lost), parent_pid, stop_event),
+            name="parent_monitor",
+            daemon=True,
+        )
+        parent_monitor.start()
 
         client_app_runner.start_run(app_root, args, config_folder, federated_client, secure_train, conf.handlers)
-    except Exception as e:
+    except BaseException as e:
         execution_failed = True
+        detail = secure_format_exception(e)
+        run_started = client_app_runner is not None and client_app_runner.run_started
+        end_cause.set(EndOutcome.EXECUTION_EXCEPTION, _failure_reason(e, run_started), detail)
         if logger:
-            logger.error(f"FL client execution exception: {secure_format_exception(e)}")
-        raise
+            logger.error(f"FL client execution exception: {detail}")
+            secure_log_traceback(logger)
+        if isinstance(e, Exception):
+            raise
+        # The process ends through its normal exit path, as for any other failure.
+        raise RuntimeError(f"client job stopped by {type(e).__name__}") from e
     finally:
+        if not end_cause.is_set():
+            end_cause.set(
+                EndOutcome.EXECUTION_EXCEPTION,
+                ClientEndReason.RUNNER_FAILED,
+                "the client job ended without a recorded cause",
+            )
 
         def _archive_results():
             if resource_collector:
@@ -194,8 +226,8 @@ def main(args):
                 if federated_client:
                     federated_client.terminate()
                 stop_event.set()
-                if thread and thread.is_alive():
-                    thread.join()
+                if parent_monitor is not None:
+                    parent_monitor.join(PARENT_MONITOR_JOIN_TIMEOUT)
 
         if execution_failed:
             # Keep publication outside MPM's short cleanup grace period and

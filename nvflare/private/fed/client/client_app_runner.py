@@ -13,6 +13,7 @@
 # limitations under the License.
 import os
 import time
+from typing import Optional
 
 from nvflare.apis.fl_constant import ConfigVarName, FLContextKey, SystemConfigs
 from nvflare.apis.fl_context import FLContext
@@ -26,7 +27,7 @@ from nvflare.fuel.utils.log_utils import get_module_logger
 from nvflare.job_config.defs import ExecutionLifetime
 from nvflare.job_config.task_execution import get_client_execution_lifetime
 from nvflare.private.admin_defs import Message
-from nvflare.private.defs import CellChannel, RequestHeader, TrainingTopic, new_cell_message
+from nvflare.private.defs import CellChannel, ClientEndReason, RequestHeader, TrainingTopic, new_cell_message
 from nvflare.private.fed.app.fl_conf import create_privacy_manager
 from nvflare.private.fed.client.client_json_config import ClientJsonConfigurator
 from nvflare.private.fed.client.client_run_manager import ClientRunManager
@@ -35,6 +36,7 @@ from nvflare.private.fed.client.client_status import ClientStatus
 from nvflare.private.fed.client.command_agent import CommandAgent
 from nvflare.private.fed.resource_stats.collector import configure_task_collection
 from nvflare.private.fed.runner import Runner
+from nvflare.private.fed.utils.end_cause import EndOutcome, ProcessEndCause
 from nvflare.private.fed.utils.fed_utils import authorize_build_component, get_job_meta_from_workspace
 from nvflare.private.privacy_manager import PrivacyService
 from nvflare.utils.job_launcher_utils import validate_cj_execution_lifetime
@@ -44,11 +46,18 @@ class ClientAppRunner(Runner):
 
     logger = get_module_logger(__module__, __qualname__)
 
-    def __init__(self, time_out=60.0) -> None:
+    def __init__(self, end_cause: Optional[ProcessEndCause] = None) -> None:
+        """Initializes the ClientAppRunner.
+
+        Args:
+            end_cause: where the cause that ends the run of this job process is recorded. It exists before the
+                client runner does, so whatever ends the run first is kept, also before there is a runner.
+        """
         super().__init__()
+        self.end_cause = end_cause if end_cause is not None else ProcessEndCause()
         self.command_agent = None
-        self.timeout = time_out
         self.client_runner = None
+        self.run_started = False
 
     def start_run(self, app_root, args, config_folder, federated_client, secure_train, event_handlers):
         # Connect the CJ to its CP and the FL server using args populated by the CP. The job cell comes
@@ -82,6 +91,7 @@ class ClientAppRunner(Runner):
         federated_client.status = ClientStatus.STARTED
 
         def on_ready():
+            self.run_started = True
             self.notify_job_status(
                 federated_client,
                 args.job_id,
@@ -90,7 +100,7 @@ class ClientAppRunner(Runner):
                 retry_timeout=retry_timeout,
             )
 
-        self.client_runner.run(app_root, args, on_ready=on_ready)
+        self.client_runner.run(app_root, args, on_ready=on_ready, on_end=self._log_end_cause)
 
         self.notify_job_status(
             federated_client,
@@ -166,6 +176,7 @@ class ClientAppRunner(Runner):
                 client_config=federated_client.client_args,
                 job_id=args.job_id,
                 engine=run_manager,
+                end_cause=self.end_cause,
             )
             run_manager.add_handler(client_runner)
             fl_ctx.set_prop(FLContextKey.RUNNER, client_runner, private=True)
@@ -260,3 +271,12 @@ class ClientAppRunner(Runner):
     def stop(self):
         if self.client_runner:
             self.client_runner.abort()
+
+    def parent_lost(self):
+        """Ends the run because the client parent process is gone."""
+        self.end_cause.set(EndOutcome.ABORTED, ClientEndReason.PARENT_LOST, "client parent process is gone")
+        self.stop()
+
+    def _log_end_cause(self):
+        cause = self.end_cause
+        self.logger.info(f"client job run ended: outcome={cause.outcome}, reason={cause.reason}, detail={cause.detail}")

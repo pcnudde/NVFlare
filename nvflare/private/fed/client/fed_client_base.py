@@ -101,12 +101,10 @@ class FederatedClientBase:
         self.handlers = handlers
         self.components = components
 
-        self.heartbeat_done = False
         self.fl_ctx = FLContext()
         self.platform = None
         self.abort_signal = Signal()
         self.engine = None
-        self.client_runner = None
 
         self.status = ClientStatus.NOT_STARTED
         self.remote_tasks = None
@@ -427,7 +425,6 @@ class FederatedClientBase:
 
     def set_client_runner(self, client_runner):
         """Attach the client job's runner; its engine communicates through this client's cell."""
-        self.client_runner = client_runner
         if self.cell:
             client_runner.engine.cell = self.cell
 

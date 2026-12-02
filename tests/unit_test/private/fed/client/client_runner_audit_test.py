@@ -30,6 +30,7 @@ from nvflare.fuel.sec.task_audit import TaskAuditContext, current_context
 from nvflare.private.defs import SpecialTaskName
 from nvflare.private.fed.client import client_runner as subject
 from nvflare.private.fed.client.client_engine_executor_spec import TaskAssignment
+from nvflare.private.fed.utils.end_cause import ProcessEndCause
 from tests.timing_utils import ThreadGroup
 
 FIELDS = {"event_id", "reference", "timestamp", "user", "action", "job", "scope", "message"}
@@ -60,6 +61,7 @@ def system(tmp_path, monkeypatch):
     runner.job_id = "job-1"
     runner.engine = Mock()
     runner.run_abort_signal = Signal()
+    runner.end_cause = ProcessEndCause()
     runner._run_abort_requested = False
     runner.task_lock = threading.Lock()
     runner.running_tasks = {}

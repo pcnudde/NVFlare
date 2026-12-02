@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import fnmatch
+import math
 import threading
 import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import replace
+from typing import Optional
 
 from nvflare.apis.event_type import EventType
 from nvflare.apis.executor import Executor
@@ -57,9 +59,17 @@ from nvflare.fuel.sec.task_audit import (
 )
 from nvflare.fuel.utils.fobs.decomposers.via_downloader import contains_lazy_download_ref
 from nvflare.fuel.utils.msg_root_utils import delete_msg_root
-from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, SpecialTaskName, TaskConstant, new_cell_message
+from nvflare.private.defs import (
+    CellChannel,
+    CellMessageHeaderKeys,
+    ClientEndReason,
+    SpecialTaskName,
+    TaskConstant,
+    new_cell_message,
+)
 from nvflare.private.fed.client.client_engine_executor_spec import ClientEngineExecutorSpec, TaskAssignment
 from nvflare.private.fed.tbi import TBI
+from nvflare.private.fed.utils.end_cause import EndOutcome, ProcessEndCause
 from nvflare.private.json_configer import ConfigError
 from nvflare.private.privacy_manager import Scope
 from nvflare.security.logging import secure_format_exception
@@ -72,6 +82,7 @@ _TASK_CHECK_RESULT_TRY_AGAIN = 1
 _TASK_CHECK_RESULT_TASK_GONE = 2
 _TASK_CHECK_RESULT_ABORTED = 3
 _SYNC_RETRY_INTERVAL = 0.5
+_STOPPED_BY_COMPONENT = "run abort signal triggered by a component"
 _TASK_IDENTITY_HEADERS = (
     ReservedHeaderKey.COOKIE_JAR,
     ReservedHeaderKey.TASK_NAME,
@@ -170,6 +181,7 @@ class ClientRunner(TBI):
         config: ClientRunnerConfig,
         job_id: str,
         engine: ClientEngineExecutorSpec,
+        end_cause: Optional[ProcessEndCause] = None,
     ):
         """Initializes the ClientRunner.
 
@@ -178,6 +190,8 @@ class ClientRunner(TBI):
             config: ClientRunnerConfig
             job_id: job id
             engine: ClientEngine object
+            end_cause: where the cause that ends the run is recorded; the one of the job process when the
+                runner is its run. A runner without one records the cause for itself.
         """
 
         TBI.__init__(self)
@@ -192,8 +206,9 @@ class ClientRunner(TBI):
         self.job_id = job_id
         self.engine = engine
         self.run_abort_signal = Signal()
-        # Unlike run_abort_signal (also triggered by normal END_RUN), this bit
-        # identifies teardown initiated by an abort/fatal path.
+        self.end_cause = end_cause if end_cause is not None else ProcessEndCause()
+        # Whether an abort or a fatal error is among the things that ended the run. The signal and the end cause
+        # cannot tell: they keep only what ended the run first, which may be a normal END_RUN.
         self._run_abort_requested = False
         self._end_run_state = threading.local()
         self.task_lock = threading.Lock()
@@ -486,11 +501,12 @@ class ClientRunner(TBI):
                 FilterKey.IN,
                 abort_signal=abort_signal,
             )
-        except UnsafeJobError:
+        except UnsafeJobError as e:
             record("task.filter.error", reason="unsafe_job", stage="data_filter", status=ReturnCode.UNSAFE_JOB)
             self.log_exception(fl_ctx, "UnsafeJobError from Task Data Filters")
             executor.unsafe = True
             fl_ctx.set_job_is_unsafe()
+            self._record_unsafe_job("task data filters", e)
             return self._reply_and_audit(
                 reply=make_reply(ReturnCode.UNSAFE_JOB),
                 ref=server_audit_event_id,
@@ -593,11 +609,12 @@ class ClientRunner(TBI):
                 fl_ctx=fl_ctx,
                 msg=f"submit result: {ReturnCode.EXECUTION_RESULT_ERROR}",
             )
-        except UnsafeJobError:
+        except UnsafeJobError as e:
             record("task.execution.error", reason="unsafe_job", status=ReturnCode.UNSAFE_JOB)
             self.log_exception(fl_ctx, f"UnsafeJobError from executor {executor_name}")
             executor.unsafe = True
             fl_ctx.set_job_is_unsafe()
+            self._record_unsafe_job(f"executor {executor_name}", e)
             return self._reply_and_audit(
                 reply=make_reply(ReturnCode.UNSAFE_JOB),
                 ref=server_audit_event_id,
@@ -636,11 +653,12 @@ class ClientRunner(TBI):
                 FilterKey.OUT,
                 abort_signal=abort_signal,
             )
-        except UnsafeJobError:
+        except UnsafeJobError as e:
             record("task.filter.error", reason="unsafe_job", stage="result_filter", status=ReturnCode.UNSAFE_JOB)
             self.log_exception(fl_ctx, "UnsafeJobError from Task Result Filters")
             executor.unsafe = True
             fl_ctx.set_job_is_unsafe()
+            self._record_unsafe_job("task result filters", e)
             return self._reply_and_audit(
                 reply=make_reply(ReturnCode.UNSAFE_JOB),
                 ref=server_audit_event_id,
@@ -695,6 +713,23 @@ class ClientRunner(TBI):
 
         return self._reply_and_audit(reply=reply, ref=server_audit_event_id, fl_ctx=fl_ctx, msg="submit result OK")
 
+    def _end(self, outcome: str, reason: str, detail: str = "") -> bool:
+        """Records what ends the run, unless something else ended it before, and stops the run.
+
+        Returns: True only for the call that recorded the cause
+        """
+        first = self.end_cause.set(outcome, reason, str(detail or ""))
+        self.run_abort_signal.trigger(True)
+        return first
+
+    def _record_unsafe_job(self, rejected_by: str, error: UnsafeJobError) -> None:
+        """Records that this site rejects the job. The run goes on: the server ends the run of such a job."""
+        self.end_cause.set(
+            EndOutcome.EXECUTION_EXCEPTION,
+            ClientEndReason.UNSAFE_JOB,
+            f"{rejected_by}: {secure_format_exception(error)}",
+        )
+
     def _try_run(self):
         heartbeat_thread = threading.Thread(target=self._send_job_heartbeat, args=[], daemon=True)
         heartbeat_thread.start()
@@ -733,13 +768,10 @@ class ClientRunner(TBI):
             return default_task_fetch_interval, False
         elif task.name == SpecialTaskName.END_RUN:
             self.log_info(fl_ctx, "server asked to end the run")
-            self.run_abort_signal.trigger(True)
+            self._end(EndOutcome.COMPLETED, ClientEndReason.RUN_ENDED)
             return default_task_fetch_interval, False
         elif task.name == SpecialTaskName.TRY_AGAIN:
-            task_data = task.data
-            task_fetch_interval = default_task_fetch_interval
-            if task_data and isinstance(task_data, Shareable):
-                task_fetch_interval = task_data.get_header(TaskConstant.WAIT_TIME, task_fetch_interval)
+            task_fetch_interval = self._task_fetch_interval(task.data)
             self.log_debug(fl_ctx, "server asked to try again - will try in {} secs".format(task_fetch_interval))
             return task_fetch_interval, False
 
@@ -747,7 +779,7 @@ class ClientRunner(TBI):
         task_data = task.data
         if not isinstance(task_data, Shareable):
             raise TypeError("task_data must be Shareable, but got {}".format(type(task_data)))
-        task_fetch_interval = task_data.get_header(TaskConstant.WAIT_TIME, default_task_fetch_interval)
+        task_fetch_interval = self._task_fetch_interval(task_data)
 
         task_reply = self._process_task(task, fl_ctx)
         # Callbacks may alter the result headers and context properties. Keep
@@ -767,6 +799,16 @@ class ClientRunner(TBI):
         self.fire_event(EventType.AFTER_SEND_TASK_RESULT, fl_ctx)
 
         return task_fetch_interval, True
+
+    def _task_fetch_interval(self, task_data) -> float:
+        """The wait before the next task fetch: the one the parent asks for, else the default one.
+
+        The wait is always finite, so a stop is never held up by what a parent sent.
+        """
+        interval = task_data.get_header(TaskConstant.WAIT_TIME) if isinstance(task_data, Shareable) else None
+        if isinstance(interval, (int, float)) and math.isfinite(interval) and interval > 0:
+            return interval
+        return self.default_task_fetch_interval
 
     def _publish_task_result(self, result: Shareable, task_id: str, fl_ctx: FLContext, audit_context) -> bool:
         """Sends the result of a task, or the failure of the task when its result cannot be sent.
@@ -968,31 +1010,44 @@ class ClientRunner(TBI):
             self.log_error(fl_ctx, f"bad task_check reply from {self.parent_target}: invalid resp {type(resp)}")
             return _TASK_CHECK_RESULT_TRY_AGAIN
 
-    def run(self, app_root, args, on_ready=None):
-        if self.init_run(app_root, args) is False:
-            # Stopped during the sync, or the server job already ended; no application run or messaging was started.
+    def run(self, app_root, args, on_ready=None, on_end=None):
+        """Runs the job on this client until something ends the run; what ended it is in ``end_cause``.
+
+        Args:
+            app_root: root folder of the app
+            args: arguments of the job process
+            on_ready: called when the run is started, before the first task is fetched
+            on_end: called when the run has ended and its cause is recorded, before any END_RUN handler
+        """
+        if self.end_cause.is_set() or not self.init_run(app_root, args):
+            # Ended before it was started, stopped during the sync, or the server job already ended; no
+            # application run or messaging was started.
+            self.end_cause.set(EndOutcome.ABORTED, ClientEndReason.STOP_REQUESTED, _STOPPED_BY_COMPONENT)
             self.engine.shutdown_streamer()
             DownloadService.shutdown()
             return
 
         try:
             if on_ready and not self.run_abort_signal.triggered:
-                try:
-                    on_ready()
-                except Exception as e:
-                    with self.engine.new_context() as fl_ctx:
-                        self.log_exception(
-                            fl_ctx, f"could not notify CP of runner readiness: {secure_format_exception(e)}"
-                        )
+                self._call_hook(on_ready, "could not notify CP of runner readiness")
             self._try_run()
-        except TaskExecutionInterrupted:
-            # Unwind through normal cleanup, but skip the successful STOPPED
-            # notification. The process monitor reports a recoverable nonzero exit.
+        except TaskExecutionInterrupted as e:
+            # The process ends with this error after the normal cleanup, so a replacement can continue the job.
+            self.end_cause.set(
+                EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.TASK_INTERRUPTED, secure_format_exception(e)
+            )
             raise
-        except Exception as e:
+        except BaseException as e:
+            # An exit request raised by task code ends the run like any other failure of the task loop: the
+            # process then ends in its normal way.
+            detail = secure_format_exception(e)
+            self._end(EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.RUNNER_FAILED, detail)
             with self.engine.new_context() as fl_ctx:
-                self.log_exception(fl_ctx, f"processing error in RUN execution: {secure_format_exception(e)}")
+                self.log_exception(fl_ctx, f"processing error in RUN execution: {detail}")
         finally:
+            self.end_cause.set(EndOutcome.ABORTED, ClientEndReason.STOP_REQUESTED, _STOPPED_BY_COMPONENT)
+            if on_end:
+                self._call_hook(on_end, "could not notify CP of the end of the run")
             self.end_run_events_sequence()
             ReliableMessage.shutdown()
             self.engine.shutdown_streamer()
@@ -1000,6 +1055,13 @@ class ClientRunner(TBI):
 
             with self.task_lock:
                 self.running_tasks = {}
+
+    def _call_hook(self, hook, failure: str) -> None:
+        try:
+            hook()
+        except Exception as e:
+            with self.engine.new_context() as fl_ctx:
+                self.log_exception(fl_ctx, f"{failure}: {secure_format_exception(e)}")
 
     def _determine_parent_target(self):
         target = determine_parent_name(self.client_config)
@@ -1083,7 +1145,11 @@ class ClientRunner(TBI):
                     and reply.payload.get(ServerCommandKey.CLIENTS, {}) is None
                 ):
                     self.log_info(fl_ctx, "server job has ended; finishing this client runner")
-                    self.run_abort_signal.trigger(True)
+                    self._end(
+                        EndOutcome.COMPLETED,
+                        ClientEndReason.RUN_ENDED,
+                        "the server no longer runs this job for this site",
+                    )
                     return False
                 raise RuntimeError(f"cannot sync with {target} Runner after {max_sync_timeout} seconds")
 
@@ -1259,21 +1325,17 @@ class ClientRunner(TBI):
             )
 
     def abort(self, msg: str = ""):
-        """To Abort the current run.
+        """Stops the current run on request.
 
-        Returns: N/A
-
+        Args:
+            msg: why the run is stopped; recorded as the detail of the end cause when the stop is what ends the run
         """
-        # This is called when:
-        # 1. abort_job command is issued by the user
-        # 2. when the job is ended by the server when error conditions occur
-        # 3. when the job is ended normally at the end of the workflow
         if not msg:
             msg = "Client is stopping ..."
         self._run_abort_requested = True
+        self._end(EndOutcome.ABORTED, ClientEndReason.STOP_REQUESTED, msg)
         with self.engine.new_context() as fl_ctx:
             self.log_info(fl_ctx, msg)
-        self.run_abort_signal.trigger(True)
 
     def handle_event(self, event_type: str, fl_ctx: FLContext):
         if event_type == InfoCollector.EVENT_TYPE_GET_STATS:
@@ -1296,7 +1358,7 @@ class ClientRunner(TBI):
             self.log_error(fl_ctx, "Stopped ClientRunner due to FATAL_SYSTEM_ERROR: {}".format(reason))
             fl_ctx.set_prop(key=FLContextKey.FATAL_SYSTEM_ERROR, value=True, private=True, sticky=True)
             self._run_abort_requested = True
-            self.run_abort_signal.trigger(True)
+            self._end(EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.FATAL_SYSTEM_ERROR, reason)
             self._end_run_state.panicked = True
             fl_ctx.set_prop(_END_RUN_PANIC, True, private=True, sticky=False)
 
@@ -1304,7 +1366,7 @@ class ClientRunner(TBI):
         # This happens when the controller on server asks the client to end the job.
         # Usually at the end of the workflow.
         self.log_info(fl_ctx, "received request from Server to end current RUN")
-        self.run_abort_signal.trigger(True)
+        self._end(EndOutcome.COMPLETED, ClientEndReason.RUN_ENDED)
         return make_reply(ReturnCode.OK)
 
     def _handle_do_task(self, topic: str, request: Shareable, fl_ctx: FLContext) -> Shareable:

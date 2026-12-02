@@ -28,6 +28,7 @@ from nvflare.apis.signal import Signal
 from nvflare.apis.utils.event import fire_event_to_components
 from nvflare.private.fed.app.simulator import simulator_worker
 from nvflare.private.fed.client.client_runner import ClientRunner
+from nvflare.private.fed.utils.end_cause import ProcessEndCause
 
 _RUN_EVENTS = (
     EventType.ABOUT_TO_START_RUN,
@@ -79,6 +80,7 @@ def _first_turn_with_end_run_during_sync(monkeypatch, task_name, sync_answered):
     client_runner.job_id = "simulate_job"
     client_runner.parent_target = "server"
     client_runner.run_abort_signal = Signal()
+    client_runner.end_cause = ProcessEndCause()
     client_runner._run_abort_requested = False
     client_runner._end_run_state = threading.local()
     client_runner.task_lock = threading.Lock()

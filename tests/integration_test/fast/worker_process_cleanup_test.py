@@ -36,6 +36,7 @@ from nvflare.fuel.f3.cellnet.utils import make_reply
 from nvflare.fuel.f3.mpm import MainProcessMonitor
 from nvflare.private.fed.app.client import worker_process
 from nvflare.private.fed.client.client_runner import ClientRunner
+from nvflare.private.fed.utils.end_cause import ProcessEndCause
 from tests.timing_utils import WAIT_TIMEOUT
 from tests.worker_process_utils import _worker_runtime
 
@@ -143,6 +144,7 @@ def _exception_worker(workspace_root, failure, cooperative):
     runner.engine.send_aux_request.return_value = {}
     runner.parent_target = "server"
     runner.run_abort_signal = Signal()
+    runner.end_cause = ProcessEndCause()
     runner._run_abort_requested = False
     runner._end_run_state = threading.local()
     runner.log_info = MagicMock()

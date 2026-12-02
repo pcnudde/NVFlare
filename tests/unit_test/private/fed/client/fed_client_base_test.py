@@ -135,7 +135,6 @@ def _client_with_cell(monkeypatch, job_id, client_args, conn_props=None):
     client.engine_create_timeout = 1.0
     client.cell_check_frequency = 0.001
     client.engine = MagicMock()
-    client.client_runner = None
 
     client._create_cell("localhost:8002", "grpc")
     return client, captured
@@ -149,7 +148,6 @@ def test_cj_cell_is_created_before_a_client_runner_exists(monkeypatch):
     """The job cell precedes the job config, so creating it must not depend on the runner built from that config."""
     client, captured = _client_with_cell(monkeypatch, "job-1", _JOB_ARGS)
 
-    assert client.client_runner is None
     assert captured["fqcn"] == "site-1.job-1"
     assert captured["parent_url"] == "tcp://cp:1"
     client.communicator.set_cell.assert_called_once_with(client.cell)
@@ -164,7 +162,6 @@ def test_set_client_runner_binds_the_job_cell_to_the_runner_engine(has_cell):
 
     client.set_client_runner(SimpleNamespace(engine=engine))
 
-    assert client.client_runner.engine is engine
     assert engine.cell is (client.cell if has_cell else "engine cell")
 
 

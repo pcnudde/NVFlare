@@ -181,6 +181,31 @@ class JobOutcomeMsgKey:
     RESOURCE_REPORT_STATUS = "resource_report_status"
 
 
+class ClientEndReason:
+    """What ended the run of a client job process (wire values)."""
+
+    # Recorded by the client job process itself.
+    RUN_ENDED = "run_ended"  # the server ended the run
+    STOP_REQUESTED = "stop_requested"  # the client parent stops the job
+    PARENT_LOST = "parent_lost"  # the client parent process is gone
+    NOT_TRACKED = "not_tracked"  # the client parent answered that it does not own this job process
+    FATAL_SYSTEM_ERROR = "fatal_system_error"  # system panic
+    RUNNER_FAILED = "runner_failed"  # failure in or around the task loop
+    UNSAFE_JOB = "unsafe_job"  # the site rejects the job: a component is not authorized, or a task is unsafe
+    CONFIG_ERROR = "config_error"  # the job config cannot be used
+    BOOT_FAILED = "boot_failed"  # another failure before the run was started
+    TASK_INTERRUPTED = "task_interrupted"  # the execution of a task was lost
+
+    # Recorded by the client parent for a job process that did not say how its run ended.
+    LAUNCH_FAILED = "launch_failed"  # the launch failed after the server was told that it was accepted
+    VERSION_MISMATCH = "version_mismatch"  # the job process runs another version than the client parent
+    CRASHED = "crashed"  # the job process is gone
+    INFRA_LOST = "infra_lost"  # the infrastructure that ran the job process is gone
+
+    # A replacement job process may continue the job.
+    RECOVERABLE = (BOOT_FAILED, TASK_INTERRUPTED)
+
+
 class InternalFLContextKey:
 
     CLIENT_REG_SESSION = "client_reg_session"

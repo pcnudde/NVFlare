@@ -26,6 +26,7 @@ from nvflare.app_common.aggregators.intime_accumulate_model_aggregator import In
 from nvflare.app_common.ccwf.client_ctl import ClientSideController
 from nvflare.app_common.ccwf.swarm_client_ctl import SwarmClientController
 from nvflare.private.fed.client.client_runner import ClientRunner
+from nvflare.private.fed.utils.end_cause import ProcessEndCause
 from tests.timing_utils import isolate_time
 
 
@@ -164,6 +165,7 @@ def test_source_loss_fatal_error_runs_end_run_and_removes_offload_root(tmp_path)
     runner.engine = MagicMock()
     runner.engine.new_context.return_value.__enter__.return_value = FLContext()
     runner.run_abort_signal = Signal()
+    runner.end_cause = ProcessEndCause()
     runner._run_abort_requested = False
     runner._end_run_state = threading.local()
     runner.task_lock = threading.Lock()

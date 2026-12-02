@@ -19,6 +19,7 @@ from nvflare.apis.fl_context import FLContext
 from nvflare.apis.shareable import Shareable
 from nvflare.fuel.sec.admin_audit import prepare, record
 from nvflare.fuel.utils.log_utils import dynamic_log_config, validate_site_log_config
+from nvflare.private.defs import RequestHeader
 from nvflare.security.logging import secure_format_exception
 from nvflare.widgets.info_collector import InfoCollector
 from nvflare.widgets.widget import WidgetID
@@ -63,14 +64,17 @@ class AbortCommand(CommandProcessor):
         """Called to process the abort command.
 
         Args:
-            data: process data
+            data: the request of the client parent; its "reason" says why the job is stopped
             fl_ctx: FLContext
 
         Returns: abort command message
 
         """
+        reason = data.get(RequestHeader.REASON) if isinstance(data, dict) else None
+        if not isinstance(reason, str) or not reason:
+            reason = "aborted by client parent"
         client_runner = fl_ctx.get_prop(FLContextKey.RUNNER)
-        return client_runner.abort(msg="Received command to abort job")
+        return client_runner.abort(msg=reason)
 
 
 class ShowStatsCommand(CommandProcessor):

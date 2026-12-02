@@ -908,6 +908,7 @@ def test_cj_end_run_waits_for_native_settlement_after_cleanup_or_readiness_timeo
     from nvflare.private.fed.client.task_worker_executor import TaskWorkerExecutor
     from nvflare.private.fed.task_worker.supervisor import _Attempt
     from nvflare.private.fed.tbi import TBI
+    from nvflare.private.fed.utils.end_cause import ProcessEndCause
 
     launcher, api, request, store, bootstrap = setup
     launcher.cleanup_timeout = 60
@@ -937,6 +938,7 @@ def test_cj_end_run_waits_for_native_settlement_after_cleanup_or_readiness_timeo
     runner.engine = engine
     runner.task_lock = threading.Lock()
     runner.running_tasks = {}
+    runner.end_cause = ProcessEndCause()
     runner._run_abort_requested = True
     runner._end_run_state = threading.local()
     clock = NS(now=0.0, recovered=False)

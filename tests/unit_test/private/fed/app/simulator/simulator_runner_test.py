@@ -45,7 +45,7 @@ from nvflare.private.fed.app.simulator.simulator_runner import SimulatorClientRu
 from nvflare.private.fed.client.client_runner import ClientRunner
 from nvflare.private.fed.server.server_app_runner import ServerAppRunner
 from nvflare.private.fed.simulator.simulator_const import SimulatorConstants
-from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
 from nvflare.private.fed.utils.fed_utils import split_gpus
 from tests.timing_utils import CheckedThread, ThreadGroup, isolate_time, join_thread, wait_for
 
@@ -1156,6 +1156,7 @@ class TestSimulatorRunner:
         FLComponent.__init__(client_runner)
         client_runner.running_tasks = {}
         client_runner.task_lock = threading.Lock()
+        client_runner.end_cause = ProcessEndCause()
         client_runner._run_abort_requested = True
         client_runner._end_run_state = threading.local()
         client_runner.get_positive_float_var = lambda name, default: default

@@ -14,13 +14,16 @@
 
 """Client job boot: the job cell, the job config and the task accounting selected from it."""
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from nvflare.fuel.common.excepts import ConfigError
+from nvflare.private.defs import ClientEndReason
 from nvflare.private.fed.client import client_app_runner
+from nvflare.private.fed.utils.end_cause import EndOutcome, ProcessEndCause
 
 _JOB_ARGS = SimpleNamespace(job_id="job-1", sp_target="server:8002", sp_scheme="grpc")
 
@@ -77,6 +80,61 @@ def test_job_config_failure_happens_with_a_job_cell():
 
     assert events == [("cell", ("project", "server:8002", "grpc")), "job config"]
     client.stop_cell.assert_not_called()
+
+
+def test_client_runner_records_into_the_end_cause_of_the_job_process(tmp_path, monkeypatch):
+    runner_class = MagicMock()
+    monkeypatch.setattr(client_app_runner, "Workspace", MagicMock())
+    monkeypatch.setattr(client_app_runner, "ClientJsonConfigurator", lambda **_kwargs: MagicMock(config_data={}))
+    monkeypatch.setattr(client_app_runner, "get_job_meta_from_workspace", lambda *_args: {})
+    monkeypatch.setattr(client_app_runner, "validate_cj_execution_lifetime", lambda *_args: None)
+    monkeypatch.setattr(client_app_runner, "create_privacy_manager", MagicMock())
+    monkeypatch.setattr(client_app_runner.PrivacyService, "initialize", MagicMock())
+    monkeypatch.setattr(client_app_runner, "ClientRunner", runner_class)
+    cause = ProcessEndCause()
+    app = client_app_runner.ClientAppRunner(end_cause=cause)
+    app.create_run_manager = MagicMock()
+    args = SimpleNamespace(
+        workspace=str(tmp_path), client_name="site", job_id="job", client_config="config.json", set=[]
+    )
+
+    runner = app.create_client_runner(str(tmp_path), args, "config", MagicMock(), False)
+
+    assert runner is runner_class.return_value
+    assert runner_class.call_args.kwargs["end_cause"] is cause
+    assert app.end_cause is cause
+
+
+@pytest.mark.parametrize("runner_exists", [True, False])
+def test_parent_loss_is_the_end_cause_and_stops_the_run(runner_exists):
+    app = client_app_runner.ClientAppRunner()
+    if runner_exists:
+        app.client_runner = MagicMock()
+
+    app.parent_lost()
+
+    # Without a runner there is no run to stop yet: the recorded cause keeps the run from starting.
+    assert (app.end_cause.outcome, app.end_cause.reason) == (EndOutcome.ABORTED, ClientEndReason.PARENT_LOST)
+    if runner_exists:
+        app.client_runner.abort.assert_called_once_with()
+
+
+def test_end_of_the_run_is_logged_with_its_cause(caplog):
+    events = []
+    app, client = _boot(events)
+    runner = MagicMock()
+
+    def run(*_args, on_end, **_kwargs):
+        app.end_cause.set(EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.RUNNER_FAILED, "task loop failed")
+        on_end()
+
+    runner.run.side_effect = run
+    app.create_client_runner = lambda *_args: runner
+
+    with caplog.at_level(logging.INFO):
+        app.start_run("/app", _JOB_ARGS, "config", client, True, [])
+
+    assert "outcome=execution_exception, reason=runner_failed, detail=task loop failed" in caplog.text
 
 
 @pytest.mark.parametrize("lifetime", ["job", "task"])
