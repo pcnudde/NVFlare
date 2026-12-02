@@ -55,6 +55,9 @@ from nvflare.security.logging import secure_format_exception
 
 from .utils import determine_parent_fqcn
 
+MIN_HEARTBEAT_INTERVAL = 1.0
+HEARTBEAT_RETRY_INTERVAL = 5.0
+
 
 class Communicator:
     def __init__(
@@ -81,7 +84,7 @@ class Communicator:
         self.secure_train = secure_train
 
         self.verbose = False
-        self.heartbeat_done = False
+        self._heartbeat_stop = threading.Event()
         self.client_state_processors = client_state_processors
         self.compression = compression
         self.client_register_interval = client_register_interval
@@ -110,6 +113,17 @@ class Communicator:
             sticky=True,
         )
         self._peer_ctx = tmp_ctx
+
+    @property
+    def heartbeat_done(self) -> bool:
+        return self._heartbeat_stop.is_set()
+
+    @heartbeat_done.setter
+    def heartbeat_done(self, value: bool) -> None:
+        if value:
+            self._heartbeat_stop.set()
+        else:
+            self._heartbeat_stop.clear()
 
     """
     To call set_add_auth_headers_filters, both cell and token must be available.
@@ -684,13 +698,20 @@ class Communicator:
         return server_message
 
     def send_heartbeat(self, servers, task_name, token, ssid, client_name, engine: ClientEngineInternalSpec, interval):
+        """Send heartbeats to the server until ``heartbeat_done`` is set, which also ends a wait in progress.
+
+        Args:
+            interval: seconds to wait after a heartbeat before sending the next one, at least
+                ``MIN_HEARTBEAT_INTERVAL``. A failed heartbeat is retried after ``HEARTBEAT_RETRY_INTERVAL``.
+        """
         fl_ctx = engine.new_context()
         simulate_mode = fl_ctx.get_prop(FLContextKey.SIMULATE_MODE, False)
-        wait_times = int(interval / 2)
+        # max() keeps its first argument when the comparison is false, so the minimum also replaces a NaN interval.
+        period = max(MIN_HEARTBEAT_INTERVAL, float(interval))
         num_heartbeats_sent = 0
         heartbeats_log_interval = 10
         site_config = self._get_site_config(fl_ctx)
-        while not self.heartbeat_done:
+        while not self._heartbeat_stop.is_set():
             try:
                 engine.fire_event(EventType.BEFORE_CLIENT_HEARTBEAT, fl_ctx)
                 shareable = Shareable()
@@ -717,6 +738,9 @@ class Communicator:
                         timeout=self.maint_msg_timeout,
                     )
                     return_code = result.get_header(MessageHeaderKey.RETURN_CODE)
+                    # A reply that rejects the heartbeat can still name jobs this client has to stop.
+                    if not simulate_mode:
+                        self._clean_up_runs(engine, result.get_header(CellMessageHeaderKeys.ABORT_JOBS, []))
                     # Incoming auth filters can drop a rejected request without a reply.
                     if self.secure_train and return_code in (ReturnCode.UNAUTHENTICATED, ReturnCode.TIMEOUT):
                         self._check_server_session(client_name, task_name, fl_ctx)
@@ -728,25 +752,17 @@ class Communicator:
                     if num_heartbeats_sent % heartbeats_log_interval == 0:
                         self.logger.debug(f"Client: {client_name} has sent {num_heartbeats_sent} heartbeats.")
 
-                    if not simulate_mode:
-                        # server_message = result.get_header(CellMessageHeaderKeys.MESSAGE)
-                        abort_jobs = result.get_header(CellMessageHeaderKeys.ABORT_JOBS, [])
-                        self._clean_up_runs(engine, abort_jobs)
-                    else:
-                        if return_code != ReturnCode.OK:
-                            break
+                    if simulate_mode and return_code != ReturnCode.OK:
+                        break
 
                 except Exception as ex:
                     raise FLCommunicationError("error:client_quit", ex)
 
                 engine.fire_event(EventType.AFTER_CLIENT_HEARTBEAT, fl_ctx)
-                for i in range(wait_times):
-                    time.sleep(2)
-                    if self.heartbeat_done:
-                        break
+                self._heartbeat_stop.wait(period)
             except Exception as e:
                 self.logger.info(f"Failed to send heartbeat. Will try again. Exception: {secure_format_exception(e)}")
-                time.sleep(5)
+                self._heartbeat_stop.wait(HEARTBEAT_RETRY_INTERVAL)
 
     def _clean_up_runs(self, engine, abort_runs):
         # abort_runs = list(set(response.abort_jobs))

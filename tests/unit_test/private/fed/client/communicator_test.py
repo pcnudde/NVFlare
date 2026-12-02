@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 
@@ -23,9 +24,83 @@ from nvflare.apis.fl_context import FLContext, FLContextManager
 from nvflare.apis.fl_exception import FLCommunicationError
 from nvflare.apis.shareable import ReservedHeaderKey, Shareable
 from nvflare.fuel.f3.cellnet.core_cell import MessageHeaderKey, ReturnCode
-from nvflare.private.defs import ClientRegMsgKey, new_cell_message
+from nvflare.private.defs import CellMessageHeaderKeys, ClientRegMsgKey, new_cell_message
 from nvflare.private.fed.client.communicator import Communicator
-from tests.timing_utils import isolate_time
+from tests.timing_utils import ThreadGroup, isolate_time, join_thread, wait_for
+
+
+class _RecordedStop(threading.Event):
+    """Stop event of the heartbeat loop that records the timeout of each wait."""
+
+    def __init__(self):
+        super().__init__()
+        self.timeouts = []
+        self.waiting = threading.Event()
+
+    def wait(self, timeout=None):
+        self.timeouts.append(timeout)
+        self.waiting.set()
+        return super().wait(timeout)
+
+
+class _InstantStop(_RecordedStop):
+    """A recorded stop event whose waits return at once; it is set during the wait number ``end_after``."""
+
+    def __init__(self, end_after=None):
+        super().__init__()
+        self._end_after = end_after
+
+    def wait(self, timeout=None):
+        self.timeouts.append(timeout)
+        if len(self.timeouts) == self._end_after:
+            self.set()
+        return self.is_set()
+
+
+def _reply(return_code, **headers):
+    return new_cell_message({MessageHeaderKey.RETURN_CODE: return_code, **headers}, Shareable())
+
+
+def _fail_on_sleep(monkeypatch):
+    def sleep(seconds):
+        pytest.fail(f"the heartbeat loop slept {seconds} s instead of waiting on its stop event")
+
+    monkeypatch.setattr("nvflare.private.fed.client.communicator.time.sleep", sleep)
+
+
+def _heartbeat_engine():
+    engine = Mock()
+    engine.new_context.return_value = FLContext()
+    engine.get_all_job_ids.return_value = []
+    return engine
+
+
+def _run_heartbeat_loop(communicator, monkeypatch, interval, replies):
+    """Run the heartbeat loop over scripted replies, without waiting; it has to end in the wait after the last one.
+
+    A reply is a cell message, or an exception for the request to raise. Returns the timeouts of the waits on the
+    stop event, and the engine.
+    """
+    stop = communicator._heartbeat_stop = _InstantStop(end_after=len(replies))
+    pending = list(replies)
+
+    def send_request(**_kwargs):
+        if not pending:
+            pytest.fail(
+                f"heartbeat {len(replies) + 1} was sent after {len(stop.timeouts)} waits on the stop event: "
+                f"the loop had to end in wait {len(replies)}"
+            )
+        reply = pending.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    _fail_on_sleep(monkeypatch)
+    engine = _heartbeat_engine()
+    communicator.cell = Mock()
+    communicator.cell.send_request.side_effect = send_request
+    communicator.send_heartbeat([], "project", "token", "session", "site-1", engine, interval)
+    return SimpleNamespace(waits=stop.timeouts, engine=engine)
 
 
 def test_get_site_config_from_loaded_client_config():
@@ -163,7 +238,7 @@ def test_heartbeat_recovery_retries_without_a_direct_connection_event(monkeypatc
 
     communicator.cell = Mock()
     communicator.cell.send_request.side_effect = heartbeat
-    monkeypatch.setattr("nvflare.private.fed.client.communicator.time.sleep", lambda _: None)
+    communicator._heartbeat_stop = _InstantStop()
     communicator.send_heartbeat([], "project", "old-token", "old-session", "site-1", engine, 2)
 
     assert communicator._authenticator.challenge_server.call_count == 2
@@ -171,7 +246,7 @@ def test_heartbeat_recovery_retries_without_a_direct_connection_event(monkeypatc
     assert client.token == "new-token"
 
 
-def _heartbeat_payloads(communicator, monkeypatch, count):
+def _heartbeat_payloads(communicator, count):
     """Payloads of the heartbeats sent in ``count`` passes of the heartbeat loop, which run without waiting."""
     passes = []
     payloads = []
@@ -183,24 +258,22 @@ def _heartbeat_payloads(communicator, monkeypatch, count):
 
     def accept(**kwargs):
         payloads.append(kwargs["request"].payload)
-        return new_cell_message({MessageHeaderKey.RETURN_CODE: ReturnCode.OK}, Shareable())
+        return _reply(ReturnCode.OK)
 
-    engine = Mock()
-    engine.new_context.return_value = FLContext()
-    engine.get_all_job_ids.return_value = []
+    engine = _heartbeat_engine()
     engine.fire_event.side_effect = end_the_loop_after_the_last_pass
     communicator.cell = Mock()
     communicator.cell.send_request.side_effect = accept
-    monkeypatch.setattr("nvflare.private.fed.client.communicator.time.sleep", lambda _: None)
+    communicator._heartbeat_stop = _InstantStop()
     communicator.send_heartbeat([], "project", "token", "session", "site-1", engine, 2)
     return payloads
 
 
-def test_every_heartbeat_carries_site_config(monkeypatch):
+def test_every_heartbeat_carries_site_config():
     site_config = {"allow_log_streaming": False, "labels": {"region": "us-east"}}
     communicator = Communicator(client_config={"client_name": "site-1", ClientRegMsgKey.SITE_CONFIG: site_config})
 
-    payloads = _heartbeat_payloads(communicator, monkeypatch, count=3)
+    payloads = _heartbeat_payloads(communicator, count=3)
 
     assert [payload.get(ClientRegMsgKey.SITE_CONFIG) for payload in payloads] == [site_config] * 3
 
@@ -210,13 +283,88 @@ def test_every_heartbeat_carries_site_config(monkeypatch):
     [{"client_name": "site-1"}, {"client_name": "site-1", ClientRegMsgKey.SITE_CONFIG: ["bad"]}],
     ids=["not-configured", "not-a-dict"],
 )
-def test_heartbeat_carries_no_site_config_when_the_site_has_none_to_send(monkeypatch, client_config):
+def test_heartbeat_carries_no_site_config_when_the_site_has_none_to_send(client_config):
     communicator = Communicator(client_config=client_config)
 
-    payloads = _heartbeat_payloads(communicator, monkeypatch, count=2)
+    payloads = _heartbeat_payloads(communicator, count=2)
 
     assert len(payloads) == 2
     assert all(ClientRegMsgKey.SITE_CONFIG not in payload for payload in payloads)
+
+
+@pytest.mark.parametrize("interval", [1, 1.9, 3, 10])
+def test_heartbeat_period(monkeypatch, interval):
+    communicator = Communicator(client_config={"client_name": "site-1"})
+
+    loop = _run_heartbeat_loop(communicator, monkeypatch, interval, replies=[_reply(ReturnCode.OK)] * 3)
+
+    assert communicator.cell.send_request.call_count == 3
+    assert loop.waits == [float(interval)] * 3
+
+
+@pytest.mark.parametrize("interval", [0, 0.2, -5, float("nan")])
+def test_heartbeat_interval_is_clamped(monkeypatch, interval):
+    communicator = Communicator(client_config={"client_name": "site-1"})
+
+    loop = _run_heartbeat_loop(communicator, monkeypatch, interval, replies=[_reply(ReturnCode.OK)] * 2)
+
+    assert communicator.cell.send_request.call_count == 2
+    assert loop.waits == [1.0, 1.0]
+
+
+@pytest.mark.parametrize("failure", ["rejected", "request-raises"])
+def test_heartbeat_failure_waits_on_the_event(monkeypatch, failure):
+    communicator = Communicator(client_config={"client_name": "site-1"})
+    failed = _reply(ReturnCode.UNAUTHENTICATED) if failure == "rejected" else RuntimeError("no route to the server")
+
+    loop = _run_heartbeat_loop(communicator, monkeypatch, interval=30, replies=[failed, _reply(ReturnCode.OK)])
+
+    assert communicator.cell.send_request.call_count == 2
+    assert loop.waits == [5.0, 30.0]
+
+
+@pytest.mark.parametrize("secure_train", [False, True], ids=["plain", "server-session-check-fails"])
+def test_rejected_heartbeat_still_stops_the_jobs_the_server_names(monkeypatch, secure_train):
+    communicator = Communicator(client_config={"client_name": "site-1"}, secure_train=secure_train)
+    communicator._authenticator = Mock()
+    communicator._authenticator.challenge_server.return_value = (None, None)
+    rejected = _reply(ReturnCode.UNAUTHENTICATED, **{CellMessageHeaderKeys.ABORT_JOBS: ["job-1", "job-2"]})
+
+    loop = _run_heartbeat_loop(communicator, monkeypatch, interval=30, replies=[rejected])
+
+    assert loop.engine.abort_app.call_args_list == [
+        call("job-1", heartbeat_cleanup=True),
+        call("job-2", heartbeat_cleanup=True),
+    ]
+    assert communicator._authenticator.challenge_server.call_count == (1 if secure_train else 0)
+    assert loop.waits == [5.0]
+
+
+def test_heartbeat_done_ends_the_wait(monkeypatch):
+    communicator = Communicator(client_config={"client_name": "site-1"})
+    stop = communicator._heartbeat_stop = _RecordedStop()
+    _fail_on_sleep(monkeypatch)
+    communicator.cell = Mock()
+    communicator.cell.send_request.return_value = _reply(ReturnCode.OK)
+    assert communicator.heartbeat_done is False
+
+    with ThreadGroup(stop) as threads:
+        loop = threads.start(
+            communicator.send_heartbeat, [], "project", "token", "session", "site-1", _heartbeat_engine(), 60
+        )
+        wait_for(
+            lambda: stop.waiting.is_set() or not loop.is_alive(),
+            message="the heartbeat loop did not wait on its stop event",
+        )
+        communicator.heartbeat_done = True
+        assert communicator.heartbeat_done is True
+        join_thread(loop)
+
+    assert stop.timeouts == [60.0]
+    assert communicator.cell.send_request.call_count == 1
+    communicator.heartbeat_done = False
+    assert communicator.heartbeat_done is False
+    assert not stop.is_set()
 
 
 def test_cancelled_registration_preserves_existing_authentication():

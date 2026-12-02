@@ -213,13 +213,16 @@ Client heartbeat and retry configuration (client_train.py, base_client_deployer.
      - Purpose
    * - heart_beat_interval
      - 10.0
-     - Interval for sending heartbeats to server
+     - Seconds the client waits after a heartbeat before it sends the next one; used as given, with a
+       minimum of 1 second
    * - retry_timeout
      - 30
      - Timeout for retry operations
 
 **Note**: ``heart_beat_interval`` must be less than the server's ``heart_beat_timeout`` for
-proper client status tracking.
+proper client status tracking. A value below 1 second is raised to 1 second. After a heartbeat
+that the server rejected, or that raised an error, the client sends the next one after a fixed
+5 seconds. Both waits end at once when the client shuts down.
 
 Client-to-Server Communication
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
