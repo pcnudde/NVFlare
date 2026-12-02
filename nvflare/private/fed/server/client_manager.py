@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from contextlib import suppress
-from typing import Optional
+from typing import List, Optional
 
 from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
@@ -493,6 +493,18 @@ class ClientManager:
             A dict of {client_token: client}
         """
         return self.clients
+
+    def get_expired_clients(self, before: float) -> List[Client]:
+        """Get the registered clients that were last heard from before a given time.
+
+        Args:
+            before: a time.time() value
+
+        Returns:
+            A list of clients, taken in one hold of the client table lock
+        """
+        with self.lock:
+            return [client for client in self.clients.values() if client.last_connect_time < before]
 
     def get_min_clients(self):
         return self.min_num_clients

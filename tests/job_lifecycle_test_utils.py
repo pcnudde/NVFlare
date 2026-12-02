@@ -567,6 +567,22 @@ class _Loop:
             self._changed.notify_all()
 
 
+class _SweepStop(threading.Event):
+    """In place of the stop event of the client sweep: the wait for the next pass is where a pass ends."""
+
+    def __init__(self):
+        super().__init__()
+        self.loop = _Loop(self.is_set)
+
+    def wait(self, timeout=None):
+        self.loop.park(self.loop.worker)
+        return self.is_set()
+
+    def set(self):
+        super().set()
+        self.loop.wake()
+
+
 class _Threads:
     """The threads of the server under test, the gates that hold them and the clocks they read.
 
@@ -824,7 +840,6 @@ class _ServerProcess:
         self._timeline = timeline
         self._threads = threads
         self.alive = True
-        self.sweep_alive = True
         self.server_jobs = {}
         self.args = SimpleNamespace(workspace=workspace_root, set=[], config_folder="config")
         self.server = FederatedServer(
@@ -855,6 +870,8 @@ class _ServerProcess:
 
         self.admission = _Loop(self._loops_ended)
         self.finalizer = _Loop(self._loops_ended)
+        self.server._stop_event = _SweepStop()
+        self.sweep = self.server._stop_event.loop
         runner, engine, as_worker = self.runner, self.engine, threads.as_worker
         runner._deploy_job = self._deploy
         runner._save_workspace = self._archive
@@ -877,17 +894,19 @@ class _ServerProcess:
             fl_ctx.set_prop(FLContextKey.SITE_OBJ, self.server, private=True, sticky=True)
             self.engine.fire_event(EventType.SYSTEM_BOOTSTRAP, fl_ctx)
             self._threads.spawn("admission", self.runner.run, self, fl_ctx, loop=self.admission)
+            self._threads.spawn("sweep", self.server.client_cleanup, self, loop=self.sweep)
             self.server.status = ServerStatus.STARTED
             self.engine.fire_event(EventType.SYSTEM_START, fl_ctx)
         wait_for(
-            lambda: self.admission.passes and self.finalizer.passes,
-            message="the admission and finalizer loops did not start",
+            lambda: self.admission.passes and self.finalizer.passes and self.sweep.passes,
+            message="the admission, finalizer and sweep loops did not start",
         )
 
     def end(self):
         """The process is gone: its threads end without reaching the store, a site or a server job again."""
         self.alive = False
         self.runner.ask_to_stop = True
+        self.server._stop_event.set()
         self.admission.wake()
         self.finalizer.wake()
         for server_job in self.server_jobs.values():
@@ -1007,12 +1026,13 @@ class SPScenario:
 
     The stimuli call what the admin server, a client site or a server job
     process calls; the boundaries behind the server are fakes. Nothing runs
-    unless the test asks for it: ``admit`` runs one admission pass, ``settle``
-    lets the server finish what it can finish without a new stimulus, and
-    policy time moves only by ``clock.advance``. A step named to ``hold``
-    blocks the server thread that reaches it until the returned gate is
-    released. ``timeline`` logs, in order, the store writes, the requests to
-    sites and server jobs, the job events and the server job exits.
+    unless the test asks for it: ``admit`` runs one admission pass, ``sweep``
+    one pass of the client sweep, ``settle`` lets the server finish what it
+    can finish without a new stimulus, and policy time moves only by
+    ``clock.advance``. A step named to ``hold`` blocks the server thread that
+    reaches it until the returned gate is released. ``timeline`` logs, in
+    order, the store writes, the requests to sites and server jobs, the job
+    events and the server job exits.
     """
 
     STEPS = {
@@ -1199,12 +1219,8 @@ class SPScenario:
             self._server.engine.remove_clients([self._tokens[site]])
 
     def sweep(self):
-        """One pass of the server's client sweep; a pass that fails ends the sweep, as it ends its thread."""
-        if self._server.sweep_alive:
-            try:
-                self._server.server.remove_dead_clients()
-            except Exception:
-                self._server.sweep_alive = False
+        """Run one pass of the client sweep on its thread; returns when the pass has ended or is held at a step."""
+        self._threads.run_pass(self._server.sweep)
 
     def settle(self):
         """Let the server finish what it can without a new stimulus.
@@ -1278,8 +1294,6 @@ class SPScenario:
         """Whether the server thread ``admission``, ``finalizer`` or ``sweep`` still runs."""
         if name not in self.THREADS:
             raise ValueError(f"no server thread {name}")
-        if name == "sweep":
-            return self._server.sweep_alive
         return any(not worker.done for worker in self._threads.workers(self._server, name))
 
     def sj_liveness(self, job_id):

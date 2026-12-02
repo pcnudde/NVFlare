@@ -13,10 +13,11 @@
 # limitations under the License.
 
 import logging
+import time
 from contextlib import nullcontext
 from threading import Event, Lock
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -55,13 +56,14 @@ from nvflare.private.defs import (
     new_cell_message,
 )
 from nvflare.private.fed.authenticator import MISSING_CLIENT_FQCN
+from nvflare.private.fed.server import fed_server
 from nvflare.private.fed.server.auth_registry import NonRegularAuthRegistry
 from nvflare.private.fed.server.client_manager import ClientManager
 from nvflare.private.fed.server.fed_server import DEFAULT_SERVICE_SESSION_ID, BaseServer, FederatedServer
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_commands import GetTaskCommand
 from nvflare.private.fed.server.server_engine import ServerEngine
-from tests.timing_utils import WAIT_TIMEOUT, ThreadGroup
+from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup, wait_for
 
 
 def assert_client_outcome_unresolved(job_runner):
@@ -364,6 +366,159 @@ def test_base_server_close_leaves_lock_alone(held_by_another_thread, caplog):
 
     assert not server.lock.locked()
     assert [record.getMessage() for record in caplog.records if record.name == server.logger.name] == ["server off"]
+
+
+HEART_BEAT_TIMEOUT = 600
+
+
+def _server_with_fake_engine():
+    with patch("nvflare.private.fed.server.fed_server.ServerEngine"):
+        return FederatedServer(
+            project_name="project",
+            min_num_clients=1,
+            max_num_clients=100,
+            heart_beat_timeout=HEART_BEAT_TIMEOUT,
+            args=MagicMock(),
+            secure_train=False,
+        )
+
+
+def _client(name, silent_for=0.0):
+    client = Client(name, f"{name}-token")
+    client.last_connect_time = time.time() - silent_for
+    return client
+
+
+def _add_sessions(client_manager, *clients):
+    """Puts clients in the client table; the caller holds the table lock."""
+    for client in clients:
+        client_manager.clients[client.token] = client
+        client_manager.name_to_clients[client.name] = client
+
+
+def _sweep_failures(caplog, server):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == server.logger.name
+        and record.levelno >= logging.ERROR
+        and not record.getMessage().startswith("Traceback")
+    ]
+
+
+def test_sweep_survives_step_failure_and_concurrent_mutation(monkeypatch, caplog):
+    monkeypatch.setattr(fed_server, "_SWEEP_INTERVAL", 0.01, raising=False)
+    server = _server_with_fake_engine()
+    caplog.set_level(logging.ERROR, logger=server.logger.name)
+    manager = server.client_manager
+    manager.lock = ObservedLock()
+    live = _client("site-live")
+    timed_out = _client("site-timed-out", silent_for=HEART_BEAT_TIMEOUT + 1)
+    quitting = _client("site-quitting", silent_for=HEART_BEAT_TIMEOUT + 1)
+    late = _client("site-late", silent_for=HEART_BEAT_TIMEOUT + 1)
+
+    def quit_while_the_sweep_logs_out_another_client(token):
+        if token == timed_out.token:
+            manager.remove_client(quitting.token)
+
+    admin_server = MagicMock()
+    admin_server.client_dead.side_effect = quit_while_the_sweep_logs_out_another_client
+    server.set_admin_server(admin_server)
+
+    passes = []
+    remove_dead_clients = server.remove_dead_clients
+
+    def fail_the_first_pass():
+        passes.append(None)
+        if len(passes) == 1:
+            raise RuntimeError("job table changed during the sweep")
+        remove_dead_clients()
+
+    server.remove_dead_clients = fail_the_first_pass
+
+    with ThreadGroup() as threads:
+        sweep = threads.start(server.client_cleanup)
+
+        def sweep_reaches(state, message):
+            wait_for(lambda: state() or not sweep.is_alive(), message=message)
+            assert sweep.is_alive(), "the client sweep thread ended"
+
+        def sweep_finishes_its_pass():
+            started = len(passes)
+            sweep_reaches(lambda: len(passes) > started, "the sweep did not start another pass")
+
+        try:
+            sweep_reaches(lambda: len(passes) > 1, "no sweep pass followed the failing one")
+
+            with manager.lock:
+                _add_sessions(manager, live, timed_out, quitting)
+            sweep_reaches(
+                lambda: timed_out.token not in manager.clients and quitting.token not in manager.clients,
+                "the timed-out client was not removed",
+            )
+            sweep_finishes_its_pass()
+
+            with manager.lock:
+                manager.lock.blocked.clear()
+                sweep_reaches(manager.lock.blocked.is_set, "the sweep read the client table without its lock")
+                _add_sessions(manager, late)
+            sweep_reaches(lambda: late.token not in manager.clients, "a client that timed out later was not removed")
+        finally:
+            server.close()
+
+    assert list(manager.clients) == [live.token]
+    assert admin_server.client_dead.call_args_list == [call(timed_out.token), call(late.token)]
+    failures = _sweep_failures(caplog, server)
+    assert len(failures) == 1 and failures[0].startswith("client sweep step failed"), failures
+
+
+def test_sweep_logs_out_the_other_dead_clients_when_one_logout_fails(caplog):
+    server = _server_with_fake_engine()
+    caplog.set_level(logging.ERROR, logger=server.logger.name)
+    first = _client("site-1", silent_for=HEART_BEAT_TIMEOUT + 1)
+    second = _client("site-2", silent_for=HEART_BEAT_TIMEOUT + 1)
+    with server.client_manager.lock:
+        _add_sessions(server.client_manager, first, second)
+
+    def fail_for_the_first_client(token):
+        if token == first.token:
+            raise RuntimeError("admin table unavailable")
+
+    admin_server = MagicMock()
+    admin_server.client_dead.side_effect = fail_for_the_first_client
+    server.set_admin_server(admin_server)
+
+    server.remove_dead_clients()
+
+    assert server.client_manager.clients == {}
+    assert admin_server.client_dead.call_args_list == [call(first.token), call(second.token)]
+    failures = _sweep_failures(caplog, server)
+    assert len(failures) == 1 and failures[0].startswith("failed to log out dead client site-1"), failures
+
+
+def test_logout_of_a_token_without_a_session_tells_nobody():
+    server = _server_with_fake_engine()
+    server.set_admin_server(MagicMock())
+    server.notify_dead_client = MagicMock()
+
+    assert server.logout_client("unknown-token") is None
+
+    server.admin_server.client_dead.assert_not_called()
+    server.notify_dead_client.assert_not_called()
+
+
+@pytest.mark.parametrize("stop", ["fl_shutdown", "close"])
+def test_sweep_ends_as_soon_as_the_server_stops(monkeypatch, stop):
+    monkeypatch.setattr(fed_server, "_SWEEP_INTERVAL", 3600.0)
+    server = _server_with_fake_engine()
+
+    with ThreadGroup(server._stop_event) as threads:
+        sweep = threads.start(server.client_cleanup)
+
+        getattr(server, stop)()
+
+        sweep.join(WAIT_TIMEOUT)
+        assert not sweep.is_alive(), "the sweep kept waiting for its next pass after the server stopped"
 
 
 @pytest.mark.parametrize(

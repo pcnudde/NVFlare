@@ -144,12 +144,10 @@ Server heartbeat and connection management (fed_server.py):
    * - heart_beat_timeout
      - 600
      - Time without heartbeat before client considered dead
-   * - remove_interval
+   * - client sweep period
      - 5.0
-     - Interval for checking/removing dead clients
-   * - check_interval
-     - 0.2
-     - Interval for connection checking loop
+     - Fixed interval at which the server checks for and removes dead clients; the wait ends at once
+       when the server shuts down
 
 
 ServerRunner Timeouts

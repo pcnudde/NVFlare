@@ -38,6 +38,7 @@ from nvflare.private.defs import (
 )
 from nvflare.private.fed.server.client_manager import ClientManager
 from nvflare.private.fed.server.study_cmds import StudyCommandModule
+from tests.timing_utils import ObservedLock, ThreadGroup, wait_for
 
 
 def _make_request(client_name: str) -> MagicMock:
@@ -194,6 +195,41 @@ def test_remove_client_unknown_token_returns_none():
     manager = ClientManager(project_name="project", min_num_clients=1, max_num_clients=10)
 
     assert manager.remove_client("unknown-token") is None
+
+
+def _client_last_heard_at(name, last_connect_time):
+    client = Client(name, f"token-{name}")
+    client.last_connect_time = last_connect_time
+    return client
+
+
+def test_get_expired_clients_returns_only_clients_last_heard_before_the_cutoff():
+    manager = ClientManager(project_name="project", min_num_clients=1, max_num_clients=10)
+    earlier, at_cutoff, later = (_client_last_heard_at(f"site-{at}", at) for at in (99.0, 100.0, 101.0))
+    manager.set_clients({client.token: client for client in (earlier, at_cutoff, later)})
+
+    assert manager.get_expired_clients(before=100.0) == [earlier]
+    assert list(manager.clients.values()) == [earlier, at_cutoff, later]
+
+
+def test_get_expired_clients_reads_the_client_table_under_its_lock():
+    manager = ClientManager(project_name="project", min_num_clients=1, max_num_clients=10)
+    manager.lock = ObservedLock()
+    joining = _client_last_heard_at("site-joining", 99.0)
+    expired = []
+
+    with ThreadGroup() as threads:
+        with manager.lock:
+            reader = threads.start(lambda: expired.extend(manager.get_expired_clients(before=100.0)))
+            wait_for(
+                lambda: manager.lock.blocked.is_set() or not reader.is_alive(),
+                message="the reader neither finished nor reached the client table lock",
+            )
+            assert manager.lock.blocked.is_set(), "the client table was read while another thread held its lock"
+            manager.clients[joining.token] = joining
+            manager.name_to_clients[joining.name] = joining
+
+    assert expired == [joining]
 
 
 def test_enable_client_persists_and_allows_client(tmp_path):

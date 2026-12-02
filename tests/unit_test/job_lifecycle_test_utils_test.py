@@ -36,6 +36,7 @@ from nvflare.private.admin_defs import Message, MsgHeader
 from nvflare.private.admin_defs import ReturnCode as AdminReturnCode
 from nvflare.private.defs import RequestHeader, TrainingTopic
 from nvflare.private.fed.server.admin import check_client_replies
+from nvflare.private.fed.server.fed_server import FederatedServer
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.scheduler_constants import ShareableHeader
 from tests.job_lifecycle_test_utils import (
@@ -755,6 +756,24 @@ def test_scenario_site_that_left_is_not_asked_to_run_a_job(scenario, leave):
     assert scenario.thread_alive("sweep")
 
 
+def test_scenario_sweep_goes_on_after_a_pass_that_fails(scenario, monkeypatch):
+    passes = []
+
+    def fail_the_first_pass(server):
+        passes.append(server)
+        if len(passes) == 1:
+            raise RuntimeError("client table unavailable")
+
+    monkeypatch.setattr(FederatedServer, "remove_dead_clients", fail_the_first_pass)
+
+    scenario.sweep()
+    assert len(passes) == 1
+    assert scenario.thread_alive("sweep")
+
+    scenario.sweep()
+    assert len(passes) == 2
+
+
 def test_scenario_site_that_registered_again_is_asked_to_run_a_job(scenario):
     scenario.reregister("site-1")
 
@@ -813,5 +832,5 @@ def test_scenario_close_ends_the_server_threads_without_a_further_write(tmp_path
     finally:
         scenario.close()
 
-    assert not scenario.thread_alive("admission") and not scenario.thread_alive("finalizer")
+    assert not any(scenario.thread_alive(name) for name in SPScenario.THREADS)
     assert scenario.history(job_id)[-1] == RunStatus.RUNNING

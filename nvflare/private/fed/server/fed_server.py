@@ -79,7 +79,7 @@ from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_runner import ServerRunner
 from nvflare.private.fed.utils.identity_utils import TokenVerifier
 from nvflare.private.fed.utils.job_cert_utils import workspace_transfer_cell_name
-from nvflare.security.logging import secure_format_exception
+from nvflare.security.logging import secure_format_exception, secure_log_traceback
 from nvflare.widgets.fed_event import ServerFedEventRunner
 
 from .client_manager import ClientManager
@@ -88,6 +88,7 @@ from .server_engine import ServerEngine
 from .server_status import ServerStatus
 
 DEFAULT_SERVICE_SESSION_ID = "NA"
+_SWEEP_INTERVAL = 5.0
 
 
 def _parse_ip_address(host: str):
@@ -169,7 +170,7 @@ class BaseServer:
         self.lock = Lock()
         self.shutdown_period = shutdown_period
 
-        self.shutdown = False
+        self._stop_event = threading.Event()
         self.status = ServerStatus.NOT_STARTED
 
         self.logger = get_obj_logger(self)
@@ -276,44 +277,41 @@ class BaseServer:
         cleanup_thread.start()
 
     def client_cleanup(self):
-        last_remove_time = 0.0
-        remove_interval = 5.0
-        check_interval = 0.2
-        while not self.shutdown:
-            now = time.time()
-            if now - last_remove_time > remove_interval:
+        """Sweeps the client table once per sweep interval until the server stops."""
+        while not self._stop_event.wait(_SWEEP_INTERVAL):
+            try:
                 self.remove_dead_clients()
-                last_remove_time = now
-
-            # We want to sleep very little to check the self.shutdown quickly
-            # so that when self.shutdown is set we can return quickly.
-            # Without this, when the server parent cell ends, this thread will not end until 15 secs later.
-            # This will cause MPM's cleanup to fail!
-            time.sleep(check_interval)
+            except Exception as e:
+                self.logger.error(f"client sweep step failed: {secure_format_exception(e)}")
+                secure_log_traceback(self.logger)
 
     def set_admin_server(self, admin_server):
         self.admin_server = admin_server
 
     def remove_dead_clients(self):
-        # Clean and remove the dead client without heartbeat.
-        self.logger.debug("trying to remove dead clients .......")
-        delete = []
-        for token, client in self.client_manager.get_clients().items():
-            if client.last_connect_time < time.time() - self.heart_beat_timeout:
-                delete.append(token)
-        for token in delete:
-            client = self.logout_client(token)
-            self.logger.info(
-                "Remove the dead Client. Name: {}.  Total clients: {}".format(
-                    client.name, len(self.client_manager.get_clients())
-                )
-            )
+        """Logs out every client whose last heartbeat is older than the heartbeat timeout."""
+        for client in self.client_manager.get_expired_clients(time.time() - self.heart_beat_timeout):
+            try:
+                if self.logout_client(client.token):
+                    self.logger.info(
+                        f"Remove the dead Client. Name: {client.name}.  "
+                        f"Total clients: {len(self.client_manager.get_clients())}"
+                    )
+            except Exception as e:
+                self.logger.error(f"failed to log out dead client {client.name}: {secure_format_exception(e)}")
+                secure_log_traceback(self.logger)
 
-    def logout_client(self, token):
+    def logout_client(self, token) -> Optional[Client]:
+        """Ends the session of a client token.
+
+        Returns:
+            The client that held the session; None when the token has no session.
+        """
         client = self.client_manager.remove_client(token)
-        if self.admin_server:
-            self.admin_server.client_dead(token)
-        self.notify_dead_client(client)
+        if client:
+            if self.admin_server:
+                self.admin_server.client_dead(token)
+            self.notify_dead_client(client)
         return client
 
     def notify_dead_client(self, client):
@@ -328,7 +326,7 @@ class BaseServer:
         pass
 
     def fl_shutdown(self):
-        self.shutdown = True
+        self._stop_event.set()
         start = time.time()
         while self.client_manager.clients:
             # Wait for the clients to shut down and quite first.
@@ -1258,5 +1256,5 @@ class FederatedServer(BaseServer):
     def close(self):
         """Shutdown the server."""
         self.logger.info("shutting down server")
-        self.shutdown = True
+        self._stop_event.set()
         return super().close()
