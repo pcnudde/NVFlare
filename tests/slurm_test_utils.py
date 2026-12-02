@@ -24,8 +24,12 @@ from unittest.mock import Mock
 import numpy as np
 
 from nvflare.apis.dxo import DXO, DataKind
+from nvflare.apis.fl_constant import FLContextKey, ReservedKey
+from nvflare.apis.fl_context import FLContext
+from nvflare.apis.job_launcher_spec import JobProcessArgs
 from nvflare.apis.signal import Signal
 from nvflare.apis.task_launcher_spec import TaskLaunchRequest, TaskResourceRequest
+from nvflare.apis.workspace import Workspace
 from nvflare.app_opt.job_launcher.slurm.config import (
     SLURM_CHILD_PROCESS_ENV,
     CommandResult,
@@ -39,6 +43,32 @@ from nvflare.app_opt.job_launcher.slurm.task_scheduler import TaskSlurmRecord
 from nvflare.private.fed.task_worker.artifacts import FileTaskArtifactStore
 from nvflare.private.fed.task_worker.protocol import TaskAttemptIdentity, WorkerBootstrap
 from nvflare.private.fed.task_worker.supervisor import TaskSupervisorOptions
+
+
+def _fl_ctx(workspace, module="ignored.by.slurm"):
+    context = FLContext()
+    context.set_prop(ReservedKey.IDENTITY_NAME, "site-1", private=False, sticky=True)
+    context.set_prop(
+        FLContextKey.WORKSPACE_OBJECT,
+        Workspace(str(workspace), site_name="site-1"),
+        private=True,
+        sticky=False,
+    )
+    context.set_prop(
+        FLContextKey.JOB_PROCESS_ARGS,
+        {
+            JobProcessArgs.EXE_MODULE: ("-m", module),
+            JobProcessArgs.JOB_ID: ("-n", "job-1"),
+            JobProcessArgs.PARENT_URL: ("-p", "tcp://old-host:8102"),
+            JobProcessArgs.PARENT_CONN_SEC: ("--parent_conn_sec", "clear"),
+            JobProcessArgs.AUTH_TOKEN: ("-t", "secret-token"),
+            JobProcessArgs.TOKEN_SIGNATURE: ("-ts", "secret-signature"),
+            JobProcessArgs.SSID: ("-d", "secret-ssid"),
+        },
+        private=True,
+        sticky=False,
+    )
+    return context
 
 
 def _query(state=None):

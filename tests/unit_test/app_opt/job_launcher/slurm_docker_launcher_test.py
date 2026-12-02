@@ -261,11 +261,11 @@ def test_lost_docker_start_response_retains_owner_until_cleanup(
     native_wait = Mock(side_effect=AssertionError("failed start must not enter unbounded Docker wait"))
     monkeypatch.setattr(DockerJobHandle, "wait", native_wait)
     if via_executor:
-        from nvflare.private.fed.client.client_executor import JobExecutor, _JobRestart, _PendingJobHandle
+        from nvflare.private.fed.client.client_executor import JobExecutor
+        from tests.client_executor_test_utils import LaunchAttempt
 
         client = SimpleNamespace(token="token", token_signature="signature", ssid="ssid")
         executor = JobExecutor(client, p.workspace.get_startup_kit_dir())
-        pending = _PendingJobHandle()
         p.context.set_prop(FLContextKey.ARGS, SimpleNamespace(set=[]), sticky=False)
         args = dict(p.context.get_prop(FLContextKey.JOB_PROCESS_ARGS))
         args.update(
@@ -276,17 +276,17 @@ def test_lost_docker_start_response_retains_owner_until_cleanup(
                 JobProcessArgs.SSID: ("-d", "ssid"),
             }
         )
-        restart = _JobRestart(p.launcher, p.meta, args)
+        attempt = LaunchAttempt(executor, "job-1", p.launcher, p.meta, args)
     service = None
     try:
         with pytest.raises((RuntimeError, ReadTimeout, ConnectionError), match="Docker start response lost"):
             if via_executor:
-                executor._launch_job("job-1", restart, pending, p.context)
+                attempt.launch(p.context)
             else:
                 launch_job(p.launcher, p.meta, p.context)
         if via_executor:
-            if pending._job_handle is not None:
-                published.append(pending._job_handle)
+            if attempt.handle is not None:
+                published.append(attempt.handle)
         native_wait.assert_not_called()
         container.start.assert_called_once_with()
         assert exists and container.status == "running"

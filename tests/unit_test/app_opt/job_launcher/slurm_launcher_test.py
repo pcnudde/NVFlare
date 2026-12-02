@@ -19,11 +19,10 @@ import pytest
 
 from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.event_type import EventType
-from nvflare.apis.fl_constant import FLContextKey, JobConstants, ReservedKey
+from nvflare.apis.fl_constant import FLContextKey, JobConstants
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import JobMetaKey
 from nvflare.apis.job_launcher_spec import JobProcessArgs, JobProcessEnv
-from nvflare.apis.workspace import Workspace
 from nvflare.app_opt.job_launcher.slurm.config import (
     SLURM_CHILD_PROCESS_ENV,
     BindMount,
@@ -39,6 +38,7 @@ from nvflare.app_opt.job_launcher.slurm.launcher import (
 )
 from nvflare.app_opt.job_launcher.slurm.manager import _job_key
 from nvflare.app_opt.job_launcher.study_runtime import SecretEnvRef, StudyRuntime
+from tests.slurm_test_utils import _fl_ctx
 
 
 def _workspace(tmp_path):
@@ -59,32 +59,6 @@ def _launcher(tmp_path, workspace, sandbox="none", image=None, launcher_class=Cl
         parent_host="compute.example",
         **kwargs,
     )
-
-
-def _fl_ctx(workspace, module="ignored.by.slurm"):
-    context = FLContext()
-    context.set_prop(ReservedKey.IDENTITY_NAME, "site-1", private=False, sticky=True)
-    context.set_prop(
-        FLContextKey.WORKSPACE_OBJECT,
-        Workspace(str(workspace), site_name="site-1"),
-        private=True,
-        sticky=False,
-    )
-    context.set_prop(
-        FLContextKey.JOB_PROCESS_ARGS,
-        {
-            JobProcessArgs.EXE_MODULE: ("-m", module),
-            JobProcessArgs.JOB_ID: ("-n", "job-1"),
-            JobProcessArgs.PARENT_URL: ("-p", "tcp://old-host:8102"),
-            JobProcessArgs.PARENT_CONN_SEC: ("--parent_conn_sec", "clear"),
-            JobProcessArgs.AUTH_TOKEN: ("-t", "secret-token"),
-            JobProcessArgs.TOKEN_SIGNATURE: ("-ts", "secret-signature"),
-            JobProcessArgs.SSID: ("-d", "secret-ssid"),
-        },
-        private=True,
-        sticky=False,
-    )
-    return context
 
 
 def test_resource_resolution_combines_portable_gpu_total():

@@ -75,7 +75,7 @@ def _isolate_kubernetes_modules(monkeypatch):
 
 
 from nvflare.apis.event_type import EventType
-from nvflare.apis.fl_constant import FLContextKey, JobConstants, ReservedKey, RunProcessKey
+from nvflare.apis.fl_constant import FLContextKey, JobConstants, ReservedKey
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import JobMetaKey
 from nvflare.apis.job_launcher_spec import JobProcessArgs, JobProcessEnv, JobReturnCode
@@ -2015,28 +2015,23 @@ class TestK8sJobLauncherLaunchJob:
     @patch("nvflare.app_opt.job_launcher.k8s_launcher.time")
     def test_abort_deletes_unscheduled_cj_before_pending_timeout(self, mock_time, abort_before_publish):
         from nvflare.private.fed.client.client_engine import ClientEngine
-        from nvflare.private.fed.client.client_executor import JobExecutor, _PendingJobHandle
+        from nvflare.private.fed.client.client_executor import JobExecutor
         from nvflare.private.fed.client.client_status import ClientStatus
+        from tests.client_executor_test_utils import attach_handle, register_run
 
         patches = _make_k8s_launcher_patches()
         launcher, mock_api = self._setup(patches, pending_timeout=120)
         mock_api.read_namespaced_pod.return_value = _make_resource_pending_pod()
         mock_time.time.return_value = 0.0
         executor = JobExecutor(client=MagicMock(), startup="startup")
-        pending = _PendingJobHandle()
-        executor.run_processes[_JOB_UUID] = {
-            RunProcessKey.JOB_HANDLE: pending,
-            RunProcessKey.STATUS: ClientStatus.STARTING,
-        }
+        register_run(executor, _JOB_UUID, status=ClientStatus.STARTING)
 
         def abort(_seconds=None):
             ClientEngine.abort_app(SimpleNamespace(client_executor=executor), _JOB_UUID)
             mock_api.delete_namespaced_pod.assert_called_once()
 
         def register(handle):
-            heartbeat_cleanup = pending.attach(handle)
-            if heartbeat_cleanup is not None:
-                executor.abort_app(_JOB_UUID, heartbeat_cleanup=heartbeat_cleanup)
+            attach_handle(executor, _JOB_UUID, handle)
 
         context = _make_launch_fl_ctx()
         context.set_prop(FLContextKey.JOB_HANDLE_CALLBACK, register, private=True, sticky=False)
@@ -4308,30 +4303,27 @@ def _launcher_clock(on_sleep=None):
 def _monitor_cj(handle, tmp_path):
     """Run CP's CJ monitor to completion; return the replacement launches and the reported outcome."""
     from nvflare.apis.job_launcher_spec import JobHandleSpec
-    from nvflare.private.fed.client.client_executor import _RESTART_KEY, JobExecutor, _JobRestart
+    from nvflare.private.fed.client.client_executor import JobExecutor
     from nvflare.private.fed.client.client_status import ClientStatus
+    from tests.client_executor_test_utils import register_run, registered_jobs, run_monitor, stub_launches
 
     client, ctx = MagicMock(), _make_launch_fl_ctx()
     executor = JobExecutor(client, "startup")
     executor.max_cj_restart_failures = 3
-    executor.run_processes["job-1"] = {
-        RunProcessKey.JOB_HANDLE: handle,
-        RunProcessKey.STATUS: ClientStatus.STARTED,
-        _RESTART_KEY: _JobRestart(Mock(), {}, {}),
-    }
+    register_run(executor, "job-1", handle, status=ClientStatus.STARTED, launcher=Mock())
     replacement = MagicMock(spec=JobHandleSpec)
     replacement.poll.return_value = JobReturnCode.SUCCESS
 
-    def launch(_job_id, _restart, pending, fl_ctx):
+    def launch(fl_ctx):
         assert fl_ctx.get_prop(FLContextKey.JOB_RESTART_HANDLE) is handle
-        pending.attach(replacement)
+        return replacement
 
-    executor._launch_job = Mock(side_effect=launch)
+    launches = stub_launches(executor, launch)
     # An abrupt CJ exit leaves no process.rc in CP's separate private workspace.
-    executor._wait_child_process_finish(client, "job-1", None, None, None, str(tmp_path / "cp"), ctx)
-    assert not executor.run_processes
+    run_monitor(executor, "job-1", client=client, workspace=str(tmp_path / "cp"), fl_ctx=ctx)
+    assert not registered_jobs(executor)
     assert ctx.get_prop(FLContextKey.JOB_RESTART_HANDLE) is None
-    return executor._launch_job.call_count, client.send_request_before_shutdown.call_args.kwargs["request"].payload
+    return launches.call_count, client.send_request_before_shutdown.call_args.kwargs["request"].payload
 
 
 @pytest.fixture

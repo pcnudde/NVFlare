@@ -858,8 +858,8 @@ def _isolate_module_clocks(monkeypatch):
 def test_real_slurm_handle_cancel_observation_fits_default_parent_cleanup_bound(tmp_path):
     import threading
 
-    from nvflare.apis.fl_constant import RunProcessKey
-    from nvflare.private.fed.client.client_executor import _RUN_STATE_KEY, JobExecutor, _PendingJobHandle, _RunState
+    from nvflare.private.fed.client.client_executor import JobExecutor
+    from tests.client_executor_test_utils import register_run, roll_back_launch
     from tests.timing_utils import ThreadGroup
 
     adapter = Adapter()
@@ -884,15 +884,12 @@ def test_real_slurm_handle_cancel_observation_fits_default_parent_cleanup_bound(
     ]
     adapter.accounting_id = _query(LookupStatus.FOUND, _record(state="CANCELLED"))
     handle = manager.launch(_plan(tmp_path))
-    pending = _PendingJobHandle()
-    pending.attach(handle)
     executor = JobExecutor(MagicMock(), str(tmp_path / "startup"))
     assert executor.job_launch_cleanup_timeout == handle.poll_interval == 10.0
-    state = _RunState(monitor_args=(executor.client, "job-1", None, None, None, str(tmp_path), MagicMock()))
-    executor.run_processes["job-1"] = {RunProcessKey.JOB_HANDLE: pending, _RUN_STATE_KEY: state}
+    run = register_run(executor, "job-1", handle, client=executor.client, workspace=str(tmp_path), fl_ctx=MagicMock())
 
     def cleanup():
-        results.append(executor._cleanup_failed_launch("job-1", pending))
+        results.append(roll_back_launch(executor, "job-1"))
         completed.set()
 
     try:
@@ -914,13 +911,7 @@ def test_real_slurm_handle_cancel_observation_fits_default_parent_cleanup_bound(
                 handle.accounting_last_query = float("-inf")
                 handle.poll()
     finally:
-        state.handoff.set()
-        if state.monitor and state.monitor.ident:
-            state.monitor.join(5)
-            assert not state.monitor.is_alive()
-        if pending.cancel_call and pending.cancel_call.thread.ident:
-            pending.cancel_call.thread.join(5)
-            assert not pending.cancel_call.thread.is_alive()
+        run.join_threads()
 
 
 def test_cancel_fast_polling_backs_off_without_synthesizing_settlement(tmp_path):

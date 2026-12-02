@@ -32,7 +32,6 @@ from nvflare.apis.fl_constant import (
     FLMetaKey,
     JobConstants,
     ReservedKey,
-    RunProcessKey,
     WorkspaceConstants,
 )
 from nvflare.apis.fl_context import FLContextManager
@@ -51,18 +50,13 @@ from nvflare.private.fed.client import client_executor as client_executor_module
 from nvflare.private.fed.client.client_app_runner import ClientAppRunner
 from nvflare.private.fed.client.client_engine import ClientEngine
 from nvflare.private.fed.client.client_executor import (
-    _ABORT_REQUESTED_KEY,
     _CPU_ATTEMPT_DIR,
-    _RESTART_KEY,
-    _RUN_STATE_KEY,
     REPORTABLE_JOB_FAILURES,
     JobCleanupPending,
     JobExecutor,
     _build_participant_resource_report,
     _PendingJobHandle,
     _record_client_cpu_attempt,
-    _RunPhase,
-    _RunState,
 )
 from nvflare.private.fed.client.client_json_config import ClientJsonConfigurator
 from nvflare.private.fed.client.client_status import ClientStatus
@@ -71,86 +65,40 @@ from nvflare.private.fed.client.task_execution_policy import TaskExecutionPolicy
 from nvflare.private.fed.resource_stats.handoff import terminal_handoff_path, write_terminal_handoff
 from nvflare.private.fed.resource_stats.measurements import participant_measurements
 from nvflare.private.fed.utils.job_cert_utils import find_job_cert, write_job_cert
+from tests.client_executor_test_utils import (
+    NO_HANDLE,
+    ControlledCleanupDeadlines,
+    is_monitor_thread,
+    is_registered,
+    manual_monitor,
+    monitor_until_unresolved,
+    on_retention,
+    owned_monitors,
+    register_run,
+    registered_jobs,
+    reported_status,
+    retain_cleanup,
+    run_monitor,
+    run_record,
+    unregister_run,
+)
 from tests.resource_stats_report_test_utils import _participant_summary
 from tests.timing_utils import ManualClock, ObservedLock, ThreadGroup, isolate_time, join_thread, wait_for
 
 _start_thread = threading.Thread.start
 
 
-def _skip_completion_monitor(thread):
-    if getattr(thread._target, "__name__", "") == "_wait_child_process_finish":
-        executor = thread._target.__self__
-        state = executor.run_processes[thread._args[1]][_RUN_STATE_KEY]
-        if state.phase == _RunPhase.MONITORING:
-            state.monitor = None
-            return
-    _start_thread(thread)
-
-
 @pytest.fixture(autouse=True)
 def cleanup_monitors(monkeypatch):
     # Each test owns the monitors it creates, including an assertion failure while
-    # a query is being retried. Runtime gates remain the individual test's responsibility.
-    executors = []
-    states = []
-    original_start_monitor = JobExecutor._start_monitor
-    original_init = JobExecutor.__init__
-
-    def init(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        self.job_cleanup_poll_interval = 0.01
-        executors.append(self)
-
-    def start_monitor(self, job_id, state):
-        if all(existing is not state for existing in states):
-            states.append(state)
-        return original_start_monitor(self, job_id, state)
-
-    monkeypatch.setattr(JobExecutor, "__init__", init)
-    monkeypatch.setattr(JobExecutor, "_start_monitor", start_monitor)
-    yield
-    from tests.timing_utils import join_thread
-
-    for executor in executors:
-        with executor.lock:
-            owners = list(executor.run_processes.values())
-            executor.run_processes.clear()
-        for owner in owners:
-            state = owner.get(_RUN_STATE_KEY)
-            if state and all(existing is not state for existing in states):
-                states.append(state)
-            handle = owner.get(RunProcessKey.JOB_HANDLE)
-            if isinstance(handle, _PendingJobHandle) and handle.cancel_call and handle.cancel_call.thread.ident:
-                join_thread(handle.cancel_call.thread)
-    for state in states:
-        state.phase = _RunPhase.RELEASED
-        state.handoff.set()
-        state.wake.set()
-        if state.monitor and state.monitor.ident and state.monitor is not threading.current_thread():
-            join_thread(state.monitor)
+    # a query is being retried.
+    with owned_monitors(monkeypatch):
+        yield
 
 
 @pytest.fixture
 def cleanup_deadlines(monkeypatch):
-    from nvflare.private.fed.client import client_executor as subject
-    from tests.client_executor_test_utils import ControlledCleanupDeadlines
-
-    return ControlledCleanupDeadlines(monkeypatch, subject)
-
-
-def _monitor_until_pending(executor, *args, **kwargs):
-    pending = threading.Event()
-    retain = executor._retain_cleanup_owner
-
-    def retained(job_id, expected_owner=None, **kwargs):
-        retain(job_id, expected_owner, **kwargs)
-        pending.set()
-
-    with patch.object(executor, "_retain_cleanup_owner", side_effect=retained):
-        thread = threading.Thread(target=lambda: executor._wait_child_process_finish(*args, **kwargs))
-        thread.start()
-        assert pending.wait(5)
-    return thread
+    return ControlledCleanupDeadlines(monkeypatch, client_executor_module)
 
 
 def _run_recovery(tmp_path, outcomes, on_wait=None, limit=3, confirmed=True, is_leaf=True, on_launch=None):
@@ -171,7 +119,7 @@ def _run_recovery(tmp_path, outcomes, on_wait=None, limit=3, confirmed=True, is_
         index = len(handles)
         assert ctx.get_prop(FLContextKey.JOB_RESTART_HANDLE) is (handles[-1] if handles else None)
         ready, code = outcomes[index]
-        launch_id = executor.run_processes["job-1"][_RESTART_KEY].launch_id
+        launch_id = run_record(executor, "job-1").launch_id
         option = f"{RequestHeader.CJ_LAUNCH_ID}={launch_id}"
         assert ctx.get_prop(FLContextKey.ARGS).set == ["print_conf=True", option]
         assert ctx.get_prop(FLContextKey.ALLOCATED_RESOURCES) == {"gpu": 1}
@@ -192,10 +140,10 @@ def _run_recovery(tmp_path, outcomes, on_wait=None, limit=3, confirmed=True, is_
             assert executor.get_run_processes_keys() == ["job-1"]
             client.send_request_before_shutdown.assert_not_called()
             resources.free_resources.assert_not_called()
-            restart = executor.run_processes["job-1"][_RESTART_KEY]
             if ready:
-                executor.notify_job_status("job-1", ClientStatus.STARTED, restart.launch_id)
-                executor.notify_job_status("job-1", ClientStatus.READY, restart.launch_id)
+                launch_id = run_record(executor, "job-1").launch_id
+                executor.notify_job_status("job-1", ClientStatus.STARTED, launch_id)
+                executor.notify_job_status("job-1", ClientStatus.READY, launch_id)
             if on_wait:
                 on_wait(executor, index, handle)
 
@@ -207,12 +155,12 @@ def _run_recovery(tmp_path, outcomes, on_wait=None, limit=3, confirmed=True, is_
     launcher.launch_job.side_effect = launch
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
     ):
         executor.start_app(
             client, "job-1", meta, SimpleNamespace(workspace=str(tmp_path), set=[]), {"gpu": 1}, "token", resources, ctx
         )
-    executor._wait_child_process_finish(client, "job-1", {"gpu": 1}, "token", resources, str(tmp_path), ctx)
+    run_monitor(executor, "job-1")
     assert ctx.get_prop(FLContextKey.JOB_RESTART_HANDLE) is None
     assert ctx.get_prop(FLContextKey.ARGS).set == ["print_conf=True"]
     assert executor.get_run_processes_keys() == []
@@ -246,7 +194,7 @@ def test_recovery_retires_old_statistics_before_launch_with_previous_handle(tmp_
     def publish_old_handoff(executor, index, handle):
         nonlocal handoff
         if index == 0:
-            generation = executor.run_processes["job-1"][_RESTART_KEY].launch_id
+            generation = run_record(executor, "job-1").launch_id
             handoff = terminal_handoff_path(tmp_path / "job-1", launch_generation=generation)
             handoff.parent.mkdir(parents=True, exist_ok=True)
             handoff.write_text("earlier generation measurements")
@@ -282,14 +230,14 @@ def test_delayed_readiness_from_dead_cj_does_not_reset_budget(tmp_path):
     old_ids = []
 
     def status(executor, index, _):
-        restart = executor.run_processes["job-1"][_RESTART_KEY]
-        old_ids.append(restart.launch_id)
+        run = run_record(executor, "job-1")
+        old_ids.append(run.launch_id)
         if index:
             executor.notify_job_status("job-1", ClientStatus.STARTED, old_ids[index - 1])
             executor.notify_job_status("job-1", ClientStatus.READY, old_ids[index - 1])
             executor.notify_job_status("job-1", ClientStatus.STOPPED, old_ids[index - 1])
-            assert restart.attempts == index
-            assert executor.get_status("job-1") == ClientStatus.STARTING
+            assert run.restart_attempts == index
+            assert reported_status(executor, "job-1") == ClientStatus.STARTING
 
     launcher, _, _ = _run_recovery(tmp_path, [(True, 104)] + [(False, 1)] * 3, on_wait=status)
     assert launcher.launch_job.call_count == 4
@@ -321,10 +269,10 @@ def test_abort_while_old_process_group_drains_prevents_recovery(tmp_path):
 @pytest.mark.parametrize("limit, legacy", [(3, False), (3, True), (0, True)])
 def test_command_start_does_not_reset_budget_and_preserves_graceful_abort(tmp_path, limit, legacy):
     def started(executor, index, handle):
-        restart = executor.run_processes["job-1"][_RESTART_KEY]
-        executor.notify_job_status("job-1", ClientStatus.STARTED, None if legacy else restart.launch_id)
-        assert executor.get_status("job-1") == ClientStatus.STARTED
-        assert restart.attempts == index
+        run = run_record(executor, "job-1")
+        executor.notify_job_status("job-1", ClientStatus.STARTED, None if legacy else run.launch_id)
+        assert reported_status(executor, "job-1") == ClientStatus.STARTED
+        assert run.restart_attempts == index
         if index == limit:
             with patch.object(executor, "_terminate_job") as terminate:
                 executor.abort_app("job-1")
@@ -339,10 +287,10 @@ def test_command_start_does_not_reset_budget_and_preserves_graceful_abort(tmp_pa
 @pytest.mark.parametrize("legacy", [False, True])
 def test_stopped_runner_teardown_failure_does_not_restart(tmp_path, legacy):
     def stopped(executor, *_):
-        restart = executor.run_processes["job-1"][_RESTART_KEY]
-        executor.notify_job_status("job-1", ClientStatus.STOPPED, None if legacy else restart.launch_id)
-        executor.notify_job_status("job-1", ClientStatus.READY, restart.launch_id)  # Delayed delivery.
-        assert executor.get_status("job-1") == ClientStatus.STOPPED
+        launch_id = run_record(executor, "job-1").launch_id
+        executor.notify_job_status("job-1", ClientStatus.STOPPED, None if legacy else launch_id)
+        executor.notify_job_status("job-1", ClientStatus.READY, launch_id)  # Delayed delivery.
+        assert reported_status(executor, "job-1") == ClientStatus.STOPPED
 
     launcher, _, _ = _run_recovery(tmp_path, [(True, 104)], on_wait=stopped)
     assert launcher.launch_job.call_count == 1
@@ -362,7 +310,7 @@ def test_legacy_started_crash_is_reported_as_execution_failure(tmp_path):
 
 def test_ambiguous_replacement_submission_is_not_retried(tmp_path):
     def fail_launch(executor, *_):
-        executor.run_processes["job-1"][_RESTART_KEY].launcher.launch_job.side_effect = RuntimeError("submission lost")
+        run_record(executor, "job-1").launcher.launch_job.side_effect = RuntimeError("submission lost")
 
     launcher, client, _ = _run_recovery(tmp_path, [(True, 104)], on_wait=fail_launch)
     assert launcher.launch_job.call_count == 2
@@ -374,7 +322,7 @@ def test_replacement_failure_after_attachment_reaps_worker_before_releasing_reso
         if index:
             handle.terminate.assert_called_once()
             return
-        launcher = executor.run_processes["job-1"][_RESTART_KEY].launcher
+        launcher = run_record(executor, "job-1").launcher
         launch = launcher.launch_job.side_effect
 
         def failing_launch(meta, ctx):
@@ -399,7 +347,7 @@ def test_replacement_handle_publication_keeps_abort_live(tmp_path, heartbeat_cle
     def intercept_launch(executor, index, _):
         if index != 0:
             return
-        launcher = executor.run_processes["job-1"][_RESTART_KEY].launcher
+        launcher = run_record(executor, "job-1").launcher
         launch = launcher.launch_job.side_effect
 
         def publish_and_abort(meta, ctx):
@@ -424,7 +372,7 @@ def test_replacement_submission_failure_after_publication_reaps_accepted_worker(
         if index:
             handle.terminate.assert_called_once()
             return
-        launcher = executor.run_processes["job-1"][_RESTART_KEY].launcher
+        launcher = run_record(executor, "job-1").launcher
         launch = launcher.launch_job.side_effect
 
         def publish_then_fail(meta, ctx):
@@ -444,7 +392,7 @@ def test_abort_while_replacement_launcher_has_not_returned(tmp_path):
     def intercept_launch(executor, index, _):
         if index != 0:
             return
-        launcher = executor.run_processes["job-1"][_RESTART_KEY].launcher
+        launcher = run_record(executor, "job-1").launcher
         launch = launcher.launch_job.side_effect
 
         def abort_and_launch(*args):
@@ -499,14 +447,12 @@ def test_replacement_inherits_environment_captured_at_start(tmp_path):
             "nvflare.private.fed.client.client_executor.get_job_launcher",
             return_value=ClientProcessJobLauncher(),
         ),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
     ):
         consumer = ListResourceConsumer()
         start_job("job-1", [0])
         start_job("job-2", [1])
-        executor._wait_child_process_finish(
-            client, "job-1", {"gpu": [0]}, "token", resources, str(tmp_path), contexts["job-1"]
-        )
+        run_monitor(executor, "job-1")
 
     launches = [
         (argv[argv.index("-n") + 1], environment["CUDA_VISIBLE_DEVICES"])
@@ -564,10 +510,7 @@ def test_slow_handoff_preserves_its_report_without_skipping_another_job(tmp_path
             participant_measurements(_participant_summary(job_id=job_id)),
             launch_generation="test-launch",
         )
-        executor.run_processes[job_id] = {
-            RunProcessKey.JOB_HANDLE: MagicMock(),
-            _RESTART_KEY: SimpleNamespace(launch_id="test-launch"),
-        }
+        register_run(executor, job_id, MagicMock(), launch_id="test-launch")
     manager, ctx = MagicMock(), MagicMock()
     entered, release = threading.Event(), threading.Event()
     read_handoff = client_executor_module.read_terminal_handoff
@@ -585,12 +528,11 @@ def test_slow_handoff_preserves_its_report_without_skipping_another_job(tmp_path
         patch.object(client_executor_module, "read_terminal_handoff", slow_read),
         patch.object(client_executor_module, "get_return_code", return_value=JobReturnCode.SUCCESS),
     ):
-        caller = threads.start(
-            executor._wait_child_process_finish, client, "job-1", {"gpu": [0]}, None, manager, str(tmp_path), ctx
-        )
+        monitor_context = dict(client=client, resource_manager=manager, workspace=str(tmp_path), fl_ctx=ctx)
+        caller = threads.start(run_monitor, executor, "job-1", allocated_resource={"gpu": [0]}, **monitor_context)
         assert entered.wait(10)
         manager.free_resources.assert_called_once()
-        executor._wait_child_process_finish(client, "job-2", None, None, manager, str(tmp_path), ctx)
+        run_monitor(executor, "job-2", **monitor_context)
         second = client.send_request_before_shutdown.call_args.kwargs["request"].payload
         assert second[JobOutcomeMsgKey.JOB_ID] == "job-2"
         assert JobOutcomeMsgKey.RESOURCE_REPORT in second
@@ -606,7 +548,7 @@ def test_slow_handoff_preserves_its_report_without_skipping_another_job(tmp_path
             tmp_path / payload[JobOutcomeMsgKey.JOB_ID], launch_generation="test-launch"
         ).exists()
     assert client.send_request_before_shutdown.call_count == 2
-    assert executor.run_processes == {}
+    assert registered_jobs(executor) == []
 
 
 def test_build_participant_resource_report_survives_missing_workspace(tmp_path):
@@ -628,18 +570,13 @@ def test_abort_app_terminates_starting_job_without_worker_command():
     client = MagicMock()
     job_executor = JobExecutor(client=client, startup="startup")
     job_handle = MagicMock()
-    pending = _PendingJobHandle()
-    pending.attach(job_handle)
-    job_executor.run_processes["job-1"] = {
-        RunProcessKey.JOB_HANDLE: pending,
-        RunProcessKey.STATUS: ClientStatus.STARTING,
-    }
+    register_run(job_executor, "job-1", job_handle, status=ClientStatus.STARTING)
 
     ClientEngine.abort_app(SimpleNamespace(client_executor=job_executor), "job-1")
 
     job_handle.terminate.assert_called_once_with()
     client.cell.fire_and_forget.assert_not_called()
-    assert job_executor.run_processes["job-1"][_ABORT_REQUESTED_KEY]
+    assert run_record(job_executor, "job-1").stop_requested
 
 
 @pytest.mark.parametrize("heartbeat_cleanup", [False, True], ids=["admin_abort", "server_cleanup"])
@@ -647,17 +584,14 @@ def test_abort_app_terminates_registered_stopped_job_without_worker_command(hear
     client = MagicMock()
     job_executor = JobExecutor(client=client, startup="startup")
     job_handle = MagicMock()
-    job_executor.run_processes["job-1"] = {
-        RunProcessKey.JOB_HANDLE: job_handle,
-        RunProcessKey.STATUS: ClientStatus.STOPPED,
-    }
+    run = register_run(job_executor, "job-1", job_handle, status=ClientStatus.STOPPED)
 
     with patch.object(job_executor, "_terminate_job") as terminate_job:
         ClientEngine.abort_app(
             SimpleNamespace(client_executor=job_executor), "job-1", heartbeat_cleanup=heartbeat_cleanup
         )
 
-    terminate_job.assert_called_once_with(job_handle, "job-1", heartbeat_cleanup)
+    terminate_job.assert_called_once_with(run.held_handle, "job-1", heartbeat_cleanup)
     job_handle.terminate.assert_not_called()
     client.cell.fire_and_forget.assert_not_called()
 
@@ -677,18 +611,13 @@ def test_terminate_job_gives_stopped_worker_bounded_cleanup_grace():
     job_executor = JobExecutor(client=MagicMock(), startup="startup")
     job_executor.logger = MagicMock()
     job_handle = MagicMock(spec=JobHandleSpec)
-    pending = _PendingJobHandle()
-    pending.attach(job_handle)
-    job_executor.run_processes["job-1"] = {
-        RunProcessKey.JOB_HANDLE: pending,
-        RunProcessKey.STATUS: ClientStatus.STOPPED,
-    }
+    run = register_run(job_executor, "job-1", job_handle, status=ClientStatus.STOPPED)
 
     with (
         patch("nvflare.private.fed.client.client_executor.time.time", side_effect=[10.0, 10.0, 20.1]),
         patch("nvflare.private.fed.client.client_executor.time.sleep") as sleep,
     ):
-        job_executor._terminate_job(pending, "job-1", heartbeat_cleanup=True)
+        job_executor._terminate_job(run.held_handle, "job-1", heartbeat_cleanup=True)
 
     sleep.assert_called_once_with(0.05)
     job_handle.terminate.assert_called_once_with()
@@ -697,16 +626,13 @@ def test_terminate_job_gives_stopped_worker_bounded_cleanup_grace():
 def test_terminate_job_allows_stopped_worker_to_finish_during_cleanup_grace():
     job_executor = JobExecutor(client=MagicMock(), startup="startup")
     job_handle = MagicMock()
-    job_executor.run_processes["job-1"] = {
-        RunProcessKey.JOB_HANDLE: job_handle,
-        RunProcessKey.STATUS: ClientStatus.STOPPED,
-    }
+    run = register_run(job_executor, "job-1", job_handle, status=ClientStatus.STOPPED)
 
     def finish_worker(_):
-        job_executor.run_processes.pop("job-1")
+        unregister_run(job_executor, "job-1")
 
     with patch("nvflare.private.fed.client.client_executor.time.sleep", side_effect=finish_worker) as sleep:
-        job_executor._terminate_job(job_handle, "job-1", heartbeat_cleanup=True)
+        job_executor._terminate_job(run.held_handle, "job-1", heartbeat_cleanup=True)
 
     sleep.assert_called_once_with(0.05)
     job_handle.terminate.assert_not_called()
@@ -773,7 +699,7 @@ def test_start_app_preserves_individual_set_values(tmp_path):
     options = ["data_dir=/data/train set#1", "label=Alice's model", r"path=C:\data", "empty="]
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
     ):
         executor.start_app(
             client,
@@ -796,7 +722,7 @@ def test_start_app_pending_handle_operations_before_launcher_returns(tmp_path):
     launcher = MagicMock()
 
     def launch_job(*_args):
-        pending_handle = executor.run_processes[job_id][RunProcessKey.JOB_HANDLE]
+        pending_handle = run_record(executor, job_id).held_handle
         assert pending_handle.poll() is None
         with pytest.raises(RuntimeError, match="before it is attached"):
             pending_handle.wait()
@@ -806,7 +732,7 @@ def test_start_app_pending_handle_operations_before_launcher_returns(tmp_path):
 
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
     ):
         executor.start_app(
             client,
@@ -832,7 +758,7 @@ def test_start_app_does_not_create_an_unused_client_parent_counter(tmp_path):
 
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", side_effect=get_job_launcher),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
     ):
         executor.start_app(
             client,
@@ -856,7 +782,7 @@ def test_start_app_removes_pending_process_when_launch_fails(tmp_path):
     def retire_while_registered(cell, completed_job_id):
         assert cell is client.cell
         assert completed_job_id == job_id
-        assert job_id in executor.run_processes
+        assert is_registered(executor, job_id)
 
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
@@ -878,7 +804,7 @@ def test_start_app_removes_pending_process_when_launch_fails(tmp_path):
         )
 
     retire.assert_called_once_with(client.cell, job_id)
-    assert job_id not in executor.run_processes
+    assert not is_registered(executor, job_id)
 
 
 @pytest.mark.parametrize("schedule_count", [1, 3])
@@ -892,7 +818,7 @@ def test_client_cpu_attempt_marker_survives_parent_restart_and_redeployment(tmp_
         executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
         with (
             patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
-            patch.object(threading.Thread, "start", _skip_completion_monitor),
+            manual_monitor(),
         ):
             executor.start_app(
                 client,
@@ -904,7 +830,7 @@ def test_client_cpu_attempt_marker_survives_parent_restart_and_redeployment(tmp_
                 None,
                 fl_ctx,
             )
-        return executor.run_processes[job_id][_RUN_STATE_KEY].prior_attempt_incomplete
+        return run_record(executor, job_id).prior_attempt_incomplete
 
     assert launch_with_fresh_parent() is False
     assert (tmp_path / _CPU_ATTEMPT_DIR / job_id).is_file()
@@ -928,7 +854,7 @@ def test_client_cpu_attempt_marker_failure_does_not_claim_complete_or_block_laun
     with (
         patch("nvflare.private.fed.client.client_executor.os.open", side_effect=OSError("disk unavailable")),
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
     ):
         executor.start_app(
             client,
@@ -942,7 +868,7 @@ def test_client_cpu_attempt_marker_failure_does_not_claim_complete_or_block_laun
         )
 
     launcher.launch_job.assert_called_once()
-    assert executor.run_processes[job_id][_RUN_STATE_KEY].prior_attempt_incomplete is True
+    assert run_record(executor, job_id).prior_attempt_incomplete is True
     assert "could not persist resource-measurement attempt history" in caplog.text
 
 
@@ -965,7 +891,7 @@ def test_start_app_preserves_abort_intent_while_launcher_is_running(tmp_path, he
     launcher = MagicMock()
 
     def launch_job(*_args):
-        assert executor.get_status(job_id) == ClientStatus.STARTING
+        assert reported_status(executor, job_id) == ClientStatus.STARTING
         ClientEngine.abort_app(SimpleNamespace(client_executor=executor), job_id, heartbeat_cleanup=heartbeat_cleanup)
         return job_handle
 
@@ -973,7 +899,7 @@ def test_start_app_preserves_abort_intent_while_launcher_is_running(tmp_path, he
 
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
     ):
         executor.start_app(
             client,
@@ -986,7 +912,7 @@ def test_start_app_preserves_abort_intent_while_launcher_is_running(tmp_path, he
             fl_ctx,
         )
 
-    pending_handle = executor.run_processes[job_id][RunProcessKey.JOB_HANDLE]
+    pending_handle = run_record(executor, job_id).held_handle
     if heartbeat_cleanup:
         job_handle._terminate_for_heartbeat_cleanup.assert_called_once_with()
         job_handle.terminate.assert_not_called()
@@ -1027,7 +953,7 @@ def test_start_app_can_abort_published_runtime_before_launcher_returns(
     launcher.launch_job.side_effect = launch_job
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
     ):
         executor.start_app(
             client, job_id, job_meta, SimpleNamespace(workspace=str(tmp_path), set=[]), None, None, None, fl_ctx
@@ -1079,7 +1005,7 @@ def test_saved_abort_cannot_be_overtaken_during_handle_publication(tmp_path):
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
         patch.object(_PendingJobHandle, "attach", pause_after_attach),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
         ThreadGroup(finish_publication) as threads,
     ):
         threads.start(start)
@@ -1126,7 +1052,7 @@ def test_start_app_removes_pending_handle_when_launch_fails(tmp_path, publish_ea
             fl_ctx,
         )
 
-    assert job_id not in executor.run_processes
+    assert not is_registered(executor, job_id)
     assert fl_ctx.get_prop(FLContextKey.ARGS).set == ["print_conf=True"]
     assert fl_ctx.get_prop(FLContextKey.JOB_HANDLE_CALLBACK) is None
     if publish_early:
@@ -1156,7 +1082,7 @@ def test_start_app_removes_pending_handle_when_launcher_returns_no_handle(tmp_pa
             fl_ctx,
         )
 
-    assert job_id not in executor.run_processes
+    assert not is_registered(executor, job_id)
 
 
 def test_pending_handle_heartbeat_cleanup_falls_back_to_terminate():
@@ -1174,10 +1100,7 @@ def test_start_app_does_not_replace_existing_launch_registration(tmp_path):
     job_meta, workspace, client, fl_ctx = _make_start_app_inputs(tmp_path, job_id)
     executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
     existing_handle = MagicMock()
-    executor.run_processes[job_id] = {
-        RunProcessKey.JOB_HANDLE: existing_handle,
-        RunProcessKey.STATUS: ClientStatus.STARTING,
-    }
+    register_run(executor, job_id, existing_handle, status=ClientStatus.STARTING)
     launcher = MagicMock()
 
     with (
@@ -1195,7 +1118,7 @@ def test_start_app_does_not_replace_existing_launch_registration(tmp_path):
             fl_ctx,
         )
 
-    assert executor.run_processes[job_id][RunProcessKey.JOB_HANDLE] is existing_handle
+    assert run_record(executor, job_id).handle is existing_handle
     launcher.launch_job.assert_not_called()
 
 
@@ -1228,7 +1151,7 @@ def test_start_app_allows_scheduler_metadata(tmp_path):
 
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
     ):
         JobExecutor(client=client, startup=workspace.get_startup_kit_dir()).start_app(
             client,
@@ -1277,7 +1200,7 @@ def test_start_app_uses_deployed_byoc_when_rewriting_job_meta(tmp_path, deployed
 
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
     ):
         JobExecutor(client=client, startup=workspace.get_startup_kit_dir()).start_app(
             client,
@@ -1407,18 +1330,17 @@ def test_wait_child_process_reports_terminal_outcome_to_server(return_code, reas
     job_executor = JobExecutor(client=client, startup="startup")
 
     job_handle = MagicMock()
-    job_executor.run_processes = {"job-1": {RunProcessKey.JOB_HANDLE: job_handle}}
+    register_run(job_executor, "job-1", job_handle)
 
     engine = MagicMock()
     fl_ctx = MagicMock()
     fl_ctx.get_engine.return_value = engine
 
     with patch("nvflare.private.fed.client.client_executor.get_return_code", return_value=return_code):
-        job_executor._wait_child_process_finish(
+        run_monitor(
+            job_executor,
+            "job-1",
             client=client,
-            job_id="job-1",
-            allocated_resource=None,
-            token=None,
             resource_manager=MagicMock(),
             workspace="/tmp/workspace",
             fl_ctx=fl_ctx,
@@ -1444,7 +1366,7 @@ def test_wait_child_process_reports_terminal_outcome_to_server(return_code, reas
     assert participant_summary["participant_name"] == "site-1"
     assert participant_summary["job_id"] == "job-1"
 
-    assert "job-1" not in job_executor.run_processes
+    assert not is_registered(job_executor, "job-1")
     fl_ctx.set_prop.assert_any_call(FLContextKey.CURRENT_JOB_ID, "job-1", private=True, sticky=False)
     fl_ctx.set_prop.assert_any_call(FLContextKey.CLIENT_NAME, "site-1", private=True, sticky=False)
     engine.fire_event.assert_called_once_with(EventType.JOB_COMPLETED, fl_ctx)
@@ -1470,20 +1392,14 @@ def test_wait_child_process_retires_credentials_and_acknowledged_attempt_marker(
     client.send_request_before_shutdown.side_effect = check_marker_before_ack
     job_handle = MagicMock()
     job_handle.poll.return_value = JobReturnCode.SUCCESS
-    job_executor.run_processes = {"job-1": {RunProcessKey.JOB_HANDLE: job_handle}}
+    register_run(job_executor, "job-1", job_handle)
     run_dir = tmp_path / "job-1"
     run_dir.mkdir()
     (run_dir / "app_site-1").mkdir()
     write_job_cert(str(run_dir), b"cert", b"key")
 
-    job_executor._wait_child_process_finish(
-        client=client,
-        job_id="job-1",
-        allocated_resource=None,
-        token=None,
-        resource_manager=MagicMock(),
-        workspace=str(tmp_path),
-        fl_ctx=MagicMock(),
+    run_monitor(
+        job_executor, "job-1", client=client, resource_manager=MagicMock(), workspace=str(tmp_path), fl_ctx=MagicMock()
     )
 
     assert find_job_cert(str(run_dir)) is None
@@ -1501,16 +1417,16 @@ def test_wait_child_process_retains_job_credential_when_wait_raises(tmp_path):
     job_handle = MagicMock()
     job_handle.wait.side_effect = lambda: (_ for _ in ()).throw(RuntimeError("launcher lost the job"))
     job_handle.poll_interval = 0.01
-    job_executor.run_processes = {"job-1": {RunProcessKey.JOB_HANDLE: job_handle}}
+    register_run(job_executor, "job-1", job_handle)
     run_dir = tmp_path / "job-1"
     run_dir.mkdir()
     write_job_cert(str(run_dir), b"cert", b"key")
 
     resources = MagicMock()
-    _monitor_until_pending(
+    monitor_until_unresolved(
         job_executor,
+        "job-1",
         client=client,
-        job_id="job-1",
         allocated_resource={"gpu": 1},
         token="token",
         resource_manager=resources,
@@ -1528,19 +1444,13 @@ def test_wait_child_process_without_registration_cannot_remove_credentials(tmp_p
     client = MagicMock()
     client.client_name = "site-1"
     job_executor = JobExecutor(client=client, startup="startup")
-    job_executor.run_processes = {}
+    assert registered_jobs(job_executor) == []
     run_dir = tmp_path / "job-1"
     run_dir.mkdir()
     write_job_cert(str(run_dir), b"cert", b"key")
 
-    job_executor._wait_child_process_finish(
-        client=client,
-        job_id="job-1",
-        allocated_resource=None,
-        token=None,
-        resource_manager=MagicMock(),
-        workspace=str(tmp_path),
-        fl_ctx=MagicMock(),
+    run_monitor(
+        job_executor, "job-1", client=client, resource_manager=MagicMock(), workspace=str(tmp_path), fl_ctx=MagicMock()
     )
 
     assert find_job_cert(str(run_dir)) is not None
@@ -1553,21 +1463,15 @@ def test_wait_child_process_preserves_launcher_infrastructure_error_over_rc_file
     job_executor = JobExecutor(client=client, startup="startup")
     job_handle = MagicMock()
     job_handle.poll.return_value = ProcessExitCode.INFRASTRUCTURE_ERROR
-    job_executor.run_processes = {"job-1": {RunProcessKey.JOB_HANDLE: job_handle}}
+    register_run(job_executor, "job-1", job_handle)
     run_dir = tmp_path / "job-1"
     run_dir.mkdir()
     rc_file = run_dir / FLMetaKey.PROCESS_RC_FILE
     rc_file.write_text("0\n", encoding="utf-8")
     fl_ctx = MagicMock()
 
-    job_executor._wait_child_process_finish(
-        client=client,
-        job_id="job-1",
-        allocated_resource=None,
-        token=None,
-        resource_manager=MagicMock(),
-        workspace=str(tmp_path),
-        fl_ctx=fl_ctx,
+    run_monitor(
+        job_executor, "job-1", client=client, resource_manager=MagicMock(), workspace=str(tmp_path), fl_ctx=fl_ctx
     )
 
     payload = client.send_request_before_shutdown.call_args.kwargs["request"].payload
@@ -1596,24 +1500,17 @@ def test_wait_child_process_reports_terminal_return_code(return_code, process_st
     job_executor = JobExecutor(client=client, startup="startup")
 
     job_handle = MagicMock()
-    job_executor.run_processes = {
-        "job-1": {
-            RunProcessKey.JOB_HANDLE: job_handle,
-            RunProcessKey.STATUS: process_status,
-            _ABORT_REQUESTED_KEY: abort_requested,
-        }
-    }
+    register_run(job_executor, "job-1", job_handle, status=process_status, stop_requested=abort_requested)
 
     engine = MagicMock()
     fl_ctx = MagicMock()
     fl_ctx.get_engine.return_value = engine
 
     with patch("nvflare.private.fed.client.client_executor.get_return_code", return_value=return_code):
-        job_executor._wait_child_process_finish(
+        run_monitor(
+            job_executor,
+            "job-1",
             client=client,
-            job_id="job-1",
-            allocated_resource=None,
-            token=None,
             resource_manager=MagicMock(),
             workspace="/tmp/workspace",
             fl_ctx=fl_ctx,
@@ -1623,7 +1520,7 @@ def test_wait_child_process_reports_terminal_return_code(return_code, process_st
     payload = client.send_request_before_shutdown.call_args.kwargs["request"].payload
     assert payload[JobOutcomeMsgKey.CODE] == expected_code
     assert payload[JobOutcomeMsgKey.REASON] == REPORTABLE_JOB_FAILURES.get(expected_code)
-    assert "job-1" not in job_executor.run_processes
+    assert not is_registered(job_executor, "job-1")
     engine.fire_event.assert_called_once_with(EventType.JOB_COMPLETED, fl_ctx)
 
 
@@ -1634,13 +1531,7 @@ def test_wait_child_process_assembles_only_the_child_handoff():
     job_executor = JobExecutor(client=client, startup="startup")
 
     job_handle = MagicMock()
-    job_executor.run_processes = {
-        "job-1": {
-            RunProcessKey.JOB_HANDLE: job_handle,
-            RunProcessKey.STATUS: ClientStatus.STARTED,
-            _ABORT_REQUESTED_KEY: False,
-        }
-    }
+    register_run(job_executor, "job-1", job_handle, status=ClientStatus.STARTED)
     engine = MagicMock()
     fl_ctx = MagicMock()
     fl_ctx.get_engine.return_value = engine
@@ -1657,11 +1548,10 @@ def test_wait_child_process_assembles_only_the_child_handoff():
             side_effect=assemble_report,
         ),
     ):
-        job_executor._wait_child_process_finish(
+        run_monitor(
+            job_executor,
+            "job-1",
             client=client,
-            job_id="job-1",
-            allocated_resource=None,
-            token=None,
             resource_manager=MagicMock(),
             workspace="/tmp/workspace",
             fl_ctx=fl_ctx,
@@ -1684,7 +1574,7 @@ def test_wait_child_process_cleans_up_when_terminal_outcome_report_fails():
     job_executor = JobExecutor(client=client, startup="startup")
 
     job_handle = MagicMock()
-    job_executor.run_processes = {"job-1": {RunProcessKey.JOB_HANDLE: job_handle}}
+    register_run(job_executor, "job-1", job_handle)
     resource_manager = MagicMock()
     resource_manager.free_resources.side_effect = lambda **_kwargs: order.append("free")
 
@@ -1704,9 +1594,10 @@ def test_wait_child_process_cleans_up_when_terminal_outcome_report_fails():
             side_effect=retire_while_fenced,
         ),
     ):
-        job_executor._wait_child_process_finish(
+        run_monitor(
+            job_executor,
+            "job-1",
             client=client,
-            job_id="job-1",
             allocated_resource={"gpu": [0]},
             token="token-1",
             resource_manager=resource_manager,
@@ -1717,7 +1608,7 @@ def test_wait_child_process_cleans_up_when_terminal_outcome_report_fails():
     assert order == ["free", "send", "retire"]
     resource_manager.free_resources.assert_called_once()
     client.send_request_before_shutdown.assert_called_once()
-    assert "job-1" not in job_executor.run_processes
+    assert not is_registered(job_executor, "job-1")
     engine.fire_event.assert_called_once_with(EventType.JOB_COMPLETED, fl_ctx)
 
 
@@ -1731,7 +1622,7 @@ def test_wait_child_process_releases_before_handoff_and_terminal_request(return_
     job_executor = JobExecutor(client=client, startup="startup")
     job_handle = MagicMock()
     job_handle.wait.side_effect = lambda: order.append("wait")
-    job_executor.run_processes = {"job-1": {RunProcessKey.JOB_HANDLE: job_handle}}
+    register_run(job_executor, "job-1", job_handle)
     resource_manager = MagicMock()
 
     def release_resources(**_kwargs):
@@ -1758,9 +1649,10 @@ def test_wait_child_process_releases_before_handoff_and_terminal_request(return_
             side_effect=retire_while_fenced,
         ),
     ):
-        job_executor._wait_child_process_finish(
+        run_monitor(
+            job_executor,
+            "job-1",
             client=client,
-            job_id="job-1",
             allocated_resource={"gpu": [0]},
             token="token-1",
             resource_manager=resource_manager,
@@ -1776,7 +1668,7 @@ def test_wait_child_process_releases_before_handoff_and_terminal_request(return_
     assert payload[JobOutcomeMsgKey.CODE] == return_code
     assert payload[JobOutcomeMsgKey.RESOURCE_REPORT] == {JobOutcomeMsgKey.PARTICIPANT_SUMMARY: b"{}"}
     assert ("admission release failed" in caplog.text) is release_fails
-    assert "job-1" not in job_executor.run_processes
+    assert not is_registered(job_executor, "job-1")
     fl_ctx.get_engine.return_value.fire_event.assert_called_once_with(EventType.JOB_COMPLETED, fl_ctx)
 
 
@@ -1784,13 +1676,14 @@ def test_wait_child_process_requires_a_job_handle_before_releasing_resources():
     client = MagicMock()
     client.client_name = "site-1"
     job_executor = JobExecutor(client=client, startup="startup")
-    job_executor.run_processes = {"job-1": {}}
+    register_run(job_executor, "job-1", NO_HANDLE)
     resource_manager = MagicMock()
     fl_ctx = MagicMock()
 
-    job_executor._wait_child_process_finish(
+    run_monitor(
+        job_executor,
+        "job-1",
         client=client,
-        job_id="job-1",
         allocated_resource={"gpu": [0]},
         token="token-1",
         resource_manager=resource_manager,
@@ -1800,7 +1693,7 @@ def test_wait_child_process_requires_a_job_handle_before_releasing_resources():
 
     resource_manager.free_resources.assert_not_called()
     client.send_request_before_shutdown.assert_not_called()
-    assert "job-1" in job_executor.run_processes
+    assert is_registered(job_executor, "job-1")
     fl_ctx.get_engine.return_value.fire_event.assert_not_called()
 
 
@@ -1810,7 +1703,7 @@ def test_wait_child_process_still_reports_outcome_when_resource_report_fails():
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
     job_executor = JobExecutor(client=client, startup="startup")
     job_handle = MagicMock()
-    job_executor.run_processes = {"job-1": {RunProcessKey.JOB_HANDLE: job_handle}}
+    register_run(job_executor, "job-1", job_handle)
     fl_ctx = MagicMock()
 
     with (
@@ -1820,11 +1713,10 @@ def test_wait_child_process_still_reports_outcome_when_resource_report_fails():
             side_effect=RuntimeError("bad handoff"),
         ),
     ):
-        job_executor._wait_child_process_finish(
+        run_monitor(
+            job_executor,
+            "job-1",
             client=client,
-            job_id="job-1",
-            allocated_resource=None,
-            token=None,
             resource_manager=MagicMock(),
             workspace="/tmp/workspace",
             fl_ctx=fl_ctx,
@@ -1834,7 +1726,7 @@ def test_wait_child_process_still_reports_outcome_when_resource_report_fails():
     payload = client.send_request_before_shutdown.call_args.kwargs["request"].payload
     assert payload[JobOutcomeMsgKey.CODE] == JobReturnCode.SUCCESS
     assert JobOutcomeMsgKey.RESOURCE_REPORT not in payload
-    assert "job-1" not in job_executor.run_processes
+    assert not is_registered(job_executor, "job-1")
 
 
 def test_wait_child_process_skips_terminal_outcome_after_client_communication_stops():
@@ -1843,25 +1735,24 @@ def test_wait_child_process_skips_terminal_outcome_after_client_communication_st
     client.send_request_before_shutdown.return_value = None
     job_executor = JobExecutor(client=client, startup="startup")
     job_handle = MagicMock()
-    job_executor.run_processes = {"job-1": {RunProcessKey.JOB_HANDLE: job_handle}}
+    register_run(job_executor, "job-1", job_handle)
 
     engine = MagicMock()
     fl_ctx = MagicMock()
     fl_ctx.get_engine.return_value = engine
 
     with patch("nvflare.private.fed.client.client_executor.get_return_code", return_value=JobReturnCode.SUCCESS):
-        job_executor._wait_child_process_finish(
+        run_monitor(
+            job_executor,
+            "job-1",
             client=client,
-            job_id="job-1",
-            allocated_resource=None,
-            token=None,
             resource_manager=MagicMock(),
             workspace="/tmp/workspace",
             fl_ctx=fl_ctx,
         )
 
     client.send_request_before_shutdown.assert_called_once()
-    assert "job-1" not in job_executor.run_processes
+    assert not is_registered(job_executor, "job-1")
     engine.fire_event.assert_called_once_with(EventType.JOB_COMPLETED, fl_ctx)
 
 
@@ -2091,7 +1982,7 @@ def test_recovery_never_substitutes_stale_report_when_retirement_fails(tmp_path,
     def publish(executor, index, handle):
         if index == 1 and replacement != "report":
             return
-        generation = executor.run_processes["job-1"][_RESTART_KEY].launch_id
+        run = run_record(executor, "job-1")
         unavailable = {"status": "unavailable"}
         write_terminal_handoff(
             tmp_path / "job-1",
@@ -2112,12 +2003,10 @@ def test_recovery_never_substitutes_stale_report_when_retirement_fails(tmp_path,
                     )
                 ],
             },
-            launch_generation=generation,
+            launch_generation=run.launch_id,
         )
         if index == 0 and replacement == "failed-launch":
-            executor.run_processes["job-1"][_RESTART_KEY].launcher.launch_job.side_effect = RuntimeError(
-                "launch failed"
-            )
+            run.launcher.launch_job.side_effect = RuntimeError("launch failed")
 
     with patch("nvflare.private.fed.client.client_executor.remove_terminal_handoff", side_effect=OSError("denied")):
         _, client, _ = _run_recovery(tmp_path, [(True, 104), (True, 0)], on_wait=publish)
@@ -2208,7 +2097,7 @@ def test_launch_errors_retain_cleanup_owner_and_credentials(tmp_path, replacemen
     launcher.launch_job.side_effect = launch
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
     ):
         if replacement or failure == "query":
             executor.start_app(
@@ -2234,7 +2123,7 @@ def test_launch_errors_retain_cleanup_owner_and_credentials(tmp_path, replacemen
                     ctx,
                 )
     if replacement or failure == "query":
-        _monitor_until_pending(executor, client, "job-1", {"gpu": 1}, "token", resources, str(tmp_path), ctx)
+        monitor_until_unresolved(executor, "job-1")
     assert executor.get_run_processes_keys() == ["job-1"]
     assert find_job_cert(str(run_dir)) is not None
     resources.free_resources.assert_not_called()
@@ -2289,7 +2178,7 @@ def test_failed_launch_observes_published_handle_even_when_cancel_fails(tmp_path
     launcher.launch_job.side_effect = launch
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
     ):
         if replacement:
             executor.start_app(
@@ -2302,7 +2191,7 @@ def test_failed_launch_observes_published_handle_even_when_cancel_fails(tmp_path
                 resources,
                 ctx,
             )
-            _monitor_until_pending(executor, client, "job-1", {"gpu": 1}, "token", resources, str(tmp_path), ctx)
+            monitor_until_unresolved(executor, "job-1")
         else:
             with pytest.raises(JobCleanupPending):
                 executor.start_app(
@@ -2316,12 +2205,12 @@ def test_failed_launch_observes_published_handle_even_when_cancel_fails(tmp_path
                     ctx,
                 )
     assert callback_errors == []
-    process = executor.run_processes["job-1"]
-    assert process[RunProcessKey.JOB_HANDLE]._job_handle is accepted
-    assert process[_RUN_STATE_KEY].monitor_args[2:5] == ({"gpu": 1}, "token", resources)
-    assert process[_RUN_STATE_KEY].phase == _RunPhase.CLEANUP_PENDING
+    run = run_record(executor, "job-1")
+    assert run.handle is accepted
+    assert run.admission == ({"gpu": 1}, "token", resources)
+    assert run.unresolved == "cleanup"
     executor.abort_app("job-1", heartbeat_cleanup=True)  # Retry the completed cancel while reusing the monitor.
-    assert process[RunProcessKey.JOB_HANDLE].cancel_call.done.wait(5)
+    assert run.cancel.done.wait(5)
     assert ctx.get_prop(FLContextKey.JOB_HANDLE_CALLBACK) is None
     assert find_job_cert(str(tmp_path / "job-1")) is not None
     resources.free_resources.assert_not_called()
@@ -2412,8 +2301,7 @@ def test_launch_cleanup_timeout_retains_owner_and_does_not_block_observation(tmp
                 assert len(errors) == 1 and isinstance(errors[0], JobCleanupPending)
                 assert executor.get_run_processes_keys() == ["job-1"]
                 assert not release.is_set()
-                pending = executor.run_processes["job-1"][RunProcessKey.JOB_HANDLE]
-                monitor = executor.run_processes["job-1"][_RUN_STATE_KEY].monitor
+                monitor = run_record(executor, "job-1").monitor
                 aborted = threading.Event()
 
                 def abort_again():
@@ -2482,7 +2370,7 @@ def test_monitor_start_failure_keeps_owner_until_observation_succeeds(tmp_path, 
     failed = []
 
     def start(thread):
-        if getattr(thread._target, "__name__", "") == "_wait_child_process_finish" and not failed:
+        if is_monitor_thread(thread) and not failed:
             failed.append(True)
             raise RuntimeError("cannot start monitor")
         _start_thread(thread)
@@ -2551,18 +2439,21 @@ def test_admin_abort_after_monitor_error_still_cancels_and_observes(tmp_path, mo
     executor = JobExecutor(client, workspace.get_startup_kit_dir())
     accepted = MagicMock(spec=JobHandleSpec)
     accepted.wait.side_effect = lambda: (_ for _ in ()).throw(RuntimeError("query unavailable"))
-    pending = _PendingJobHandle()
-    pending.attach(accepted)
     resources = MagicMock()
-    owner = {
-        RunProcessKey.JOB_HANDLE: pending,
-        RunProcessKey.STATUS: ClientStatus.STARTED,
-    }
-    executor.run_processes["job-1"] = owner
+    owner = register_run(executor, "job-1", accepted, status=ClientStatus.STARTED)
     write_job_cert(str(tmp_path / "job-1"), b"cert", b"key")
-    _monitor_until_pending(executor, client, "job-1", {"gpu": 1}, "token", resources, str(tmp_path), ctx)
+    monitor_until_unresolved(
+        executor,
+        "job-1",
+        client=client,
+        allocated_resource={"gpu": 1},
+        token="token",
+        resource_manager=resources,
+        workspace=str(tmp_path),
+        fl_ctx=ctx,
+    )
     assert executor.check_status("job-1").startswith("observation pending (age ")
-    assert executor.get_status("job-1") == ClientStatus.STARTED
+    assert reported_status(executor, "job-1") == ClientStatus.STARTED
     accepted.terminate.assert_not_called()
     clock = isolate_time(monkeypatch, "nvflare.private.fed.client.client_executor")
     clock.time = Mock(side_effect=[0.0, 11.0])
@@ -2573,7 +2464,7 @@ def test_admin_abort_after_monitor_error_still_cancels_and_observes(tmp_path, mo
     executor.abort_app("job-1")  # Completed failures may be retried by another explicit request.
     assert accepted.terminate.call_count == 2
     wait_for(lambda: accepted.wait.call_count >= 3)
-    assert executor.run_processes["job-1"] is owner
+    assert run_record(executor, "job-1") == owner
     assert find_job_cert(str(tmp_path / "job-1")) is not None
     resources.free_resources.assert_not_called()
 
@@ -2616,11 +2507,9 @@ def test_retained_heartbeat_reuses_inflight_cancel_without_new_calls(tmp_path, c
                     None,
                     ctx,
                 )
-            owner = executor.run_processes["job-1"]
-            state = owner[_RUN_STATE_KEY]
-            with executor.lock:
-                owner[RunProcessKey.STATUS] = status
-            assert executor.get_status("job-1") == status
+            run = run_record(executor, "job-1")
+            executor.notify_job_status("job-1", status)
+            assert reported_status(executor, "job-1") == status
             assert executor.check_status("job-1").startswith("cleanup pending")
             caplog.clear()
             for _ in range(3):
@@ -2631,18 +2520,17 @@ def test_retained_heartbeat_reuses_inflight_cancel_without_new_calls(tmp_path, c
         finally:
             release_cancel.set()
             adapter.exited.set()
-            if "state" in locals():
-                join_thread(state.monitor)
+            if "run" in locals():
+                join_thread(run.monitor)
 
 
 @pytest.mark.parametrize("retained", [False, True], ids=["active", "retained"])
 def test_admin_delete_preserves_owned_run_files_and_credentials(tmp_path, retained):
     _, workspace, client, _ = _make_start_app_inputs(tmp_path)
     executor = JobExecutor(client, workspace.get_startup_kit_dir())
-    owner = {RunProcessKey.JOB_HANDLE: MagicMock(), RunProcessKey.STATUS: ClientStatus.STARTED}
-    executor.run_processes["job-1"] = owner
+    owner = register_run(executor, "job-1", MagicMock(), status=ClientStatus.STARTED)
     if retained:
-        executor._retain_cleanup_owner("job-1")
+        retain_cleanup(executor, "job-1")
     run_dir = tmp_path / "job-1"
     launch_file = run_dir / "launch.sh"
     launch_file.write_text("owned launch files")
@@ -2652,8 +2540,8 @@ def test_admin_delete_preserves_owned_run_files_and_credentials(tmp_path, retain
     assert "cannot delete an owned run" in result
     assert launch_file.read_text() == "owned launch files"
     assert find_job_cert(str(run_dir)) is not None
-    assert executor.run_processes["job-1"] is owner
-    executor.run_processes.pop("job-1")  # Reconciled by the operator.
+    assert run_record(executor, "job-1") == owner
+    unregister_run(executor, "job-1")  # Reconciled by the operator.
     assert "Delete run folder" in ClientEngine.delete_run(engine, "job-1")
     assert not run_dir.exists()
 
@@ -2684,7 +2572,7 @@ def test_unconfirmed_launch_cleanup_logs_original_launch_error(tmp_path, caplog)
 def test_slow_run_delete_allows_heartbeat_status_notifications_and_other_launches(tmp_path):
     meta, workspace, client, ctx = _make_start_app_inputs(tmp_path, "new-job")
     executor = JobExecutor(client, workspace.get_startup_kit_dir())
-    executor.run_processes["other-job"] = {RunProcessKey.STATUS: ClientStatus.STARTING}
+    register_run(executor, "other-job", status=ClientStatus.STARTING)
     deleting = tmp_path / "delete-me"
     deleting.mkdir()
     deleting_meta = {JobConstants.JOB_ID: "delete-me"}
@@ -2704,7 +2592,7 @@ def test_slow_run_delete_allows_heartbeat_status_notifications_and_other_launche
 
     def other_operations():
         assert executor.get_run_processes_keys() == ["other-job"]  # Heartbeat job list.
-        assert executor.get_status("other-job") == ClientStatus.STARTING
+        assert reported_status(executor, "other-job") == ClientStatus.STARTING
         executor.notify_job_status("other-job", ClientStatus.READY)
         assert executor.check_status("other-job") == "started"
         with pytest.raises(RuntimeError, match="deletion in progress"):
@@ -2730,7 +2618,7 @@ def test_slow_run_delete_allows_heartbeat_status_notifications_and_other_launche
     with (
         patch.object(subject.shutil, "rmtree", side_effect=slow_delete),
         patch.object(subject, "get_job_launcher", return_value=launcher),
-        patch.object(threading.Thread, "start", _skip_completion_monitor),
+        manual_monitor(),
         ThreadGroup(release) as threads,
     ):
         threads.start(executor.delete_run, "delete-me", str(deleting))
@@ -2778,28 +2666,31 @@ def test_retained_admin_abort_finishes_through_monitor(tmp_path, caplog, cancel_
 
     accepted.terminate.side_effect = cancel
     accepted.wait.side_effect = observe
-    pending = _PendingJobHandle()
-    pending.attach(accepted)
     resources = MagicMock()
-    state = _RunState(monitor_args=(client, "job-1", {"gpu": 1}, "token", resources, str(tmp_path), ctx))
-    state.handoff.set()
-    executor.run_processes["job-1"] = {
-        RunProcessKey.JOB_HANDLE: pending,
-        RunProcessKey.STATUS: ClientStatus.STARTED,
-        _RUN_STATE_KEY: state,
-    }
+    run = register_run(
+        executor,
+        "job-1",
+        accepted,
+        status=ClientStatus.STARTED,
+        client=client,
+        allocated_resource={"gpu": 1},
+        token="token",
+        resource_manager=resources,
+        workspace=str(tmp_path),
+        fl_ctx=ctx,
+    )
     write_job_cert(str(tmp_path / "job-1"), b"cert", b"key")
-    executor._retain_cleanup_owner("job-1")
+    retain_cleanup(executor, "job-1")
     caplog.clear()
     with caplog.at_level(logging.INFO):
         try:
-            executor._start_monitor("job-1", state)
+            run.start_monitor()
             assert observed.wait(5)
             executor.abort_app("job-1")
         finally:
             release_wait.set()
-            if state.monitor and state.monitor.ident:
-                join_thread(state.monitor)
+            if run.monitor and run.monitor.ident:
+                join_thread(run.monitor)
     assert "backend completion confirmed" in caplog.text
     accepted.terminate.assert_called_once()
     accepted.wait.assert_called_once()
@@ -2873,9 +2764,9 @@ def test_admin_retries_finished_cancel_while_original_observation_is_still_runni
                 assert adapter.wait_entered.wait(5)
                 assert initial_done.wait(5)
                 assert len(initial_errors) == 1 and isinstance(initial_errors[0], JobCleanupPending)
-                pending = executor.run_processes["job-1"][RunProcessKey.JOB_HANDLE]
-                monitor = executor.run_processes["job-1"][_RUN_STATE_KEY].monitor
-                first_cancel = pending.cancel_call
+                run = run_record(executor, "job-1")
+                monitor = run.monitor
+                first_cancel = run.cancel
                 assert first_cancel.done.wait(5)
                 assert monitor.is_alive()
                 threads.start(admin_abort)
@@ -2883,8 +2774,8 @@ def test_admin_retries_finished_cancel_while_original_observation_is_still_runni
                 assert admin_done.wait(5)
                 assert adapter.terminate_count == 2
                 assert adapter.wait_count == 1
-                assert pending.cancel_call is not first_cancel
-                assert executor.run_processes["job-1"][_RUN_STATE_KEY].monitor is monitor
+                assert run.cancel is not first_cancel
+                assert run_record(executor, "job-1").monitor is monitor
                 assert adapter.exited.is_set()
                 assert find_job_cert(str(tmp_path / "job-1")) is not None
                 resources.free_resources.assert_not_called()
@@ -2950,9 +2841,9 @@ def test_admin_retries_finished_observation_while_original_cancel_is_still_runni
                 assert cancel_entered.wait(5)
                 assert initial_done.wait(5)
                 assert len(initial_errors) == 1 and isinstance(initial_errors[0], JobCleanupPending)
-                pending = executor.run_processes["job-1"][RunProcessKey.JOB_HANDLE]
-                monitor = executor.run_processes["job-1"][_RUN_STATE_KEY].monitor
-                first_cancel = pending.cancel_call
+                run = run_record(executor, "job-1")
+                monitor = run.monitor
+                first_cancel = run.cancel
                 assert not first_cancel.done.is_set()
                 assert observed_again.wait(5)
                 threads.start(abort)
@@ -2960,8 +2851,8 @@ def test_admin_retries_finished_observation_while_original_cancel_is_still_runni
                 assert admin_done.wait(5)
                 assert adapter.terminate_count == 1
                 assert adapter.wait_count == 2
-                assert pending.cancel_call is first_cancel
-                assert executor.run_processes["job-1"][_RUN_STATE_KEY].monitor is monitor
+                assert run.cancel is first_cancel
+                assert run_record(executor, "job-1").monitor is monitor
         finally:
             if monitor is not None:
                 join_thread(monitor)
@@ -2980,7 +2871,7 @@ def test_saved_abort_retries_transient_cancel_and_processor_frees_admission(tmp_
     resources = MagicMock()
     resources.allocate_resources.return_value = {"gpu": 1}
     launcher = MagicMock()
-    handles = []
+    runs = []
 
     def terminate(adapter, attempt):
         if attempt == 1:
@@ -2993,8 +2884,8 @@ def test_saved_abort_retries_transient_cancel_and_processor_frees_admission(tmp_
     def launch(_meta, context):
         executor.abort_app("job-1")  # Save the abort before publication.
         publish_job_handle(accepted, context)
-        handles.append(executor.run_processes["job-1"][RunProcessKey.JOB_HANDLE])
-        assert handles[-1].cancel_call.done.wait(5)  # Establish the completed transient failure.
+        runs.append(run_record(executor, "job-1"))
+        assert runs[-1].cancel.done.wait(5)  # Establish the completed transient failure.
         return accepted
 
     launcher.launch_job.side_effect = launch
@@ -3028,8 +2919,8 @@ def test_saved_abort_retries_transient_cancel_and_processor_frees_admission(tmp_
         finally:
             adapter.exited.set()
             adapter.release_wait.set()
-            for handle in handles:
-                join_thread(handle.cancel_call.thread)
+            for run in runs:
+                join_thread(run.cancel.thread)
 
 
 def test_concurrent_retained_admin_abort_cannot_enter_cleanup_twice(tmp_path):
@@ -3041,13 +2932,8 @@ def test_concurrent_retained_admin_abort_cannot_enter_cleanup_twice(tmp_path):
     first_done = threading.Event()
     second_done = threading.Event()
     entries = []
-    pending = _PendingJobHandle()
-    pending.attach(MagicMock(spec=JobHandleSpec))
-    executor.run_processes["job-1"] = {
-        RunProcessKey.JOB_HANDLE: pending,
-        RunProcessKey.STATUS: ClientStatus.STARTED,
-    }
-    executor._retain_cleanup_owner("job-1")
+    register_run(executor, "job-1", MagicMock(spec=JobHandleSpec), status=ClientStatus.STARTED)
+    retain_cleanup(executor, "job-1")
 
     def cleanup(*args, **kwargs):
         entries.append((args, kwargs))
@@ -3106,19 +2992,19 @@ def test_late_launch_cleanup_finalizes_without_admin_abort(tmp_path, cleanup_dea
                     ctx,
                 )
             assert adapter.wait_entered.wait(5)
-            state = executor.run_processes["job-1"][_RUN_STATE_KEY]
-            assert state.phase == _RunPhase.CLEANUP_PENDING
+            run = run_record(executor, "job-1")
+            assert run.unresolved == "cleanup"
             assert adapter.terminate_count == adapter.wait_count == 1
             resources.free_resources.assert_not_called()
             assert find_job_cert(str(run_dir)) is not None
             # A competing monitor invocation cannot become another release owner.
-            executor._wait_child_process_finish(*state.monitor_args)
+            run.run_monitor()
             assert adapter.wait_count == 1
         finally:
             adapter.exited.set()
-            if "state" in locals():
-                join_thread(state.monitor)
-    assert state.phase == _RunPhase.RELEASED
+            if "run" in locals():
+                join_thread(run.monitor)
+    assert run.released
     assert executor.get_run_processes_keys() == []
     resources.free_resources.assert_called_once()
     assert find_job_cert(str(run_dir)) is None
@@ -3215,9 +3101,9 @@ def test_composed_handle_retains_shared_ownership_until_physical_cleanup(
                 else:
                     executor.start_app(*args, {"slot": 1}, "reservation", resources, ctx)
                 assert pending.wait(5), "cleanup must not report completion while the physical owner is alive"
-                state = executor.run_processes["job-1"][_RUN_STATE_KEY]
+                run = run_record(executor, "job-1")
                 assert executor.get_run_processes_keys() == ["job-1"]
-                assert executor.run_processes["job-1"][RunProcessKey.JOB_HANDLE]._job_handle is wrapped
+                assert run.handle is wrapped
                 assert find_job_cert(str(run_dir)) is not None
                 with pytest.raises(RuntimeError, match="still registered"):
                     executor.delete_run("job-1", str(run_dir))
@@ -3231,8 +3117,8 @@ def test_composed_handle_retains_shared_ownership_until_physical_cleanup(
                     owner.next_cj_observation = 0
                 owner.wake.set()
                 join_thread(owner.thread)
-                if "state" in locals():
-                    join_thread(state.monitor)
+                if "run" in locals():
+                    join_thread(run.monitor)
     assert executor.get_run_processes_keys() == []
     assert find_job_cert(str(run_dir)) is None
     resources.free_resources.assert_called_once()
@@ -3283,7 +3169,7 @@ def test_monitor_retries_wait_on_the_same_thread_after_transient_query_errors(tm
     launcher = MagicMock()
 
     def launch(*_args):
-        executor.run_processes["job-1"][_RUN_STATE_KEY].wake = Backoff()
+        run_record(executor, "job-1").replace_wake(Backoff())
         return ProcessHandle(process_adapter=adapter)
 
     launcher.launch_job.side_effect = launch
@@ -3300,7 +3186,7 @@ def test_monitor_retries_wait_on_the_same_thread_after_transient_query_errors(tm
                 resources,
                 ctx,
             )
-            state = executor.run_processes["job-1"][_RUN_STATE_KEY]
+            run = run_record(executor, "job-1")
             for index in range(2):
                 assert backoff_entered[index].wait(5)
                 assert adapter.wait_count == index + 1
@@ -3311,15 +3197,15 @@ def test_monitor_retries_wait_on_the_same_thread_after_transient_query_errors(tm
             assert adapter.wait_count == 3
             assert len(set(adapter_threads)) == 1
             assert adapter.terminate_count == 0  # An observation error doesn't request cancellation.
-            assert executor.get_status("job-1") == ClientStatus.STARTING
+            assert reported_status(executor, "job-1") == ClientStatus.STARTING
             resources.free_resources.assert_not_called()
         finally:
             for release in release_backoff:
                 release.set()
             release_retry.set()
             adapter.exited.set()
-            if "state" in locals():
-                join_thread(state.monitor)
+            if "run" in locals():
+                join_thread(run.monitor)
     resources.free_resources.assert_called_once()
     assert executor.get_run_processes_keys() == []
     assert find_job_cert(str(tmp_path / "job-1")) is None
@@ -3359,24 +3245,24 @@ def test_monitor_commits_removal_before_slow_release_and_fences_the_directory(tm
                 resources,
                 ctx,
             )
-            state = executor.run_processes["job-1"][_RUN_STATE_KEY]
+            run = run_record(executor, "job-1")
             assert adapter.wait_entered.wait(5)
             adapter.exited.set()
             assert releasing.wait(5)
             assert executor.get_run_processes_keys() == ["job-1"]
-            assert "job-1" not in executor.run_processes
-            assert executor.get_status("job-1") == ClientStatus.STOPPED
+            assert not is_registered(executor, "job-1")
+            assert reported_status(executor, "job-1") == ClientStatus.STOPPED
             with pytest.raises(RuntimeError, match="in progress"):
                 executor.check_start_app("job-1")
             with pytest.raises(RuntimeError, match="in progress"):
                 executor.delete_run("job-1", str(tmp_path / "job-1"))
-            executor._wait_child_process_finish(*state.monitor_args)
+            run.run_monitor()
             assert resources.free_resources.call_count == 1
         finally:
             adapter.exited.set()
             release_resources.set()
-            if "state" in locals():
-                join_thread(state.monitor)
+            if "run" in locals():
+                join_thread(run.monitor)
     assert executor._deleting_runs == set()
     assert executor.check_start_app("job-1") == ClientStatus.STOPPED
     assert find_job_cert(str(tmp_path / "job-1")) is None
@@ -3392,8 +3278,8 @@ def test_cleanup_pending_age_and_reminders_are_rate_limited(tmp_path, monkeypatc
     now = [100.0]
     monkeypatch.setattr(clock, "monotonic", lambda: now[0])
     executor = JobExecutor(MagicMock(), "startup")
-    executor.run_processes["job-1"] = {RunProcessKey.JOB_HANDLE: _PendingJobHandle()}
-    executor._retain_cleanup_owner("job-1")
+    register_run(executor, "job-1")
+    retain_cleanup(executor, "job-1")
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         now[0] = 399.0
@@ -3426,19 +3312,17 @@ def test_monitor_finishing_before_pending_error_reaches_processor_does_not_doubl
     adapter = ControlledProcessAdapter(lambda *_: None)
     cleanup_deadlines.observation_pending = adapter.wait_entered
     launcher = MagicMock()
-    retain = executor._retain_cleanup_owner
     monitors = []
 
     def launch(_meta, context):
         publish_job_handle(ProcessHandle(process_adapter=adapter), context)
         raise ValueError("startup failed")
 
-    def complete_before_reply(job_id, expected_owner=None):
-        retain(job_id, expected_owner)
-        state = executor.run_processes[job_id][_RUN_STATE_KEY]
-        monitors.append(state.monitor)
+    def complete_before_reply(job_id):
+        monitor = run_record(executor, job_id).monitor
+        monitors.append(monitor)
         adapter.exited.set()
-        join_thread(state.monitor)  # Force release before JobCleanupPending is raised.
+        join_thread(monitor)  # Force release before JobCleanupPending is raised.
 
     launcher.launch_job.side_effect = launch
     engine = MagicMock(spec=ClientEngine)
@@ -3459,7 +3343,7 @@ def test_monitor_finishing_before_pending_error_reaches_processor_does_not_doubl
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
         patch("nvflare.private.fed.client.scheduler_cmds._get_resource_manager", return_value=resources),
         patch("nvflare.private.fed.client.scheduler_cmds._get_resource_consumer"),
-        patch.object(executor, "_retain_cleanup_owner", side_effect=complete_before_reply),
+        on_retention(executor, after=complete_before_reply),
     ):
         try:
             reply = StartJobProcessor().process(request, engine)
@@ -3484,29 +3368,25 @@ def test_late_cleanup_cannot_mark_a_reused_job_id_pending(tmp_path, cleanup_dead
     cleanup_deadlines.observation_pending = adapter.wait_entered
     resources = MagicMock()
     launcher = MagicMock()
-    retain = executor._retain_cleanup_owner
-    replacement_state = _RunState(phase=_RunPhase.MONITORING)
-    replacement = {RunProcessKey.JOB_HANDLE: _PendingJobHandle(), _RUN_STATE_KEY: replacement_state}
+    replacements = []
     monitors = []
 
     def launch(_meta, context):
         publish_job_handle(ProcessHandle(process_adapter=adapter), context)
         raise ValueError("startup failed")
 
-    def retain_after_reuse(job_id, expected_owner=None):
-        state = executor.run_processes[job_id][_RUN_STATE_KEY]
-        monitors.append(state.monitor)
+    def reuse_job_id(job_id):
+        monitor = run_record(executor, job_id).monitor
+        monitors.append(monitor)
         adapter.exited.set()
-        join_thread(state.monitor)
+        join_thread(monitor)
         assert executor.get_run_processes_keys() == []
-        with executor.lock:
-            executor.run_processes[job_id] = replacement
-        retain(job_id, expected_owner)
+        replacements.append(register_run(executor, job_id))
 
     launcher.launch_job.side_effect = launch
     with (
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
-        patch.object(executor, "_retain_cleanup_owner", side_effect=retain_after_reuse),
+        on_retention(executor, before=reuse_job_id),
     ):
         try:
             with pytest.raises(JobCleanupPending):
@@ -3520,9 +3400,10 @@ def test_late_cleanup_cannot_mark_a_reused_job_id_pending(tmp_path, cleanup_dead
                     resources,
                     ctx,
                 )
-            assert executor.run_processes["job-1"] is replacement
-            assert replacement_state.phase == _RunPhase.MONITORING
-            assert replacement_state.cleanup_since is None
+            (replacement,) = replacements
+            assert run_record(executor, "job-1") == replacement
+            assert replacement.unresolved is None
+            assert replacement.unresolved_since is None
             resources.free_resources.assert_called_once()
         finally:
             adapter.exited.set()
@@ -3573,13 +3454,12 @@ def test_finalizing_job_stays_in_heartbeat_until_outcome_report_returns(tmp_path
                 resources,
                 ctx,
             )
-            state = executor.run_processes["job-1"][_RUN_STATE_KEY]
+            run = run_record(executor, "job-1")
             assert waiter_entered.wait(5)
             process_exited.set()
             assert report_entered.wait(5)
             # Release already committed, but the server still awaits this client's outcome.
-            with executor.lock:
-                assert "job-1" not in executor.run_processes
+            assert not is_registered(executor, "job-1")
             assert executor.get_run_processes_keys() == ["job-1"]
             resources.free_resources.assert_called_once()
             assert find_job_cert(str(tmp_path / "job-1")) is None
@@ -3588,8 +3468,8 @@ def test_finalizing_job_stays_in_heartbeat_until_outcome_report_returns(tmp_path
         finally:
             process_exited.set()
             release_report.set()
-            if "state" in locals():
-                join_thread(state.monitor)
+            if "run" in locals():
+                join_thread(run.monitor)
     assert executor.get_run_processes_keys() == []
     resources.free_resources.assert_called_once()
     client.send_request_before_shutdown.assert_called_once()
@@ -3665,10 +3545,10 @@ def test_transient_observation_error_preserves_abort_grace(tmp_path, monkeypatch
                 resources,
                 ctx,
             )
-            state = executor.run_processes["job-1"][_RUN_STATE_KEY]
+            run = run_record(executor, "job-1")
             executor.notify_job_status("job-1", ClientStatus.STARTED)
             assert second_wait.wait(5)
-            assert state.phase == _RunPhase.OBSERVATION_PENDING
+            assert run.unresolved == "observation"
             executor.abort_app("job-1", heartbeat_cleanup=heartbeat_cleanup)
             assert release_wait.wait(5)
             assert events == [("abort", 0.0), ("stop", 10.1)]
@@ -3677,8 +3557,8 @@ def test_transient_observation_error_preserves_abort_grace(tmp_path, monkeypatch
             assert len(set(attempts)) == 1
         finally:
             release_wait.set()
-            if "state" in locals():
-                join_thread(state.monitor)
+            if "run" in locals():
+                join_thread(run.monitor)
     resources.free_resources.assert_called_once()
     assert executor.get_run_processes_keys() == []
 
@@ -3728,19 +3608,18 @@ def test_heartbeat_retries_completed_cancel_after_transient_observation_error(tm
                 resources,
                 ctx,
             )
-            state = executor.run_processes["job-1"][_RUN_STATE_KEY]
+            run = run_record(executor, "job-1")
             assert observer_alive.wait(5)
-            assert state.phase == _RunPhase.OBSERVATION_PENDING
+            assert run.unresolved == "observation"
             calls = []
             for _ in range(6):
                 ClientEngine.abort_app(engine, "job-1", heartbeat_cleanup=True)
                 if not adapter.exited.is_set():
-                    pending = executor.run_processes["job-1"][RunProcessKey.JOB_HANDLE]
-                    assert pending.cancel_call.done.wait(5)
+                    assert run_record(executor, "job-1").cancel.done.wait(5)
                 calls.append(adapter.terminate_count)
                 if adapter.exited.is_set():
                     adapter.release_wait.set()
-                    join_thread(state.monitor)
+                    join_thread(run.monitor)
                 else:
                     resources.free_resources.assert_not_called()
             assert calls == [1, 2, 3, 3, 3, 3]
@@ -3751,8 +3630,8 @@ def test_heartbeat_retries_completed_cancel_after_transient_observation_error(tm
         finally:
             adapter.exited.set()
             adapter.release_wait.set()
-            if "state" in locals():
-                join_thread(state.monitor)
+            if "run" in locals():
+                join_thread(run.monitor)
     assert executor.get_run_processes_keys() == []
     resources.free_resources.assert_called_once()
     assert find_job_cert(str(tmp_path / "job-1")) is None
@@ -3786,21 +3665,20 @@ def test_monitor_start_failure_keeps_release_with_caller_until_handoff(tmp_path,
     failed_start = []
 
     def launch(*_args):
-        owners.append(executor.run_processes["job-1"])
+        owners.append(run_record(executor, "job-1"))
         return accepted
 
     def start(thread):
-        if getattr(thread._target, "__name__", "") == "_wait_child_process_finish" and not failed_start:
+        if is_monitor_thread(thread) and not failed_start:
             failed_start.append(True)
             raise RuntimeError("monitor startup failed")
         _start_thread(thread)
 
     def before_decision():
-        state = owners[0][_RUN_STATE_KEY]
         # Let any premature handoff run all the way through release before the
         # caller decides rollback. Correct code keeps the monitor behind the gate.
-        if state.handoff.is_set():
-            join_thread(state.monitor)
+        if owners[0].handed_to_monitor:
+            join_thread(owners[0].monitor)
         if late_cancel:
             cleanup_deadlines.cancel_pending = second_cancel_entered
             ClientEngine.abort_app(SimpleNamespace(client_executor=executor), "job-1")
@@ -3838,8 +3716,8 @@ def test_monitor_start_failure_keeps_release_with_caller_until_handoff(tmp_path,
                 assert "JobCleanupPending" not in reply.body
         finally:
             finish_second_cancel.set()
-            if owners and owners[0][_RUN_STATE_KEY].monitor:
-                join_thread(owners[0][_RUN_STATE_KEY].monitor)
+            if owners and owners[0].monitor:
+                join_thread(owners[0].monitor)
     resources.free_resources.assert_called_once()
     assert client.send_request_before_shutdown.call_count == int(late_cancel)
     assert executor.get_run_processes_keys() == []
@@ -3907,18 +3785,17 @@ def test_monitor_rechecks_cancel_installed_after_completion_query(tmp_path, clea
                 start_app()
                 rc_file = tmp_path / "job-1" / FLMetaKey.PROCESS_RC_FILE
                 rc_file.write_text(str(int(ProcessExitCode.UNSAFE_COMPONENT)))
-            owner = executor.run_processes["job-1"]
-            state = owner[_RUN_STATE_KEY]
+            run = run_record(executor, "job-1")
             adapter.exited.set()
             assert query_entered.wait(5)
             cleanup_deadlines.cancel_pending = second_cancel
             executor.abort_app("job-1")
             assert second_cancel.wait(5)
-            fresh_cancel = owner[RunProcessKey.JOB_HANDLE].cancel_call
+            fresh_cancel = run.cancel
             original_wait = fresh_cancel.done.wait
 
             def wait_for_cancel(timeout=None):
-                if threading.current_thread() is state.monitor:
+                if threading.current_thread() is run.monitor:
                     commit_progress.set()
                 return original_wait(timeout)
 
@@ -3928,13 +3805,13 @@ def test_monitor_rechecks_cancel_installed_after_completion_query(tmp_path, clea
             # reaches free_resources. Both paths signal this same progress gate.
             assert commit_progress.wait(5)
             resources.free_resources.assert_not_called()
-            assert executor.run_processes["job-1"] is owner
+            assert run_record(executor, "job-1") == run
         finally:
             release_query.set()
             release_cancel.set()
             adapter.exited.set()
-            if "state" in locals():
-                join_thread(state.monitor)
+            if "run" in locals():
+                join_thread(run.monitor)
     resources.free_resources.assert_called_once()
     assert executor.get_run_processes_keys() == []
     expected = JobReturnCode.ABORTED if launch_failed else ProcessExitCode.UNSAFE_COMPONENT
@@ -3981,11 +3858,8 @@ def test_failed_launch_outcome_is_mapped_after_late_completion(tmp_path, cleanup
                     resources,
                     ctx,
                 )
-            process = executor.run_processes["job-1"]
-            state = process[_RUN_STATE_KEY]
-            write_terminal_handoff(
-                tmp_path / "job-1", _participant_summary(), launch_generation=process[_RESTART_KEY].launch_id
-            )
+            run = run_record(executor, "job-1")
+            write_terminal_handoff(tmp_path / "job-1", _participant_summary(), launch_generation=run.launch_id)
             client.send_request_before_shutdown.assert_not_called()
             if aborted:
                 executor.abort_app("job-1")
@@ -3993,8 +3867,8 @@ def test_failed_launch_outcome_is_mapped_after_late_completion(tmp_path, cleanup
                 adapter.exited.set()
         finally:
             adapter.exited.set()
-            if "state" in locals():
-                join_thread(state.monitor)
+            if "run" in locals():
+                join_thread(run.monitor)
     resources.free_resources.assert_called_once()
     assert find_job_cert(str(tmp_path / "job-1")) is None
     client.send_request_before_shutdown.assert_called_once()
@@ -4031,7 +3905,7 @@ def test_heartbeat_retries_monitor_startup_while_reusing_inflight_cancel(tmp_pat
     launcher.launch_job.return_value = ProcessHandle(process_adapter=adapter)
 
     def start(thread):
-        if getattr(thread._target, "__name__", "") == "_wait_child_process_finish":
+        if is_monitor_thread(thread):
             monitor_attempts.append(thread)
             if len(monitor_attempts) <= 2:
                 startup_failed.set()
@@ -4054,22 +3928,22 @@ def test_heartbeat_retries_monitor_startup_while_reusing_inflight_cancel(tmp_pat
                     resources,
                     ctx,
                 )
-            state = executor.run_processes["job-1"][_RUN_STATE_KEY]
-            assert state.monitor is None
+            run = run_record(executor, "job-1")
+            assert run.monitor is None
             assert adapter.terminate_count == 1
             # Simulate a heartbeat cleanup after the server has forgotten the job.
             ClientEngine.abort_app(SimpleNamespace(client_executor=executor), "job-1", heartbeat_cleanup=True)
             assert adapter.wait_entered.wait(5)
             assert len(monitor_attempts) == 3
-            assert state.monitor is monitor_attempts[-1]
+            assert run.monitor is monitor_attempts[-1]
             assert adapter.terminate_count == 1
             assert adapter.wait_count == 1
             resources.free_resources.assert_not_called()
         finally:
             release_cancel.set()
             adapter.exited.set()
-            if "state" in locals() and state.monitor and state.monitor.ident:
-                join_thread(state.monitor)
+            if "run" in locals() and run.monitor and run.monitor.ident:
+                join_thread(run.monitor)
     resources.free_resources.assert_called_once()
     assert executor.get_run_processes_keys() == []
 
@@ -4124,7 +3998,7 @@ def test_heartbeat_reuses_ordinary_abort_across_observation_error(tmp_path, clea
             resources,
             ctx,
         )
-        state = executor.run_processes["job-1"][_RUN_STATE_KEY]
+        run = run_record(executor, "job-1")
         executor.notify_job_status("job-1", status)
         try:
             with ThreadGroup(first_stop, finish_first_stop, adapter.exited) as threads:
@@ -4137,13 +4011,12 @@ def test_heartbeat_reuses_ordinary_abort_across_observation_error(tmp_path, clea
                 assert adapter.terminate_count == 1
                 assert not adapter.exited.is_set()
                 resources.free_resources.assert_not_called()
-                pending = executor.run_processes["job-1"][RunProcessKey.JOB_HANDLE]
-                cancel = pending.cancel_call
+                cancel = run.cancel
                 monitor_waiting = threading.Event()
                 original_wait = cancel.done.wait
 
                 def wait_for_stop(timeout=None):
-                    if threading.current_thread() is state.monitor:
+                    if threading.current_thread() is run.monitor:
                         monitor_waiting.set()
                     return original_wait(timeout)
 
@@ -4153,7 +4026,7 @@ def test_heartbeat_reuses_ordinary_abort_across_observation_error(tmp_path, clea
                     resources.free_resources.assert_not_called()
                     assert executor.get_run_processes_keys() == ["job-1"]
         finally:
-            join_thread(state.monitor)
+            join_thread(run.monitor)
     resources.free_resources.assert_called_once()
     assert executor.get_run_processes_keys() == []
 
@@ -4197,7 +4070,7 @@ def test_pending_cleanup_returns_to_heartbeat_while_backend_is_blocked(tmp_path,
         heartbeat_returned.set()
 
     with patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher):
-        state = None
+        run = None
         try:
             with ThreadGroup(release_cancel, adapter.exited) as threads:
                 with pytest.raises(JobCleanupPending):
@@ -4211,7 +4084,7 @@ def test_pending_cleanup_returns_to_heartbeat_while_backend_is_blocked(tmp_path,
                         resources,
                         ctx,
                     )
-                state = executor.run_processes["job-1"][_RUN_STATE_KEY]
+                run = run_record(executor, "job-1")
                 # The first start bound expired using the gated test wait. Any
                 # later wait would exceed the heartbeat's independent watchdog.
                 executor.job_launch_cleanup_timeout = 30
@@ -4222,6 +4095,6 @@ def test_pending_cleanup_returns_to_heartbeat_while_backend_is_blocked(tmp_path,
                 assert executor.get_run_processes_keys() == ["job-1"]
                 resources.free_resources.assert_not_called()
         finally:
-            if state is not None:
-                join_thread(state.monitor)
+            if run is not None:
+                join_thread(run.monitor)
     resources.free_resources.assert_called_once()

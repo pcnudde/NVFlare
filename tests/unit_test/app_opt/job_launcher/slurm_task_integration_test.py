@@ -42,8 +42,7 @@ from nvflare.app_opt.job_launcher.slurm.task_service import ENV_TASK_OWNER, ENV_
 from nvflare.private.fed.client.task_runtime import _TaskExecutionState, shutdown_task_execution
 from nvflare.tool.deploy.deploy_common import SLURM_CLIENT_LAUNCHER
 from nvflare.utils.job_launcher_utils import get_resource_manager_spec, normalize_cj_resource_spec
-from tests.slurm_test_utils import _backend
-from tests.unit_test.app_opt.job_launcher.slurm_launcher_test import _fl_ctx
+from tests.slurm_test_utils import _backend, _fl_ctx
 
 
 def _site(root):
