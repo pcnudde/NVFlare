@@ -220,6 +220,19 @@ removed with its module ``nvflare.private.fed.server.server_state``
 - ``ServerStateCheck`` and the ``get_state_check`` method of the ``get_task``
   and ``submit_update`` command processors are removed.
 - ``HotState`` is no longer a registered FOBS type. No message carried it.
+- ``DEFAULT_SERVICE_SESSION_ID`` moves from the removed module to
+  ``nvflare.private.fed.server.fed_server``.
+
+``nvflare.app_common.job_launcher.process_launcher`` loses
+``JOB_RETURN_CODE_MAPPING``. Map the exit status of a job process with
+``nvflare.apis.job_launcher_spec.normalize_exit_code``, which also keeps the
+exit codes 101 to 104 (see :ref:`job_lifecycle_behavior_changes`).
+
+The controller no longer sets the task props ``___done`` (during
+``broadcast_and_wait``, ``send_and_wait`` and ``relay_and_wait``),
+``__sent_target_count`` and ``__pending_client`` (any-order relay) and
+``__pending_client_task`` (sequential relay, always ``None``). They were
+internal bookkeeping.
 
 Internal APIs under ``nvflare.private`` that subclasses or custom components
 could reach:
@@ -256,7 +269,8 @@ could reach:
   jobs that are running; call it instead of reading the attribute.
 - ``ClientExecutor.abort_task``, ``ClientEngineInternalSpec.abort_task`` and
   ``AdminCommands.register_command`` are removed. A subclass that still defines
-  ``abort_task`` keeps working; nothing calls it.
+  ``abort_task`` keeps working; nothing calls it. ``JobExecutor`` also loses
+  ``_get_job_launcher``, which nothing called.
 - ``nvflare.private.defs`` loses ``TrainingTopic.START``, ``ABORT_TASK``,
   ``SET_JOB_ID`` and ``ALLOCATE_RESOURCE``, ``RequestHeader.CONTROL_COMMAND``,
   ``ControlCommandTopic`` and ``ControlCommandName``.
@@ -276,8 +290,403 @@ could reach:
   ``platform`` and ``abort_signal``, and ``FederatedServer`` loses
   ``contributed_clients``, ``round_started``, ``builder``, ``processors`` and
   ``snapshot_location``. Each was assigned once and never read.
+- ``BaseServer`` loses the attribute ``executor``. It was always ``None``, and
+  ``BaseServer.fl_shutdown`` no longer shuts it down.
+- The ``BaseServer.shutdown`` flag is replaced by the event
+  ``BaseServer._stop_event``. Code that set the flag to stop the server calls
+  ``fl_shutdown()`` or ``FederatedServer.close()``.
+- ``BaseServer.logout_client`` no longer notifies the admin server or calls
+  ``notify_dead_client`` for a token that has no session. It returns ``None``
+  for such a token.
 - ``nvflare.private.fed.server.message_send.send_requests`` loses its ``job_id``
   argument.
+- ``ServerRunner.__init__`` takes a fourth, required argument ``end_cause``: a
+  ``ProcessEndCause`` (``nvflare.private.fed.utils.end_cause``) in which the
+  runner records how its run ended. ``FederatedServer`` has one in its
+  ``end_cause`` attribute. ``ServerRunner.run`` no longer raises for a run that
+  failed, and the ``fl_ctx`` argument of ``ServerRunner.abort`` is optional.
+- ``CPTaskService`` (``nvflare.private.fed.task_worker.task_service``, new
+  in 2.10) no longer has the class attribute ``closed_unknown_cancel_ok``
+  of pre-release versions. Every task service settles a cancel of an unknown
+  attempt of a job whose task admission is closed.
+
+.. _job_lifecycle_behavior_changes:
+
+Job lifecycle behavior changes
+------------------------------
+
+NVFlare 2.10 changes how the server stores and schedules jobs, how a workflow
+hands out and ends its tasks, and how job processes and task workers are
+started and stopped. The entries below are grouped by who is affected. Each
+one says what changed and, where something has to be done, what to do.
+
+Task workers, with the ``task_execution`` site settings and the task
+launchers, the restart of a failed client job, and the ``job.delete`` and
+task audit records are new in 2.10. An entry about one of them that says
+what was before compares with pre-release 2.10 versions; it matters only to
+sites and custom code that ran one.
+
+Operators and site configuration
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Jobs that are still queued (``SUBMITTED``) when the server is upgraded keep
+  the meta they were stored with; this includes clones made by the earlier
+  version. The 2.10 server does not validate them again. To have such a job
+  validated by 2.10, delete it and submit it again.
+- A job id is a UUID that the server generates. A queued job in the job store
+  whose id is not such a UUID, or whose stored ``job_id`` differs from the id
+  it is stored under, is never scheduled. It ends
+  ``FINISHED:CAN_NOT_SCHEDULE`` at the next scheduling scan, with
+  ``invalid job id`` in its ``schedule_history``. The server and the client
+  sites also refuse to deploy a job with such an id. Submit the job again.
+- A queued job whose stored ``schedule_count``, ``last_schedule_time`` or
+  ``schedule_history`` is not valid ends ``FINISHED:CAN_NOT_SCHEDULE`` in the
+  next scheduling pass, with ``invalid job metadata`` in its
+  ``schedule_history``. Submit the job again.
+- ``list_jobs``, ``get_study_resources``, ``remove_study`` and the job
+  scheduling skip a stored job that was deleted after the listing, whose meta
+  cannot be read, or whose store entry name is not a valid job name. Before,
+  such a job ended the whole call with an error. The server log has one
+  warning for each skipped job. Check it when a job is missing from a
+  listing.
+- A server run that fails outside a workflow, for example while it starts,
+  or in which workflow code raises ``SystemExit`` or ``KeyboardInterrupt``,
+  ends ``FINISHED:EXECUTION_EXCEPTION`` (was ``FINISHED:COMPLETED``, or the
+  job did not end). The simulator returns 2 for such a run.
+- A job in which the task monitor of a workflow fails ends
+  ``FINISHED:EXECUTION_EXCEPTION`` (was: the job did not end).
+- The server ends a job when a task data filter at a client raises
+  ``UnsafeJobError`` (was: that client ended its own run and sent no result).
+- On sites that run client jobs as processes or Docker containers, the site
+  reports the exit code of a client job (101 to 104) to the server as it is.
+  Before, a site that read one of these codes from the exit status of the
+  process handled it like exit code 1: the server was told 104 when the
+  client job had not checked in yet and 101 otherwise. The server acts on
+  the reported code as before, so the final status of such a job can differ.
+  A client job that exits with the unsafe component code (102) or the
+  configuration error code (103) is not started again by the client job
+  restart, which is new in 2.10.
+- The client setting ``heart_beat_interval`` is used as given, with a minimum
+  of 1 second. Before, the client waited ``2 * int(interval / 2)`` seconds:
+  3 acted as 2, and a value below 2 sent heartbeats without a pause. A client
+  shutdown ends the wait at once, also the 5 second wait after a failed
+  heartbeat. The ``BEFORE_CLIENT_HEARTBEAT`` and ``AFTER_CLIENT_HEARTBEAT``
+  events follow the same interval. Check sites that set an odd value or a
+  value below 2.
+- A client sends its ``site_config`` with every heartbeat, not only when it
+  registers. The server reads it only when a heartbeat re-activates a client
+  that it has no session for, for example after a server restart, so that
+  client keeps its ``site_config``. See :ref:`site_config`.
+- The server rejects a heartbeat whose token is registered to another client
+  name: the reply is a communication error and no session is refreshed. A
+  heartbeat with a token that a newer registration of the same client
+  replaced no longer updates the client list of the admin server. Both
+  replies still name the jobs that the client must stop, and the client
+  stops them, as before.
+- The server looks for clients whose heartbeat timed out every 5 seconds, for
+  the first time 5 seconds after it starts (was: right after the start).
+- ``task_execution.poll_interval`` in the ``local/resources.json`` of a site
+  defaults to 0.5 seconds (was 0.05). With the default, the abort signal, the
+  worker status, a Slurm completion record and an overrun of
+  ``result_wait_timeout`` or ``finalization_timeout`` are noticed up to 0.5
+  seconds later than before, and a Kubernetes task settles about 1 second
+  later. A value that the site sets is used as given: set ``poll_interval``
+  to get a shorter delay.
+- A client that owns Kubernetes task worker Pods answers the admin
+  ``shutdown`` and ``restart`` commands only after it asked for the deletion
+  of the Pods and waited for them, for up to the ``cleanup_timeout`` of the
+  task launcher (60 seconds by default; was: at once). A Slurm task site
+  waits for the ``task_shutdown_timeout`` of ``ClientSlurmJobLauncher`` when
+  its client jobs run in Slurm, for ``task_execution.finalization_timeout``
+  when they run as processes or Docker containers, and for the larger of
+  the two when it ran both. The admin command can time out before the
+  client answers.
+- A client job no longer removes the ``shutdown.fl`` and ``restart.fl`` files
+  from the workspace of its site when it starts. A stop or restart that is
+  requested through these files right before a job starts is no longer lost.
+
+Job submission, admin commands, FLARE API and CLI
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Server-owned job meta keys are no longer accepted from submitted jobs. The
+  server removes them from the ``meta.json`` of a submitted job and logs
+  their names. The keys are ``job_id``, ``status``, ``study``,
+  ``submitter_name``, ``submitter_org``, ``submitter_role``, ``submit_time``,
+  ``submit_time_iso``, ``submit_token``, ``start_time``, ``duration``,
+  ``data_storage_format``, ``content_location``, ``result_location``,
+  ``approvals``, ``job_deploy_detail``, ``job_clients``, ``schedule_count``,
+  ``last_schedule_time``, ``schedule_history``, ``cloned_from`` and
+  ``job_outputs_stored``, and any other ``JobMetaKey`` member that is not in
+  ``nvflare.apis.job_def.SUBMITTED_JOB_META_KEYS``. Leave them out of
+  ``meta.json``. A job definition can set ``name``, ``deploy_map``,
+  ``min_clients``, ``mandatory_clients``, ``resource_spec``,
+  ``cj_resource_spec``, ``launcher_spec``, ``scope``, ``custom_props``,
+  ``stats_pool_config`` and ``edge_method``. Keys that are not ``JobMetaKey``
+  members belong to the application and are kept as submitted.
+- The server generates the id of every submitted job; a ``job_id`` in
+  ``meta.json`` is not used. ``min_clients`` is stored as an integer.
+- ``clone_job`` handles a clone as a new submission of the stored job
+  definition by the cloning user. The server validates the definition again
+  and builds the meta of the clone from it, so the clone has the keys of a
+  submitted job, among them ``scope``, ``launcher_spec``,
+  ``stats_pool_config``, ``edge_method`` and application keys, and the
+  ``custom_props`` of the cloning session. It no longer copies
+  ``content_location``, ``result_location`` and ``approvals`` from its
+  source. A clone can now be refused: with meta status ``invalid_job_def``
+  when the validation, the study enrollment check or a ``SUBMIT_JOB`` handler
+  rejects it, and with ``internal_error`` when the stored definition cannot
+  be read. For a rejected definition ``Session.clone_job`` raises
+  ``InvalidJobDefinition`` and ``nvflare job clone`` reports ``JOB_INVALID``
+  with exit code 1.
+- ``clone_job`` fires ``EventType.SUBMIT_JOB``, as ``submit_job`` does. A
+  component that handles the event, for example to block or to count
+  submitted jobs, now also sees clones.
+- ``delete_job`` decides on the status that the job has when it is deleted,
+  not on the status it had when the command was authorized. A job that became
+  ``DISPATCHED`` or ``RUNNING`` in between is kept, with the reply
+  ``job_running``. A job that was deleted in between is answered
+  ``no such job`` with meta status ``invalid_job_id`` (was
+  ``internal_error``) and the audit record ``job.delete.rejected`` with
+  reason ``missing_job`` (was ``job.delete.error`` with reason
+  ``deletion_failed``).
+- ``Session.abort_job`` returns a dict instead of the server message. Its
+  keys are ``job_id``, ``result`` (a value of
+  ``nvflare.fuel.hci.proto.AbortJobResult``), ``job_status``, ``verdict`` and
+  ``message``. ``message`` is the string that was returned before; read it
+  where the return value was used as text. ``result``, ``job_status`` and
+  ``verdict`` are ``None`` when the server reply does not carry them. A reply
+  without a meta status counts as success, as for the other commands (was
+  ``InternalError``).
+- The admin reply meta status ``job_finishing``
+  (``MetaStatusValue.JOB_FINISHING``) is a success status like ``ok``: the
+  job is already ending and the command did not change its outcome.
+  ``Session`` does not raise for it. ``nvflare.fuel.hci.proto`` also gains
+  ``MetaKey.ABORT_RESULT``, ``MetaKey.JOB_STATUS``, ``MetaKey.JOB_VERDICT``
+  and ``AbortJobResult`` for the ``abort_job`` reply. An admin client that
+  checks the meta status itself must treat ``job_finishing`` as success.
+- ``SessionManager.abort_job``, and with it ``Run.abort()`` of a recipe in the
+  POC and production environments, prints only the message of the server. It
+  no longer announces every abort as successful.
+
+Workflows and controllers
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- A client that asks for a task while it holds an assignment that it has not
+  answered gets that assignment again. It is not offered a later task until
+  it answers or the earlier task ends (was: a later task could replace the
+  unanswered assignment). ``before_task_sent_cb`` and ``after_task_sent_cb``
+  run again for the assignment that is sent again, not for a new assignment
+  of the later task.
+- A task keeps its first completion status. ``cancel_task`` and
+  ``cancel_all_tasks`` do not change a status that is set. An exception that
+  ``before_task_sent_cb``, ``after_task_sent_cb`` or ``result_received_cb``
+  raises for a task that already has a completion status, for example
+  because the callback cancelled its own task, is logged only: the status
+  stays and ``task.exception`` is not set (was: ``ERROR`` with the
+  exception). An exception from ``task_done_cb`` still ends the task with
+  ``ERROR``.
+- ``broadcast_and_wait``, ``send_and_wait`` and ``relay_and_wait`` return
+  after ``task_done_cb`` has returned (was: as soon as the task had a
+  completion status, also while the callback was still running). An abort
+  signal still ends the wait at once. ``Task.task_done_cb`` is no longer
+  replaced by a wrapper during the call. Do not call one of these methods
+  from a task callback: only an abort can end that wait.
+- ``broadcast_and_wait``, ``send_and_wait`` and ``relay_and_wait`` that are
+  called after the workflow was finalized (``finalize_run``) return at once,
+  and the task has no completion status (was: they waited for the abort
+  signal). Check ``task.completion_status`` for ``None``.
+- An any-order relay (``SendOrder.ANY``) ends ``OK`` when it has one result
+  for each occurrence of a target in its target list. Before, a target whose
+  result arrived after ``task_result_timeout`` had to take and answer a
+  second assignment.
+- A task ends ``CLIENT_DEAD`` when every client that it is waiting for is
+  lost. The task manager names these clients in the new method
+  ``TaskManager.get_blocking_clients(task)``; the default is the targets
+  that have not returned a result. A ``send`` or relay that waits for the
+  result of a lost client ends ``CLIENT_DEAD`` unless another target can
+  take the task over (was: it kept standing while any target without a
+  result was alive). A ``send`` or sequential relay whose remaining eligible
+  targets are all lost ends ``CLIENT_DEAD``, also while a target that can no
+  longer get the task is alive; with ``task_assignment_timeout`` this comes
+  before the ``TIMEOUT`` of the relay (was: ``TIMEOUT``, or no end).
+  ``broadcast_forever`` no longer ends when one target that never answered
+  is lost; it ends ``CLIENT_DEAD`` when all its targets are lost.
+- A task that the task monitor of a workflow cannot evaluate ends ``ERROR``.
+  The first such failure is a system panic: ``FATAL_SYSTEM_ERROR`` is fired
+  and the job ends ``FINISHED:EXECUTION_EXCEPTION``. The monitor keeps
+  running and keeps retiring tasks, also after a deployment policy
+  violation, where it used to stop. ``check_tasks()`` handles all tasks
+  before it raises the first failure. ``finalize_run`` stops the monitor and
+  waits for it for up to 5 seconds, also when its cleanup raises, and can be
+  called more than once.
+- ``ABOUT_TO_END_RUN`` and ``END_RUN`` are also fired in the server job when
+  the run fails after ``START_RUN`` was fired, for example while the run
+  starts (was: components saw ``START_RUN`` and nothing else).
+- A server run that is stopped before it starts fires no ``START_RUN``,
+  ``ABOUT_TO_END_RUN`` or ``END_RUN``. The clients are still told to end the
+  run.
+- After a system panic in a ``START_RUN`` handler of the server job no
+  workflow is started, so ``START_WORKFLOW`` and ``END_WORKFLOW`` are not
+  fired.
+- For a server run that failed, the sticky ``FLContextKey.FATAL_SYSTEM_ERROR``
+  is set before ``ABOUT_TO_END_RUN`` and ``END_RUN`` are fired, also when the
+  run failed outside a workflow.
+- The communicator of a workflow is finalized (``finalize_run``) also when
+  ``stop_controller`` of the workflow raises.
+- ``ReliableMessage.shutdown()`` can be called before
+  ``ReliableMessage.enable()`` (was ``AttributeError``).
+- ``nvflare.apis.signal.Signal`` gains ``wait(timeout=None)``. It blocks
+  until the signal or one of its parents is triggered, or until the timeout
+  expires, and returns whether the signal is triggered. Use it on a plain
+  ``Signal`` only: a subclass that derives ``triggered`` from other state is
+  checked again only when some signal is triggered or the timeout expires.
+
+Executors, filters and widgets
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- An ``UnsafeJobError`` from a task data filter no longer makes the client
+  job end its own run. The client job submits an ``UNSAFE_JOB`` result for
+  the task, as it does for an executor and for a task result filter, and the
+  server ends the job.
+- A task result that the client job cannot send, for example because it
+  cannot be serialized, is replaced by an ``EXECUTION_EXCEPTION`` result for
+  that task, and the client job goes on (was: the client job ended and the
+  server got no result). ``FLContextKey.TASK_RESULT`` then holds the
+  replacement, and the task audit log has ``task.publication.error`` for the
+  original result and a second ``task.result.prepared``.
+- A stop that arrives while a client job syncs with the server job ends the
+  client job without run events (``START_RUN`` and ``END_RUN`` are not
+  fired) and without the "cannot sync" error. Before, the sync ran to its
+  end and the run events were fired. The sync sends its first request at
+  once (was: after 0.5 seconds), and an idle client job stops as soon as it
+  is told to (was: after the task fetch interval).
+- In the simulator, a client whose run was not started ends without a task
+  fetch and without ``ABOUT_TO_END_RUN`` and ``END_RUN``.
+- A job process answers a federation event with ``SERVICE_UNAVAILABLE`` once
+  its run abort signal is set, and after it handled ``END_RUN``. A client job
+  also sets the signal at a normal end of its run. The events that are still
+  queued are dropped, and the end of the run does not wait for them. Before,
+  such an event was answered OK and never fired, and the end of the run
+  could wait for the queue for up to ``end_run_readiness_timeout`` (5
+  seconds).
+- The client parent process fires the federation events that it receives to
+  its components (was: they were answered OK and never fired).
+
+Job launchers, job handles and task launchers
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- ``JobHandleSpec.poll()`` now documents its return values:
+  ``JobReturnCode.UNKNOWN`` while the run has not ended, then ``SUCCESS``,
+  ``ABORTED``, one of the ``ProcessExitCode`` values 101 to 104
+  (``EXCEPTION``, ``UNSAFE_COMPONENT``, ``CONFIG_ERROR``,
+  ``INFRASTRUCTURE_ERROR``), or ``EXECUTION_ERROR`` for any other end. A
+  handle that reads a raw exit status maps it with the new
+  ``nvflare.apis.job_launcher_spec.normalize_exit_code()``, which keeps the
+  codes in ``PASS_THROUGH_CODES`` (0, 1, 9 and 101 to 104).
+  ``JobLauncherSpec.launch_job()`` now documents that a launcher that blocks
+  gives its handle to ``publish_job_handle()`` before it blocks, and that
+  the returned handle can already be terminal. Check a custom launcher and
+  its handle against both.
+- ``ProcessHandle`` and ``DockerJobHandle`` return the exit codes 101 to 104
+  of a job process as they are (was ``JobReturnCode.EXECUTION_ERROR``, 1).
+  Code that compares their ``poll()`` value with 1 must handle these codes
+  too.
+- ``ProcessJobLauncher`` starts a client job with the environment that the
+  client had when it accepted the job, not with its environment at launch
+  time. A custom launcher that copies ``os.environ`` for the job process
+  should copy ``get_job_parent_environment(fl_ctx)``
+  (``nvflare.private.fed.client.task_runtime``) instead, without changing
+  the returned mapping.
+- ``nvflare.apis.task_launcher_spec`` gains ``TaskLaunchRejected``.
+  ``TaskLauncherSpec.launch_task`` raises it when the launch was refused and
+  no execution was acquired; there is no handle and nothing to cancel. The
+  attempt is settled as never started, the task fails with the reason of the
+  refusal and the next task can run. Any other exception still leaves the
+  outcome unknown. A custom task launcher should raise ``TaskLaunchRejected``
+  for a refusal that it is sure of.
+- A Kubernetes task worker Pod create that is answered with 413, 415 or 429
+  is a rejected launch (was: an unknown outcome).
+- A launcher that gives a client job a task owner in the client parent must
+  create the owner with ``add_task_job()``
+  (``nvflare.private.fed.client.task_runtime``), as ``ClientK8sJobLauncher``
+  and ``ClientSlurmJobLauncher`` do. The owner is then released when the
+  client shuts down (``SYSTEM_END``), which now also holds for Kubernetes.
+  ``add_task_job()`` raises ``RuntimeError`` once that shutdown has begun.
+  ``ClientSlurmJobLauncher`` no longer has the ``_task_service`` attribute and
+  no longer shuts its task service down itself.
+
+Engines, job stores and schedulers
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- ``JobDefManagerSpec`` (``nvflare.apis.job_def_manager_spec``) gains the
+  abstract method
+  ``transition_status(jid, expected, new, fl_ctx, extra_meta=None)``. It
+  stores the status ``new`` only when the stored status is one of
+  ``expected``, as one step for all writers of the job meta, and returns
+  whether it did. A custom job definition manager must implement it.
+- ``update_meta``, ``refresh_meta`` and ``delete`` of ``JobDefManagerSpec``
+  return ``bool``. They return ``False``, instead of raising, for a job that
+  is confirmed missing or is being deleted. ``delete`` gains the argument
+  ``unless_status``: a job whose stored status is one of these is kept and
+  ``False`` is returned. A custom manager must accept the argument and
+  return these values.
+- The meta keys ``job_id``, ``status``, ``start_time`` and ``duration`` are
+  written only when a job is created or cloned and together with a status
+  change. ``update_meta`` raises ``ValueError`` for a meta that has one of
+  them, and ``refresh_meta`` skips them. Change the status of a job with
+  ``transition_status``.
+- ``create`` and ``clone`` of ``JobDefManagerSpec``: a job id in the given
+  meta must be a valid job id (``nvflare.apis.job_def.is_valid_job_id``: a
+  UUID version 4 in lower case), otherwise ``ValueError`` is raised. Without
+  one the manager generates the id.
+- A custom job scheduler that sets a job status with
+  ``job_manager.set_status`` should use ``transition_status`` with the
+  expected status ``SUBMITTED``, as ``DefaultJobScheduler`` now does. A job
+  that is aborted or deleted during a scheduling pass then keeps its status.
+- ``SimpleJobDefManager.set_approval`` and ``set_results_uri`` return
+  ``None`` for a job that does not exist (was ``AttributeError`` and
+  ``StorageException``).
+- ``get_all_jobs``, ``get_jobs_by_status``, ``get_jobs_waiting_for_review``
+  and ``get_jobs_to_schedule`` of ``SimpleJobDefManager`` skip a stored job
+  that they cannot read instead of raising, and ``get_jobs_to_schedule``
+  returns only jobs that are stored under a valid job id.
+- ``nvflare.apis.job_def`` gains ``SUBMITTED_JOB_META_KEYS``, the
+  ``JobMetaKey`` members that a submitted job definition can set, and
+  ``sanitize_submitted_job_meta(meta)``, which removes the other members
+  from a meta.
+
+Messages between FLARE processes
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+All processes of a federation run the same 2.10 version, so these changes
+need no action in an upgrade. They matter for tools and tests that send or
+read these messages.
+
+- Client to server, ``heart_beat``: the payload of every heartbeat carries
+  the ``site_config`` of the client. A heartbeat whose token is registered
+  to another client name is answered with a communication error. The client
+  reads the ``abort_jobs`` header of a reply before its return code.
+- Client to server, ``report_job_failure``: the ``code`` from a process or
+  Docker site is the exit code of the client job when that is 101 to 104.
+- Client job to server job, ``get_task``: a request that reaches a server
+  job before its runner exists is answered with the ``__try_again__`` task
+  and a wait of 1 second (was: an error reply).
+- Client job to server job, ``submit_update``: a client job submits an
+  ``UNSAFE_JOB`` result when a task data filter raises ``UnsafeJobError``,
+  and an ``EXECUTION_EXCEPTION`` result with the task identity headers of
+  the result that it replaces when the result of a task cannot be sent.
+- Client job to its parent runner, ``__sync_runner__``: the first request is
+  sent at once, and an OK reply that arrives when the sync time is used up
+  is accepted.
+- Federation events between job processes: an event that arrives after the
+  run was aborted, or after ``END_RUN`` was handled, is answered
+  ``SERVICE_UNAVAILABLE``.
+- Task control between a client job and its client parent: a refused request
+  is answered with the body ``{"rejected": true, "reason": ...}``, also when
+  the request is not authenticated. A reply without that body still leaves
+  the outcome unknown. A cancel of an unknown attempt of a job whose task
+  admission is closed is answered as settled by every backend (was: an error
+  for Kubernetes).
 
 Upgrading from 2.7.2 to 2.8.0
 =============================
