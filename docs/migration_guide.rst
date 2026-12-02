@@ -134,6 +134,17 @@ Constants removed from ``nvflare.apis.fl_constant``:
 ``RunStatus`` (``nvflare.apis.job_def``) loses ``APPROVED``. No FLARE code
 set or read this status.
 
+``JobProcessArgs`` (``nvflare.apis.job_launcher_spec``) loses ``SERVICE_HOST``
+and ``SERVICE_PORT``, and the server job entry point
+``nvflare.private.fed.app.server.runner_process`` no longer accepts ``--host``
+and ``--port``. The server job never used the two values. The job launchers
+that ship with FLARE (process, Docker, Kubernetes and Slurm) need no change. A
+custom job launcher that builds the server job command from its own list of
+``JobProcessArgs`` names must drop the two names and must not pass ``--host``
+or ``--port`` to the server job. A launcher that uses ``get_server_job_args()``
+or ``generate_server_command()`` from ``nvflare.utils.job_launcher_utils`` is
+not affected.
+
 The server code that restored and paused running jobs for a server
 switch-over had no caller left and is removed:
 

@@ -42,49 +42,29 @@ from nvflare.private.admin_defs import Message, MsgHeader
 from nvflare.private.admin_defs import ReturnCode as AdminReturnCode
 from nvflare.private.aux_runner import AuxMsgTarget
 from nvflare.private.defs import CellChannel
+from nvflare.private.fed.app.server.runner_process import parse_arguments as parse_server_job_arguments
 from nvflare.private.fed.server.job_runner import JobRunner
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.server.server_engine import ServerEngine
+from nvflare.utils.job_launcher_utils import generate_server_command, get_credential_env
 
 
-@pytest.mark.parametrize(
-    ("stored_byoc", "deployed_byoc", "expected_byoc"),
-    [(None, True, True), (True, False, False)],
-)
-@pytest.mark.parametrize("restored_attempt", [False, True])
-@pytest.mark.parametrize("launch_failure", [None, "error", "stale-error", "no-handle"])
-def test_start_runner_process_uses_deployed_byoc_decision(
-    tmp_path, stored_byoc, deployed_byoc, expected_byoc, restored_attempt, launch_failure
-):
-    job_id = "job-1"
+def _make_server_job_launch(tmp_path, job_meta=None, deployed_job_meta=None, options=()):
+    """Builds the engine, job and context that ``ServerEngine._start_runner_process`` launches a server job from."""
+    job = SimpleNamespace(job_id="job-1", meta=job_meta or {})
     tmp_path.joinpath("startup").mkdir()
     tmp_path.joinpath("local").mkdir()
     workspace = Workspace(str(tmp_path), site_name=SiteType.SERVER)
-    run_dir = workspace.get_run_dir(job_id)
-    Path(run_dir).mkdir(parents=True)
-    with open(workspace.get_job_meta_path(job_id), "w") as f:
-        json.dump({AppValidationKey.BYOC: deployed_byoc}, f)
+    Path(workspace.get_run_dir(job.job_id)).mkdir(parents=True)
+    with open(workspace.get_job_meta_path(job.job_id), "w") as f:
+        json.dump(deployed_job_meta or {}, f)
 
-    job_meta = {"launcher_spec": {"default": {"docker": {"entrypoint": "/bin/sh"}}}}
-    if stored_byoc is not None:
-        job_meta[AppValidationKey.BYOC] = stored_byoc
-    job = SimpleNamespace(job_id=job_id, meta=job_meta)
-
-    original_options = [
-        "resource_launch_generation=stale",
-        "data_dir=/data/train set#1",
-        "label=Alice's model",
-        r"path=C:\data",
-    ]
-    args = SimpleNamespace(set=list(original_options), workspace=str(tmp_path))
+    args = SimpleNamespace(set=list(options), workspace=str(tmp_path))
     cell = MagicMock()
     cell.get_internal_listener_url.return_value = "tcp://server:8002"
     cell.get_root_url_for_child.return_value = "tcp://server:8003"
     cell.get_internal_listener_params.return_value = {}
-    site = SimpleNamespace(
-        cell=cell,
-        server_state=SimpleNamespace(host="localhost", service_port=8002, ssid="ssid"),
-    )
+    site = SimpleNamespace(cell=cell, server_state=SimpleNamespace(ssid="ssid"))
     context_manager = FLContextManager(private_stickers={FLContextKey.ARGS: args})
     fl_ctx = context_manager.new_context()
     fl_ctx.set_prop(FLContextKey.WORKSPACE_OBJECT, workspace, private=True, sticky=False)
@@ -104,6 +84,36 @@ def test_start_runner_process_uses_deployed_byoc_decision(
     engine.lock = threading.Lock()
     engine.run_processes = {}
     engine.logger = MagicMock()
+    return SimpleNamespace(engine=engine, job=job, args=args, context_manager=context_manager, fl_ctx=fl_ctx)
+
+
+@pytest.mark.parametrize(
+    ("stored_byoc", "deployed_byoc", "expected_byoc"),
+    [(None, True, True), (True, False, False)],
+)
+@pytest.mark.parametrize("restored_attempt", [False, True])
+@pytest.mark.parametrize("launch_failure", [None, "error", "stale-error", "no-handle"])
+def test_start_runner_process_uses_deployed_byoc_decision(
+    tmp_path, stored_byoc, deployed_byoc, expected_byoc, restored_attempt, launch_failure
+):
+    job_meta = {"launcher_spec": {"default": {"docker": {"entrypoint": "/bin/sh"}}}}
+    if stored_byoc is not None:
+        job_meta[AppValidationKey.BYOC] = stored_byoc
+    original_options = [
+        "resource_launch_generation=stale",
+        "data_dir=/data/train set#1",
+        "label=Alice's model",
+        r"path=C:\data",
+    ]
+    launch = _make_server_job_launch(tmp_path, job_meta, {AppValidationKey.BYOC: deployed_byoc}, original_options)
+    engine, job, args, context_manager, fl_ctx = (
+        launch.engine,
+        launch.job,
+        launch.args,
+        launch.context_manager,
+        launch.fl_ctx,
+    )
+    job_id = job.job_id
 
     launcher = MagicMock()
     launcher.launch_job.return_value = MagicMock()
@@ -160,6 +170,31 @@ def test_start_runner_process_uses_deployed_byoc_decision(
     assert bound_job == job_id
     assert f"resource_launch_generation={generation}" in options
     assert "resource_launch_generation=stale" not in options
+
+
+def test_server_job_args_have_no_service_host_or_port(tmp_path, monkeypatch):
+    launch = _make_server_job_launch(tmp_path)
+
+    with (
+        patch("nvflare.private.fed.server.server_engine.get_job_launcher", return_value=MagicMock()),
+        patch("nvflare.private.fed.server.server_engine.threading.Thread"),
+    ):
+        launch.engine._start_runner_process(launch.job, {}, None, launch.fl_ctx)
+
+    job_args = launch.fl_ctx.get_prop(FLContextKey.JOB_PROCESS_ARGS)
+    assert "service_host" not in job_args
+    assert "service_port" not in job_args
+    assert job_args[JobProcessArgs.SSID] == ("--ssid", "ssid")
+    command = shlex.split(generate_server_command(launch.fl_ctx))
+    assert "--host" not in command
+    assert "--port" not in command
+
+    _interpreter, _module_option, *module_argv = command
+    for env_name, value in get_credential_env(job_args).items():
+        monkeypatch.setenv(env_name, value)
+    monkeypatch.setattr("sys.argv", module_argv)
+    parsed = parse_server_job_arguments()
+    assert (parsed.job_id, parsed.ssid, parsed.token_signature) == ("job-1", "ssid", "signature")
 
 
 def test_start_runner_process_requires_deployed_job_metadata(tmp_path):

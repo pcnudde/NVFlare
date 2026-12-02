@@ -131,7 +131,7 @@ def main(args):
                 ssid=args.ssid,
             )
 
-            server.server_state = HotState(host=args.host, port=args.port, ssid=args.ssid)
+            server.server_state = HotState(ssid=args.ssid)
 
             snapshot = None
             if args.snapshot:
@@ -213,8 +213,6 @@ def parse_arguments():
         "--token_signature", "-ts", type=str, help="auth token signature", default=ts, required=ts is None
     )
     parser.add_argument("--root_url", "-u", type=str, help="root_url", required=True)
-    parser.add_argument("--host", "-host", type=str, help="server host", required=True)
-    parser.add_argument("--port", "-port", type=str, help="service port", required=True)
     parser.add_argument("--ssid", "-id", type=str, help="SSID", default=ssid, required=ssid is None)
     parser.add_argument("--parent_url", "-p", type=str, help="parent_url", required=True)
     parser.add_argument(

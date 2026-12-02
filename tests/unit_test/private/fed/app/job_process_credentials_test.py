@@ -35,8 +35,7 @@ _CJ_ARGV = [
 _SJ_ARGV = [
     "runner_process.py", "--workspace", "/ws", "--fed_server", "fed_server.json",
     "--app_root", "/ws/job-1/app_server", "--job_id", "job-1", "--root_url", "grpc://server:8002",
-    "--host", "server", "--port", "8003", "--parent_url", "stcp://nvflare-server:8004",
-    "--parent_conn_sec", "mtls",
+    "--parent_url", "stcp://nvflare-server:8004", "--parent_conn_sec", "mtls",
 ]
 # fmt: on
 

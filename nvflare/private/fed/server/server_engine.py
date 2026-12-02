@@ -335,8 +335,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             JobProcessArgs.TOKEN_SIGNATURE: ("-ts", signature),
             JobProcessArgs.PARENT_URL: ("-p", str(cell.get_internal_listener_url())),
             JobProcessArgs.ROOT_URL: ("-u", str(cell.get_root_url_for_child())),
-            JobProcessArgs.SERVICE_HOST: ("--host", str(server_state.host)),
-            JobProcessArgs.SERVICE_PORT: ("--port", str(server_state.service_port)),
             JobProcessArgs.SSID: ("--ssid", str(server_state.ssid)),
             JobProcessArgs.OPTIONS: ("--set", command_options),
         }

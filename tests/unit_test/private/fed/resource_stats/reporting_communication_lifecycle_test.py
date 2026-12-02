@@ -95,8 +95,6 @@ def test_job_samples_actual_cell_before_existing_archive(module, callbacks_drain
         app_root=str(tmp_path),
         root_url="root",
         parent_url="parent",
-        host="localhost",
-        port="8002",
     )
     workspace = MagicMock()
     workspace.get_file_path_in_root.side_effect = lambda name: str(tmp_path / name)

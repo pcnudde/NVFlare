@@ -111,8 +111,6 @@ def get_server_job_args(include_exe_module=True, include_set_options=True):
             JobProcessArgs.PARENT_URL,
             JobProcessArgs.PARENT_CONN_SEC,
             JobProcessArgs.ROOT_URL,
-            JobProcessArgs.SERVICE_HOST,
-            JobProcessArgs.SERVICE_PORT,
         ]
     )
 

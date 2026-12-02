@@ -1323,10 +1323,6 @@ class FederatedServer(BaseServer):
     def deploy(self, args, grpc_args=None, secure_train=False, enable_admin_listener=True):
         super().deploy(args, grpc_args, secure_train, enable_admin_listener=enable_admin_listener)
 
-        target = grpc_args["service"].get("target", "0.0.0.0:6007")
-        with self.lock:
-            self.server_state = HotState(host=target.split(":")[0], port=target.split(":")[1])
-
         self.engine.initialize_comm(self.cell)
         self._register_cellnet_cbs()
 
