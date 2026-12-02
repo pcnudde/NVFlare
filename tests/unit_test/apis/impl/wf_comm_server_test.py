@@ -27,8 +27,7 @@ from nvflare.apis.fl_constant import FLContextKey, ReservedKey, ReturnCode, Task
 from nvflare.apis.fl_context import FLContextManager
 from nvflare.apis.impl import wf_comm_server as subject
 from nvflare.apis.impl.task_manager import TaskCheckStatus, TaskManager
-from nvflare.apis.impl.wf_comm_server import WFCommServer, _DeadClientStatus
-from nvflare.apis.job_def import JobMetaKey
+from nvflare.apis.impl.wf_comm_server import WFCommServer
 from nvflare.apis.server_engine_spec import ServerEngineSpec
 from nvflare.apis.shareable import ReservedHeaderKey, Shareable, make_reply
 from nvflare.apis.signal import Signal
@@ -44,36 +43,6 @@ from tests.timing_utils import ManualClock, ThreadGroup, join_thread, wait_for
 _TICK_BEYOND_ANY_TEST = 60.0
 # How long a waiter is watched to show that it stays blocked while nothing can release it.
 _BLOCKED_WAITER_OBSERVATION = 0.1
-
-
-def _make_wf_comm(clients, dead_names, min_sites=1, required_sites=None):
-    """Build a WFCommServer with mocked engine, enrolled clients, and pre-declared dead clients."""
-    mock_engine = Mock(spec=ServerEngineSpec)
-    ctx_mgr = FLContextManager(
-        engine=mock_engine,
-        identity_name="__mock_server",
-        job_id="job_1",
-        public_stickers={},
-        private_stickers={},
-    )
-    fl_ctx = ctx_mgr.new_context()
-    fl_ctx.set_prop(
-        FLContextKey.JOB_META,
-        {
-            JobMetaKey.MIN_CLIENTS: min_sites,
-            JobMetaKey.MANDATORY_CLIENTS: required_sites or [],
-        },
-    )
-    mock_engine.new_context.return_value = fl_ctx
-    mock_engine.get_clients.return_value = clients
-
-    wf = WFCommServer()
-    wf._engine = mock_engine
-    for name in dead_names:
-        status = _DeadClientStatus()
-        status.disconnect_time = 1.0  # non-None → deemed disconnected
-        wf._dead_clients[name] = status
-    return wf
 
 
 @pytest.mark.parametrize("failure", [None, "callback", "filter"])
@@ -641,6 +610,7 @@ def _real_manager_system(num_clients=3):
     clients = [Client(f"site-{i}", f"token-{i}") for i in range(num_clients)]
     engine = Mock(spec=ServerEngineSpec)
     engine.get_clients.return_value = clients
+    engine.get_client_disconnect_time.return_value = None
     engine.new_context.side_effect = _job_context
     wf = WFCommServer()
     wf._engine = engine
@@ -659,6 +629,14 @@ def _submit_result(wf, client, task_name, task_id, task_data):
     fl_ctx = _job_context(peer=client)
     wf.process_submission(client, task_name, task_id, result, fl_ctx)
     assert fl_ctx.get_prop(FLContextKey.TASK_RESULT_RECEIPT) == TaskResultReceipt.RECEIVED
+
+
+def test_client_disconnect_time_is_the_answer_of_the_engine():
+    wf, (c0, c1, _) = _real_manager_system()
+    wf._engine.get_client_disconnect_time.side_effect = {c0.name: 12.5}.get
+
+    assert (wf.get_client_disconnect_time(c0.name), wf.get_client_disconnect_time(c1.name)) == (12.5, None)
+    assert WFCommServer().get_client_disconnect_time(c0.name) is None
 
 
 def test_resend_with_later_no_block_task_registers_assignment_once():
@@ -867,15 +845,10 @@ class _MonitoredSystem:
         self.panic_reasons = []
         self.tensor_cleanup = Mock()
         engine = Mock(spec=ServerEngineSpec)
-        # the job tolerates the loss of all sites but one, so a partly reported loss is not a policy violation
-        self._contexts = FLContextManager(
-            engine=engine,
-            identity_name="server",
-            job_id="job-1",
-            private_stickers={FLContextKey.JOB_META: {JobMetaKey.MIN_CLIENTS: 1}},
-        )
+        self._contexts = FLContextManager(engine=engine, identity_name="server", job_id="job-1")
         engine.new_context.side_effect = self._contexts.new_context
         engine.get_clients.return_value = self.clients
+        engine.get_client_disconnect_time.return_value = None
         engine.fire_event.side_effect = self._record_panic
         self.wf = WFCommServer(task_check_period=task_check_period)
         self.wf._engine = engine
@@ -1011,6 +984,32 @@ def test_monitor_failure_without_text_still_panics_and_keeps_retiring(monitored_
     assert wf._task_monitor.is_alive()
 
 
+def test_monitor_survives_panic_handler_that_exits_the_interpreter(monitored_system):
+    system = monitored_system()
+    wf, (c0, c1, _) = system.wf, system.clients
+
+    def exit_on_panic(event_type, fl_ctx):
+        system._record_panic(event_type, fl_ctx)
+        if event_type == EventType.FATAL_SYSTEM_ERROR:
+            raise SystemExit(1)
+
+    wf._engine.fire_event.side_effect = exit_on_panic
+    failing = system.task("failing")
+    wf._schedule_task(failing, system.new_context(), _FailingManager(RuntimeError("exit check failed")), targets=[c0])
+
+    system.start_monitor()
+    system.wait_for_event(("failing", TaskCompletionStatus.ERROR))
+    system.cancelled_task("cancelled", c1)
+    system.wait_for_event(("cancelled", TaskCompletionStatus.CANCELLED))
+
+    assert system.events == [
+        "panic",
+        ("failing", TaskCompletionStatus.ERROR),
+        ("cancelled", TaskCompletionStatus.CANCELLED),
+    ]
+    assert wf._task_monitor.is_alive()
+
+
 def test_task_exit_failure_still_releases_every_retired_task(monitored_system, monkeypatch):
     system = monitored_system()
     wf, (c0, c1, _) = system.wf, system.clients
@@ -1062,48 +1061,6 @@ def test_task_removal_failure_still_releases_waiters(monitored_system, monkeypat
     ]
     assert _retired_event(first).is_set()
     assert _retired_event(second).is_set()
-
-
-@pytest.mark.parametrize("liveness", ["dead_client_check_raises", "policy_check_raises", "policy_violated"])
-def test_monitor_survives_liveness_check_failure(liveness, monitored_system, monkeypatch):
-    system = monitored_system()
-    wf, (c0, _, _) = system.wf, system.clients
-    monitor = wf._task_monitor
-
-    if liveness == "policy_violated":
-        system.start_monitor()
-        wf._dead_client_grace = 0.0
-        for client in system.clients:
-            wf.process_dead_client_report(client.name, system.new_context())
-        system.wait_for_event("panic")
-
-        # Each retirement needs a monitor pass of its own after the panic.
-        for name in ("after_panic_1", "after_panic_2", "after_panic_3"):
-            system.cancelled_task(name, c0)
-            system.wait_for_event((name, TaskCompletionStatus.CANCELLED))
-        assert system.panic_reasons == ["Aborting job due to deployment policy violation"]
-        return
-
-    failing_check = "_check_dead_clients" if liveness == "dead_client_check_raises" else "_job_policy_violated"
-    check = Mock(side_effect=RuntimeError("liveness check failed"))
-    monkeypatch.setattr(wf, failing_check, check)
-    failed_checks_at_retirement = []
-    cancelled = Task(
-        "cancelled",
-        Shareable(),
-        task_done_cb=lambda task, fl_ctx: failed_checks_at_retirement.append(check.call_count),
-    )
-    wf.broadcast(cancelled, system.new_context(), targets=[c0])
-    wf.cancel_task(cancelled)
-
-    system.start_monitor()
-    wait_for(lambda: check.call_count >= 3 or not monitor.is_alive(), message="the liveness check was not repeated")
-
-    assert monitor.is_alive()
-    # The task is retired by the first pass, the one whose liveness check failed for the first time.
-    assert failed_checks_at_retirement == [1]
-    assert len(system.panic_reasons) == 1
-    assert "liveness check failed" in system.panic_reasons[0]
 
 
 def test_finalize_run_stops_monitor_when_cleanup_raises(monitored_system, monkeypatch):
@@ -1369,23 +1326,3 @@ def test_attempt_task_check_requires_matching_peer_and_supports_lost_ack(complet
     assert bool(wf.process_task_check(client_task.id, fl_ctx)) is (peer_name == "site-1" and correct_attempt)
     fl_ctx.set_prop(FLContextKey.TASK_ATTEMPT_ID, None, private=True, sticky=False)
     assert bool(wf.process_task_check(client_task.id, fl_ctx)) is (not completed)
-
-
-class TestJobPolicyViolated:
-    def test_alive_below_min_sites_aborts(self):
-        """min_sites=2, 2 enrolled, 1 dead → alive=1 < min_sites=2 → abort."""
-        clients = [Client("site-1", "tok-1"), Client("site-2", "tok-2")]
-        wf = _make_wf_comm(clients, dead_names=["site-1"], min_sites=2)
-        assert wf._job_policy_violated() is True
-
-    def test_non_required_dead_client_no_abort(self):
-        """min_sites=1, 2 enrolled, 1 non-required dead → alive=1 >= min_sites=1, not required → no abort."""
-        clients = [Client("site-1", "tok-1"), Client("site-2", "tok-2")]
-        wf = _make_wf_comm(clients, dead_names=["site-1"], min_sites=1, required_sites=[])
-        assert wf._job_policy_violated() is False
-
-    def test_required_dead_client_aborts(self):
-        """min_sites=1, 2 enrolled, 1 required dead → required client is dead → abort."""
-        clients = [Client("site-1", "tok-1"), Client("site-2", "tok-2")]
-        wf = _make_wf_comm(clients, dead_names=["site-1"], min_sites=1, required_sites=["site-1"])
-        assert wf._job_policy_violated() is True

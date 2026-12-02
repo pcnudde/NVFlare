@@ -30,6 +30,7 @@ from nvflare.apis.client import Client
 from nvflare.apis.event_type import EventType
 from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.utils.log_utils import get_obj_logger
+from nvflare.security.logging import secure_format_exception, secure_log_traceback
 
 # Seconds. The shortest grace of a suspicion: one can be wrong for about a client heartbeat period (10 by default).
 SUSPECT_MIN_GRACE = 30.0
@@ -343,6 +344,23 @@ class JobRoster:
         self._settle(step)
         return True
 
+    def report_suspect(self, site: str, reason: str) -> None:
+        """Takes over what the server parent reports about one site.
+
+        A reason in ``RosterReason.LOST_REASONS`` says that the site is lost for good; any other reason is a
+        suspicion. A report that states nothing new about the site changes nothing: the server parent may
+        repeat it.
+        """
+        sp_state = Liveness.LOST if reason in RosterReason.LOST_REASONS else Liveness.SUSPECT
+        step = _Step()
+        with self._cond:
+            state = self._sites.get(site)
+            if self._closed or (state is not None and state.sp_state in (sp_state, Liveness.LOST)):
+                return
+            self._set_sp_state(site, sp_state, reason, "", self._clock(), step)
+            self._commit(step)
+        self._settle(step)
+
     def touch(self, site: str) -> None:
         """Notes that a request from the site's job process arrived.
 
@@ -494,8 +512,11 @@ class JobRoster:
         if step.violation:
             try:
                 self._on_violation(step.violation)
-            except Exception:
-                self._logger.exception(f"failed to act on site policy violation: {step.violation}")
+            except Exception as e:
+                self._logger.error(
+                    f"failed to act on site policy violation ({step.violation}): {secure_format_exception(e)}"
+                )
+                secure_log_traceback(self._logger)
             finally:
                 with self._cond:
                     self._reporting_violation = False
@@ -505,5 +526,6 @@ class JobRoster:
         for event_type, arg in events:
             try:
                 self._fire_event(event_type, arg)
-            except Exception:
-                self._logger.exception(f"failed to fire {event_type} ({arg})")
+            except Exception as e:
+                self._logger.error(f"failed to fire {event_type} ({arg}): {secure_format_exception(e)}")
+                secure_log_traceback(self._logger)

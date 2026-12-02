@@ -18,6 +18,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from nvflare.apis.client import Client
+from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import FLContextKey, MachineStatus, ReservedKey, ServerCommandKey
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.shareable import Shareable
@@ -26,13 +28,16 @@ from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, MessagePropKey
 from nvflare.fuel.f3.message import Message as CellMessage
 from nvflare.private.defs import CellMessageHeaderKeys
 from nvflare.private.fed.server.fed_server import FederatedServer
+from nvflare.private.fed.server.job_roster import JobRoster, SiteStatus
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_commands import ServerCommands
 from nvflare.private.fed.server.server_engine_internal_spec import EngineInfo
 from nvflare.private.fed.server.server_runner import ServerRunner
 from nvflare.private.fed.simulator.simulator_server import SimulatorServer
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
-from tests.timing_utils import WAIT_TIMEOUT, ThreadGroup, wait_for
+from tests.timing_utils import WAIT_TIMEOUT, ManualClock, ThreadGroup, wait_for
+
+RECONNECTED = EventType.CLIENT_RECONNECTED
 
 
 def _parent_request(topic, data=None):
@@ -119,6 +124,90 @@ def test_aux_communicate_binds_authenticated_sender_for_job_log_streams():
     assert result.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
     assert fl_ctx.get_prop(FLContextKey.CLIENT_NAME) == "site-1"
     engine.dispatch.assert_called_once_with(topic="log_stream", request=request.payload, fl_ctx=fl_ctx)
+
+
+def _roster_with_both_sites_lost_by_silence():
+    """A job roster whose two sites are suspected and were silent for the grace period: a request revives its sender."""
+    clock = ManualClock()
+    reconnected = []
+    roster = JobRoster(
+        "job-1",
+        [Client("site-1", "token-1"), Client("site-2", "token-2")],
+        grace=60.0,
+        on_violation=lambda text: None,
+        fire_event=lambda event_type, site: reconnected.append(site) if event_type == RECONNECTED else None,
+        clock=clock.monotonic,
+    )
+    for site in ("site-1", "site-2"):
+        roster.report_suspect(site, "missing job on client")
+    clock.advance(60.0)
+    roster.poll()
+    assert [roster.status(site) for site in ("site-1", "site-2")] == [SiteStatus.LOST, SiteStatus.LOST]
+    return roster, reconnected
+
+
+def _request_that_claims_to_be(claimed_site, headers):
+    """A request whose sender states the identity of another site about itself."""
+    data = Shareable()
+    data.set_peer_props({ReservedKey.IDENTITY_NAME: claimed_site, ReservedKey.RUN_NUM: "job-1"})
+    return CellMessage(headers, data)
+
+
+@pytest.mark.parametrize("request_kind", ["get_task", "submit_update", "aux"])
+def test_liveness_identity_is_the_authenticated_sender(request_kind, monkeypatch):
+    """A site cannot keep another site of the job alive: what counts is who sent the request, not who it says it is."""
+    roster, reconnected = _roster_with_both_sites_lost_by_silence()
+    engine = MagicMock()
+    engine.job_roster = roster
+    engine.server.authentication_check.return_value = None
+    engine.server.client_manager.clients = {"token-2": Client("site-2", "token-2")}
+    fl_ctx = FLContext()
+    fl_ctx.put(ReservedKey.ENGINE, engine, private=True, sticky=False)
+    engine.new_context.return_value.__enter__.return_value = fl_ctx
+    engine.dispatch.return_value = Shareable()
+    command = MagicMock()
+    command.process.return_value = Shareable()
+    monkeypatch.setattr(ServerCommands, "get_command", lambda name: command)
+    agent = ServerCommandAgent(engine=engine, cell=MagicMock())
+
+    if request_kind == "aux":
+        request = _request_that_claims_to_be(
+            "site-1", {MessageHeaderKey.TOPIC: "__job_heartbeat__", CellMessageHeaderKeys.CLIENT_NAME: "site-2"}
+        )
+        reply = agent.aux_communicate(request)
+    else:
+        request = _request_that_claims_to_be(
+            "site-1", {MessageHeaderKey.TOPIC: request_kind, CellMessageHeaderKeys.TOKEN: "token-2"}
+        )
+        reply = agent.execute_command(request)
+    roster.poll()
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
+    assert [roster.status(site) for site in ("site-1", "site-2")] == [SiteStatus.LOST, SiteStatus.SUSPECT]
+    assert reconnected == ["site-2"]
+
+
+@pytest.mark.parametrize("request_kind", ["get_task", "aux"])
+def test_request_that_fails_authentication_is_no_sign_of_life(request_kind):
+    roster, reconnected = _roster_with_both_sites_lost_by_silence()
+    engine = MagicMock()
+    engine.job_roster = roster
+    engine.server.authentication_check.return_value = "Request from unknown client SSID"
+    engine.server.client_manager.clients = {"token-2": Client("site-2", "token-2")}
+    agent = ServerCommandAgent(engine=engine, cell=MagicMock())
+    headers = {CellMessageHeaderKeys.TOKEN: "token-2", CellMessageHeaderKeys.CLIENT_NAME: "site-2"}
+
+    if request_kind == "aux":
+        reply = agent.aux_communicate(
+            CellMessage({MessageHeaderKey.TOPIC: "__job_heartbeat__", **headers}, Shareable())
+        )
+    else:
+        reply = agent.execute_command(CellMessage({MessageHeaderKey.TOPIC: "get_task", **headers}, Shareable()))
+    roster.poll()
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.AUTHENTICATION_ERROR
+    assert [roster.status(site) for site in ("site-1", "site-2")] == [SiteStatus.LOST, SiteStatus.LOST]
+    assert reconnected == []
 
 
 def test_simulator_server_job_serves_aux_request_without_session_id():

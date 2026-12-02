@@ -23,6 +23,7 @@ import time
 from typing import Callable, List, NamedTuple, Optional
 
 from nvflare.fuel.utils.log_utils import get_obj_logger
+from nvflare.security.logging import secure_format_exception, secure_log_traceback
 
 
 class EndOutcome:
@@ -159,5 +160,6 @@ class ProcessEndCause:
     def _call(self, listener: Callable[[], None]) -> None:
         try:
             listener()
-        except Exception:
-            self._logger.exception(f"end cause listener {listener} failed")
+        except Exception as e:
+            self._logger.error(f"end cause listener {listener} failed: {secure_format_exception(e)}")
+            secure_log_traceback(self._logger)

@@ -15,11 +15,16 @@
 import logging
 import threading
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
 from nvflare.apis.client import Client
 from nvflare.apis.event_type import EventType
+from nvflare.apis.fl_constant import FLContextKey, ServerCommandKey
+from nvflare.apis.fl_context import FLContextManager
+from nvflare.apis.impl.wf_comm_server import WFCommServer
+from nvflare.apis.shareable import Shareable
 from nvflare.private.fed.server.job_roster import (
     MAX_DETAIL_LENGTH,
     SUSPECT_MIN_GRACE,
@@ -37,6 +42,10 @@ from nvflare.private.fed.server.job_roster import (
     site_liveness,
     suspect_site,
 )
+from nvflare.private.fed.server.server_commands import HandleDeadJobCommand
+from nvflare.private.fed.server.server_engine import ServerEngine
+from nvflare.private.fed.server.server_runner import ServerRunner
+from nvflare.private.fed.utils.end_cause import ProcessEndCause
 from tests.timing_utils import WAIT_TIMEOUT, CheckedThread, ManualClock, ThreadGroup, join_thread
 
 JOB_ID = "job-1"
@@ -805,6 +814,182 @@ def test_failing_handlers_are_contained():
     violation = "1 usable site(s) < min_sites 2; lost: ['site-1']"
     assert (violations, h.roster.violation) == ([violation], violation)
     assert fired == [_fatal(violation), (DISCONNECTED, "site-1")]
+
+
+def _server_job_engine(roster):
+    """The engine of a server job process that holds the roster of its job."""
+    engine = ServerEngine(server=MagicMock(), args=SimpleNamespace(set=[]), client_manager=MagicMock())
+    engine.run_manager = MagicMock()
+    engine.job_roster = roster
+    return engine
+
+
+def _workflow(engine, workflow_id):
+    communicator = WFCommServer()
+    communicator._engine = engine
+    return SimpleNamespace(id=workflow_id, controller=SimpleNamespace(communicator=communicator))
+
+
+def _report_from_parent(engine, runner, site, reason):
+    """Hands the server job the report of its parent about one site, as the command agent does."""
+    fl_ctx = FLContextManager(engine=engine, identity_name="server", job_id=JOB_ID).new_context()
+    fl_ctx.set_prop(FLContextKey.RUNNER, runner, private=True, sticky=False)
+    report = Shareable()
+    report.set_header(ServerCommandKey.FL_CLIENT, site)
+    report.set_header(ServerCommandKey.REASON, reason)
+    HandleDeadJobCommand().process(report, fl_ctx)
+
+
+@pytest.mark.parametrize("reported", ["during_the_first_workflow", "between_workflows"])
+def test_roster_state_survives_workflow_change(reported):
+    """A site that the server parent reports once stays lost for every workflow that the job runs afterwards."""
+    h = _Harness()
+    engine = _server_job_engine(h.roster)
+    runner = ServerRunner(config=MagicMock(), job_id=JOB_ID, engine=engine, end_cause=ProcessEndCause())
+    first, second = _workflow(engine, "first"), _workflow(engine, "second")
+
+    runner.current_wf = first if reported == "during_the_first_workflow" else None
+    _report_from_parent(engine, runner, "site-1", "client dead")
+    h.advance(GRACE)
+    lost_at = h.wall()
+    runner.current_wf = second
+    h.advance(GRACE)
+
+    for workflow in (second, first):
+        communicator = workflow.controller.communicator
+        assert communicator.get_client_disconnect_time("site-1") == lost_at, workflow.id
+        assert communicator.get_client_disconnect_time("site-2") is None, workflow.id
+    assert h.events == [(DISCONNECTED, "site-1")]
+
+
+def test_previous_workflow_cannot_abort_next():
+    """A communicator holds no lost-site state: one whose workflow is over cannot end the job for a site that is back."""
+    h = _Harness(min_sites=2)
+    engine = _server_job_engine(h.roster)
+    previous, current = (_workflow(engine, name).controller.communicator for name in ("previous", "current"))
+    h.update({"site-1": _suspect()})
+    h.advance(GRACE - 1)
+
+    h.update({"site-1": _ok()})
+    h.advance(GRACE)
+    for communicator in (previous, current):
+        communicator.check_tasks()
+
+    assert [wf.get_client_disconnect_time("site-1") for wf in (previous, current)] == [None, None]
+    assert (h.events, h.violations) == ([], [])
+    engine.server.stop_run.assert_not_called()
+    engine.run_manager.fire_event.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "reason, violation",
+    [
+        (RosterReason.CJ_ENDED, None),
+        (RosterReason.UNSAFE_JOB, "site site-1 rejected the job as unsafe: "),
+        (RosterReason.START_FAILED, None),
+        (RosterReason.CLIENT_DISABLED, None),
+    ],
+)
+def test_report_suspect_with_a_final_reason_is_a_loss_at_once(reason, violation):
+    h = _Harness(sites=("site-1", "site-2", "site-3"))
+    h.update({})
+
+    h.roster.report_suspect("site-1", reason)
+
+    assert (h.roster.status("site-1"), h.roster.get_disconnect_time("site-1")) == (SiteStatus.LOST, h.wall())
+    assert h.roster.serves("site-1") is False
+    assert h.violations == ([violation] if violation else [])
+    h.roster.touch("site-1")
+    h.advance(GRACE)
+    assert h.roster.status("site-1") == SiteStatus.LOST
+    assert h.events == ([_fatal(violation)] if violation else []) + [(DISCONNECTED, "site-1")]
+
+
+def test_report_suspect_with_a_final_reason_is_judged_by_the_site_policy():
+    h = _Harness(min_sites=2)
+    h.update({})
+
+    h.roster.report_suspect("site-2", RosterReason.CJ_ENDED)
+    h.roster.poll()
+
+    violation = "1 usable site(s) < min_sites 2; lost: ['site-2']"
+    assert (h.violations, h.events) == ([violation], [_fatal(violation), (DISCONNECTED, "site-2")])
+
+
+@pytest.mark.parametrize("reason", ["missing job on client", "client dead", RosterReason.JOB_NOT_LISTED])
+def test_report_suspect_with_any_other_reason_is_a_suspicion_with_the_grace(reason):
+    h = _Harness(min_sites=2)
+    h.update({})
+
+    h.roster.report_suspect("site-1", reason)
+    h.advance(GRACE - 1)
+    assert (h.roster.status("site-1"), h.roster.serves("site-1")) == (SiteStatus.SUSPECT, True)
+    assert (h.events, h.violations) == ([], [])
+
+    h.advance(1)
+    violation = "1 usable site(s) < min_sites 2; lost: ['site-1']"
+    assert h.roster.status("site-1") == SiteStatus.LOST
+    assert (h.violations, h.events) == ([violation], [_fatal(violation), (DISCONNECTED, "site-1")])
+
+
+def test_report_suspect_is_idempotent(caplog):
+    """The server parent repeats its report with every heartbeat of the site: only the first one counts."""
+    h = _Harness(sites=("site-1", "site-2", "site-3"))
+    h.update({})
+
+    with caplog.at_level(logging.INFO, logger=ROSTER_LOGGER):
+        caplog.clear()
+        h.roster.report_suspect("site-1", "missing job on client")
+        h.advance(GRACE - 1)
+        h.roster.report_suspect("site-1", "missing job on client")
+        h.roster.report_suspect("site-1", "client dead")
+        h.advance(1)
+        lost_by_grace_at = h.wall()
+        h.roster.report_suspect("site-1", "missing job on client")
+
+        h.roster.report_suspect("site-2", RosterReason.CJ_ENDED)
+        lost_at = h.wall()
+        h.clock.advance(5)
+        h.roster.report_suspect("site-2", RosterReason.CJ_ENDED)
+        h.roster.report_suspect("site-2", RosterReason.CLIENT_DISABLED)
+        h.roster.report_suspect("site-2", "missing job on client")
+        h.advance(GRACE)
+
+    assert [message.split(" (")[0].split(":")[0] for _, message in _roster_log(caplog)] == [
+        "site site-1 is suspect",
+        "site site-1 is lost",
+        "site site-2 is lost",
+    ]
+    assert (h.roster.get_disconnect_time("site-1"), h.roster.get_disconnect_time("site-2")) == (
+        lost_by_grace_at,
+        lost_at,
+    )
+    assert h.roster.version == 0
+    assert (h.events, h.violations) == ([(DISCONNECTED, "site-1"), (DISCONNECTED, "site-2")], [])
+
+
+def test_report_suspect_of_a_site_that_takes_no_part_changes_nothing():
+    h = _Harness()
+
+    h.roster.report_suspect("site-9", RosterReason.CJ_ENDED)
+    h.roster.report_suspect("site-9", "client dead")
+    h.advance(GRACE)
+
+    assert h.roster.status("site-9") is None
+    assert (h.events, h.violations) == ([], [])
+
+
+def test_closed_roster_ignores_reports():
+    h = _Harness(min_sites=2)
+    h.update({})
+    h.roster.close()
+
+    h.roster.report_suspect("site-1", RosterReason.CJ_ENDED)
+    h.roster.report_suspect("site-2", "client dead")
+    h.advance(GRACE)
+
+    assert [h.roster.status(site) for site in ("site-1", "site-2")] == [SiteStatus.ACTIVE, SiteStatus.ACTIVE]
+    assert (h.events, h.violations) == ([], [])
 
 
 def test_roster_started_after_close_fires_the_queued_events_and_ends():

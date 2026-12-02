@@ -249,6 +249,20 @@ class ServerEngineSpec(EngineSpec, ABC):
         """
         pass
 
+    def get_client_disconnect_time(self, client_name: str) -> float | None:
+        """Get the time at which a client of the running job was deemed disconnected.
+
+        The answer holds for the whole job, whichever workflow asks.
+
+        Args:
+            client_name: name of the client
+
+        Returns: the time (epoch seconds) at which the client was deemed disconnected; None while it is not
+            disconnected
+
+        """
+        return None
+
 
 def app_command_handler(topic: str, data, fl_ctx: FLContext, *args, **kwargs):
     """This is the signature of App Command handler

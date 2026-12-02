@@ -92,7 +92,6 @@ def _make_server_runner_for_submission(status="started"):
     runner.end_cause = ProcessEndCause()
     runner.current_wf = MagicMock()
     runner.log_info = MagicMock()
-    runner._report_client_active = MagicMock()
     return runner
 
 
@@ -105,7 +104,6 @@ class TestLateSubmissionAdmission:
             runner.process_submission(MagicMock(name="client"), "train", "task-1", Shareable(), fl_ctx)
 
         process_submission.assert_not_called()
-        runner._report_client_active.assert_not_called()
         fl_ctx.set_prop.assert_called_once_with(
             FLContextKey.TASK_RESULT_RECEIPT, TaskResultReceipt.TASK_CLOSED, private=True, sticky=False
         )
@@ -127,7 +125,6 @@ class TestLateSubmissionAdmission:
 
         assert finished.wait(timeout=1.0)
         thread.join(timeout=1.0)
-        runner._report_client_active.assert_not_called()
         fl_ctx.set_prop.assert_called_once_with(
             FLContextKey.TASK_RESULT_RECEIPT, TaskResultReceipt.TASK_CLOSED, private=True, sticky=False
         )
@@ -185,7 +182,6 @@ def test_submit_update_does_not_acknowledge_a_result_dropped_after_task_check():
     fl_ctx, data = _submission_command_context(runner)
     reply = SubmitUpdateCommand().process(data, fl_ctx)
     assert reply.get_header(ReservedHeaderKey.TASK_RESULT_RECEIPT) == TaskResultReceipt.TASK_CLOSED
-    runner._report_client_active.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -236,9 +232,6 @@ def test_fenced_readiness_uses_custom_communicator_receipt_without_inspecting_re
     ctx.set_prop(FLContextKey.TASK_RESULT_RECEIPT, TaskResultReceipt.RECEIVED, private=True, sticky=False)
 
     class CustomCommunicator(WFCommSpec):
-        def client_is_active(self, client_name, reason, fl_ctx):
-            pass
-
         def process_task_check(self, task_id, fl_ctx):
             assert task_id == assigned.id
             assert fl_ctx.get_prop(FLContextKey.TASK_NAME) == "train"

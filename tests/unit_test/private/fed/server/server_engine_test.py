@@ -30,6 +30,7 @@ from nvflare.apis.fl_constant import (
     ServerCommandKey,
     ServerCommandNames,
     SiteType,
+    SystemConfigs,
 )
 from nvflare.apis.fl_context import FLContext, FLContextManager
 from nvflare.apis.job_launcher_spec import JobProcessArgs, JobReturnCode
@@ -44,10 +45,13 @@ from nvflare.private.admin_defs import ReturnCode as AdminReturnCode
 from nvflare.private.aux_runner import AuxMsgTarget
 from nvflare.private.defs import CellChannel
 from nvflare.private.fed.app.server.runner_process import parse_arguments as parse_server_job_arguments
+from nvflare.private.fed.server import server_engine
 from nvflare.private.fed.server.client_manager import ClientManager
+from nvflare.private.fed.server.job_roster import SUSPECT_MIN_GRACE, JobRoster, RosterReason, SiteStatus
 from nvflare.private.fed.server.job_runner import JobRunner
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.server.server_engine import ServerEngine
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
 from nvflare.utils.job_launcher_utils import generate_server_command, get_credential_env
 
 
@@ -761,6 +765,69 @@ def test_set_job_participants_takes_the_clients_of_the_hello_reply():
     with pytest.raises(KeyError):
         engine.set_job_participants({ServerCommandKey.JOB_ID: "job-1"})
     assert engine.get_participating_clients() == clients
+
+
+def _server_job_roster(monkeypatch, configured_grace):
+    """The roster that the engine of a server job creates when the job configures this dead-client grace period.
+
+    Returns: (engine, roster, the grace that the roster was created with)
+    """
+
+    def configured(name, conf, default):
+        assert (name, conf, default) == ("dead_client_grace_period", SystemConfigs.APPLICATION_CONF, 60.0)
+        return configured_grace
+
+    monkeypatch.setattr(server_engine.ConfigService, "get_float_var", configured)
+    create_roster = MagicMock(wraps=JobRoster)
+    monkeypatch.setattr(server_engine, "JobRoster", create_roster)
+    engine = _basic_engine()
+    engine.server.end_cause = ProcessEndCause()
+    clients = [Client("site-1", "token-1"), Client("site-2", "token-2"), Client("site-3", "token-3")]
+
+    engine.job_roster = engine._create_roster("job-1", clients)
+
+    return engine, engine.job_roster, create_roster.call_args.kwargs["grace"]
+
+
+@pytest.mark.parametrize(
+    "configured_grace, grace", [(0.0, SUSPECT_MIN_GRACE), (10.0, SUSPECT_MIN_GRACE), (60.0, 60.0), (300.0, 300.0)]
+)
+def test_roster_grace_is_the_configured_one_but_not_below_the_floor_for_suspicions(
+    monkeypatch, configured_grace, grace
+):
+    _, _, roster_grace = _server_job_roster(monkeypatch, configured_grace)
+
+    assert roster_grace == grace
+
+
+def test_fail_fast_zero_grace_marks_site_lost_at_once(monkeypatch):
+    """A fail-fast job loses a site whose job process ended at once; a site that is only suspected keeps a grace."""
+    engine, roster, _ = _server_job_roster(monkeypatch, configured_grace=0.0)
+
+    roster.report_suspect("site-1", RosterReason.CJ_ENDED)
+    roster.report_suspect("site-2", "missing job on client")
+
+    assert (roster.status("site-1"), roster.status("site-2")) == (SiteStatus.LOST, SiteStatus.SUSPECT)
+    assert engine.get_client_disconnect_time("site-1") is not None
+    assert engine.get_client_disconnect_time("site-2") is None
+    engine.server.stop_run.assert_not_called()
+
+
+def test_roster_is_closed_by_the_end_cause_of_the_run(monkeypatch):
+    engine, roster, _ = _server_job_roster(monkeypatch, configured_grace=60.0)
+
+    engine.server.end_cause.set(EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
+    roster.report_suspect("site-1", RosterReason.CJ_ENDED)
+
+    assert roster.status("site-1") == SiteStatus.ACTIVE
+    assert engine.get_client_disconnect_time("site-1") is None
+
+
+def test_no_client_is_disconnected_for_an_engine_without_a_roster():
+    engine = ServerEngine(server=MagicMock(), args=SimpleNamespace(set=[]), client_manager=MagicMock())
+
+    assert engine.job_roster is None
+    assert engine.get_client_disconnect_time("site-1") is None
 
 
 def test_dispatch_returns_not_ready_or_delegates():

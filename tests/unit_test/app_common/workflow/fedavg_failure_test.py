@@ -217,6 +217,7 @@ def test_custom_callback_failure_through_communicator_prevents_publication(monke
     comm.controller = controller
     comm._engine = Mock()
     comm._engine.new_context.side_effect = lambda: controller.fl_ctx
+    comm._engine.get_client_disconnect_time.return_value = None
     monkeypatch.setattr(controller, "get_num_standing_tasks", comm.get_num_standing_tasks)
     monkeypatch.setattr(controller, "cancel_all_tasks", comm.cancel_all_tasks)
     update, save = Mock(), Mock()

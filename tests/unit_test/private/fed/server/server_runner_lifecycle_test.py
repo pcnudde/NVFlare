@@ -150,9 +150,10 @@ class _Run:
         return lambda fl_ctx: self.probe.system_panic(reason, fl_ctx)
 
     def post_fed_event(self, event_type, origin):
-        """Delivers a client's federation event the way the fed event runner posts it."""
+        """Delivers a federation event the way the fed event runner posts it; without origin if that is None."""
         event = Shareable()
-        event.set_header(FedEventHeader.ORIGIN, origin)
+        if origin is not None:
+            event.set_header(FedEventHeader.ORIGIN, origin)
         event.set_header(FedEventHeader.EVENT_TYPE, event_type)
         with self.engine.new_context() as fl_ctx:
             fl_ctx.set_prop(FLContextKey.EVENT_DATA, event, private=True, sticky=False)
@@ -335,3 +336,16 @@ def test_fed_event_panic_detail_names_origin():
     assert run.end_cause.detail == "fatal system error reported by site-1"
     assert run.runner.abort_signal.triggered
     assert run.seen(EventType.END_RUN).failure_flag
+
+
+@pytest.mark.parametrize("origin", ["server", None], ids=["fired_by_the_server", "origin_not_stamped"])
+def test_fed_event_panic_detail_names_no_origin_but_another_site(origin):
+    run = _Run()
+    run.controllers[0].control_flow.side_effect = lambda abort_signal, fl_ctx: run.post_fed_event(
+        EventType.FATAL_SYSTEM_ERROR, origin
+    )
+
+    assert run.execute() is None
+
+    assert run.cause() == (EndOutcome.EXECUTION_EXCEPTION, EndReason.FATAL_SYSTEM_ERROR)
+    assert run.end_cause.detail == "fatal system error"

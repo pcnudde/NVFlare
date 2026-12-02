@@ -79,7 +79,6 @@ def _runner():
     runner.current_wf_index = 0
     for name in ("log_info", "log_debug", "log_warning", "log_error", "log_exception", "fire_event", "system_panic"):
         setattr(runner, name, Mock())
-    runner._report_client_active = Mock()
     engine = Mock(spec=ServerEngineSpec)
     manager = FLContextManager(engine=engine, identity_name="server", job_id="job-1")
 
@@ -419,11 +418,11 @@ def test_audit_context_preparation_failure_does_not_block_result(audit_file, mon
     assert _new_records(path) == []
 
 
-def test_activity_prevalidation_failure_is_observed_without_changing_propagation(audit_file):
+def test_admission_failure_is_observed_without_changing_propagation(audit_file, monkeypatch):
     _, path = audit_file
     runner, assigned, context = _assignment()
-    del runner._report_client_active
-    context.set_peer_context(None)
+    communicator = runner.current_wf.controller.communicator
+    monkeypatch.setattr(communicator, "check_submission", Mock(side_effect=AssertionError("admission failed")))
     with pytest.raises(AssertionError):
         runner.process_submission(
             assigned.client, "private-untrusted-task", "private-untrusted-id", _result(assigned), context

@@ -30,8 +30,10 @@ from typing import Dict, List, Optional, Tuple
 
 from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.client import Client
+from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import (
     AdminCommandNames,
+    ConfigVarName,
     ConnPropKey,
     FLContextKey,
     MachineStatus,
@@ -39,6 +41,7 @@ from nvflare.apis.fl_constant import (
     ServerCommandKey,
     ServerCommandNames,
     SiteType,
+    SystemConfigs,
 )
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.fl_snapshot import RunSnapshot
@@ -57,6 +60,7 @@ from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.f3.message import Message as CellMessage
 from nvflare.fuel.sec.admin_audit import prepare, record, snapshot
 from nvflare.fuel.utils.argument_utils import parse_vars
+from nvflare.fuel.utils.config_service import ConfigService
 from nvflare.fuel.utils.log_utils import get_obj_logger
 from nvflare.private.admin_defs import Message, MsgHeader
 from nvflare.private.aux_runner import AuxMsgTarget
@@ -70,6 +74,7 @@ from nvflare.private.defs import (
 )
 from nvflare.private.fed.resource_stats.handoff import LAUNCH_GENERATION_OPTION
 from nvflare.private.fed.server.server_json_config import ServerJsonConfigurator
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
 from nvflare.private.fed.utils.fed_utils import (
     get_job_launcher,
     get_return_code,
@@ -83,6 +88,7 @@ from nvflare.widgets.widget import Widget, WidgetID
 
 from .admin import check_client_replies
 from .client_manager import ClientManager
+from .job_roster import SUSPECT_MIN_GRACE, JobRoster
 from .job_runner import JobRunner
 from .message_send import ClientReply
 from .run_info import RunInfo
@@ -146,6 +152,7 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
 
         self.job_runner = None
         self.job_def_manager = None
+        self.job_roster: Optional[JobRoster] = None  # only in a server job process, from the start of its run
 
         self.kv_list = parse_vars(args.set)
 
@@ -837,6 +844,44 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
     def get_participating_clients(self):
         # called from server's job cell
         return self.client_manager.clients
+
+    def _create_roster(self, job_id: str, clients: List[Client]) -> JobRoster:
+        """Creates the roster of the job that this process runs. It is closed when the run gets its end cause."""
+        grace = ConfigService.get_float_var(
+            name=ConfigVarName.DEAD_CLIENT_GRACE_PERIOD, conf=SystemConfigs.APPLICATION_CONF, default=60.0
+        )
+        roster = JobRoster(
+            job_id,
+            clients,
+            grace=max(grace, SUSPECT_MIN_GRACE),
+            on_violation=self._on_roster_violation,
+            fire_event=self._fire_roster_event,
+        )
+        self.server.end_cause.add_listener(roster.close)
+        return roster
+
+    def _on_roster_violation(self, text: str) -> None:
+        self.server.stop_run(EndOutcome.EXECUTION_EXCEPTION, EndReason.SITE_POLICY_VIOLATED, text)
+
+    def _fire_roster_event(self, event_type: str, arg: str) -> None:
+        if not self.run_manager:
+            return
+        with self.new_context() as fl_ctx:
+            if event_type == EventType.FATAL_SYSTEM_ERROR:
+                runner = self.server.server_runner
+                if runner:
+                    runner.system_panic(arg, fl_ctx)
+                return
+            if event_type == EventType.CLIENT_DISCONNECTED:
+                key = FLContextKey.DISCONNECTED_CLIENT_NAME
+            else:
+                key = FLContextKey.RECONNECTED_CLIENT_NAME
+            fl_ctx.set_prop(key, arg, private=True, sticky=False)
+            self.fire_event(event_type, fl_ctx)
+
+    def get_client_disconnect_time(self, client_name: str) -> Optional[float]:
+        roster = self.job_roster
+        return roster.get_disconnect_time(client_name) if roster else None
 
     def notify_dead_job(self, job_id: str, client_name: str, reason: str):
         shareable = Shareable()

@@ -210,32 +210,34 @@ class SubmitUpdateCommand(CommandProcessor):
 
 
 class HandleDeadJobCommand(CommandProcessor):
-    """To implement the server HandleDeadJob command."""
+    """Takes the report of the parent process that a site may have left the job."""
 
     def get_command_name(self) -> str:
         """To get the command name.
 
-        Returns: ServerCommandNames.SUBMIT_UPDATE
+        Returns: ServerCommandNames.HANDLE_DEAD_JOB
 
         """
         return ServerCommandNames.HANDLE_DEAD_JOB
 
     def process(self, data: Shareable, fl_ctx: FLContext):
-        """Called to process the HandleDeadJob command.
+        """Hands the report to the roster of the job.
 
         Args:
-            data: process data
+            data: carries the name of the site and the reason of the report
             fl_ctx: FLContext
 
-        Returns:
+        Returns: an empty reply
 
         """
         client_name = data.get_header(ServerCommandKey.FL_CLIENT)
         reason = data.get_header(ServerCommandKey.REASON)
-        self.logger.warning(f"received dead job notification: {reason=}")
-        server_runner = fl_ctx.get_prop(FLContextKey.RUNNER)
-        if server_runner:
-            server_runner.handle_dead_job(client_name, fl_ctx)
+        engine = fl_ctx.get_engine()
+        roster = engine.job_roster if engine else None
+        if roster is None:
+            self.logger.info(f"ignored report about site {client_name} ({reason}): the run has not started")
+        else:
+            roster.report_suspect(client_name, reason)
         return ""
 
 

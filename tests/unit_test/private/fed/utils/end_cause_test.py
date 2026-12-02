@@ -20,6 +20,7 @@ import pytest
 
 from nvflare.private.fed.utils import end_cause as end_cause_module
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
+from nvflare.security.logging import SECURE_LOGGING_VAR_NAME
 from tests.timing_utils import WAIT_TIMEOUT, CheckedThread, ManualClock, ObservedLock, ThreadGroup, join_thread
 
 CAUSE_LOGGER = "nvflare.private.fed.utils.end_cause.ProcessEndCause"
@@ -275,7 +276,9 @@ def test_listener_may_use_the_cause(added_before_set):
     assert nested == [EndReason.WORKFLOWS_DONE]
 
 
-def test_failing_listener_is_logged_and_does_not_stop_the_others(caplog):
+def test_failing_listener_is_logged_and_does_not_stop_the_others(caplog, monkeypatch):
+    # the text of an error is logged only when secure logging is off
+    monkeypatch.delenv(SECURE_LOGGING_VAR_NAME, raising=False)
     cause = ProcessEndCause()
     called = []
 
@@ -290,8 +293,11 @@ def test_failing_listener_is_logged_and_does_not_stop_the_others(caplog):
         cause.add_listener(broken)
 
     assert called == ["after the broken one"]
-    errors = [record for record in caplog.records if record.name == CAUSE_LOGGER]
-    assert [(record.levelno, str(record.exc_info[1])) for record in errors] == [(logging.ERROR, "listener broke")] * 2
+    errors = [record.getMessage() for record in caplog.records if record.name == CAUSE_LOGGER]
+    failures = [message for message in errors if message.startswith("end cause listener")]
+    assert len(failures) == 2
+    assert all(message.endswith("failed: RuntimeError: listener broke") for message in failures)
+    assert len([message for message in errors if message.startswith("Traceback")]) == 2
 
 
 def test_listener_registration_waits_for_the_cause_lock():

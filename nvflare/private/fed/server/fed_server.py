@@ -40,7 +40,7 @@ from nvflare.apis.fl_constant import (
 )
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.fl_exception import NotAuthenticated
-from nvflare.apis.job_def import JobMetaKey, RunStatus
+from nvflare.apis.job_def import JobMetaKey, RunStatus, job_from_meta
 from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.apis.shareable import Shareable
 from nvflare.apis.workspace import Workspace
@@ -84,6 +84,7 @@ from nvflare.security.logging import secure_format_exception, secure_log_traceba
 from nvflare.widgets.fed_event import ServerFedEventRunner
 
 from .client_manager import ClientManager
+from .job_roster import RosterKey
 from .run_manager import RunManager
 from .server_engine import ServerEngine
 from .server_status import ServerStatus
@@ -1173,6 +1174,10 @@ class FederatedServer(BaseServer):
         self.run_manager = self.create_run_manager(workspace, job_id)
         self.engine.set_run_manager(self.run_manager)
         self.engine.set_configurator(conf)
+        if self.engine.job_roster is None:
+            self.engine.job_roster = self.engine._create_roster(job_id, self.engine.get_clients())
+            if self.parent_link is not None:
+                self.engine.job_roster.apply_update(self._site_policy_roster())
 
         fed_event_runner = ServerFedEventRunner()
         self.run_manager.add_handler(fed_event_runner)
@@ -1195,6 +1200,7 @@ class FederatedServer(BaseServer):
                 fl_ctx.set_prop(FLContextKey.SECURE_MODE, self.secure_train, private=True, sticky=True)
                 fl_ctx.set_prop(FLContextKey.RUNNER, self.server_runner, private=True, sticky=True)
 
+            self.engine.job_roster.start()
             # Before the thread starts: a run that ends at once must not have its STOPPED overwritten.
             self.engine.engine_info.status = MachineStatus.STARTED
             engine_thread = threading.Thread(target=self.run_engine, name="run_engine")
@@ -1202,6 +1208,20 @@ class FederatedServer(BaseServer):
             self._supervise_run(engine_thread)
         finally:
             self.run_manager = None
+
+    def _site_policy_roster(self) -> dict:
+        """Returns a roster dict that states the site policy of the job and nothing about its sites.
+
+        The parent process reports the sites it misses one by one, so the policy comes from the job meta.
+        """
+        with self.engine.new_context() as fl_ctx:
+            job = job_from_meta(fl_ctx.get_prop(FLContextKey.JOB_META))
+        return {
+            RosterKey.VERSION: 0,
+            RosterKey.MIN_SITES: job.min_sites,
+            RosterKey.REQUIRED_SITES: job.required_sites,
+            RosterKey.SITES: {},
+        }
 
     def _supervise_run(self, engine_thread: threading.Thread):
         """Waits on the main thread of the job process until the run is over.

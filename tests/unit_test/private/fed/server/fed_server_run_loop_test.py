@@ -25,7 +25,7 @@ import pytest
 from nvflare.apis.client import Client
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
-from nvflare.apis.fl_constant import MachineStatus, ReservedTopic, ServerCommandNames
+from nvflare.apis.fl_constant import FLContextKey, MachineStatus, ReservedTopic, ServerCommandNames
 from nvflare.apis.fl_context import FLContextManager
 from nvflare.apis.utils.event import fire_event_to_components
 from nvflare.apis.utils.reliable_message import ReliableMessage
@@ -140,8 +140,9 @@ class _ServerJob:
         clients = [Client("site-1", "token-1"), Client("site-2", "token-2")]
         self.engine = Mock(spec=ServerEngine)
         self.engine.engine_info = EngineInfo()
+        self.engine.job_roster = None
         self.engine.new_context.side_effect = FLContextManager(
-            engine=self.engine, identity_name="server", job_id=JOB_ID
+            engine=self.engine, identity_name="server", job_id=JOB_ID, private_stickers={FLContextKey.JOB_META: {}}
         ).new_context
         self.engine.get_participating_clients.return_value = {client.token: client for client in clients}
         self.engine.fire_event.side_effect = lambda event_type, fl_ctx: fire_event_to_components(

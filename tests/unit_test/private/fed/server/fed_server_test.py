@@ -35,7 +35,7 @@ from nvflare.apis.fl_constant import (
     ServerCommandKey,
     ServerCommandNames,
 )
-from nvflare.apis.fl_context import FLContext
+from nvflare.apis.fl_context import FLContext, FLContextManager
 from nvflare.apis.job_def import JobMetaKey, RunStatus
 from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.apis.shareable import Shareable
@@ -63,9 +63,11 @@ from nvflare.private.fed.server import fed_server
 from nvflare.private.fed.server.auth_registry import NonRegularAuthRegistry
 from nvflare.private.fed.server.client_manager import ClientManager
 from nvflare.private.fed.server.fed_server import DEFAULT_SERVICE_SESSION_ID, BaseServer, FederatedServer
+from nvflare.private.fed.server.job_roster import JobRoster, RosterReason, SiteStatus
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_commands import GetTaskCommand
 from nvflare.private.fed.server.server_engine import ServerEngine
+from nvflare.private.fed.server.server_json_config import ServerJsonConfigurator
 from nvflare.private.fed.server.server_runner import ServerRunner
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
 from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup, join_thread, wait_for
@@ -549,6 +551,127 @@ def test_start_run_returns_when_the_run_is_over_before_its_thread_start_returns(
     assert server.engine.engine_info.status == MachineStatus.STOPPED
 
 
+def _server_job(monkeypatch, job_id, run, job_meta=None):
+    """A server job process on its real engine, with three sites, whose runner only does what ``run`` does.
+
+    Returns: (server, runner, run manager, the three clients)
+    """
+    monkeypatch.setattr(fed_server, "Workspace", MagicMock())
+    server = FederatedServer(project_name="project", args=SimpleNamespace(set=[], workspace=None, config_folder=""))
+    clients = [Client(f"site-{i}", f"token-{i}") for i in (1, 2, 3)]
+    server.client_manager.set_clients({client.token: client for client in clients})
+    run_manager = MagicMock()
+    run_manager.new_context.side_effect = FLContextManager(
+        engine=server.engine,
+        identity_name="server",
+        job_id=job_id,
+        private_stickers={FLContextKey.JOB_META: job_meta or {}},
+    ).new_context
+    server.create_run_manager = MagicMock(return_value=run_manager)
+    runner = MagicMock(spec=ServerRunner)
+    runner.run.side_effect = lambda: run(server)
+    monkeypatch.setattr(fed_server, "ServerRunner", MagicMock(return_value=runner))
+    return server, runner, run_manager, clients
+
+
+def _start_run(server, job_id):
+    """Runs the job to its end. The roster thread must end with the run; a failed test does not leave it waiting."""
+    try:
+        server.start_run(job_id, "run-root", MagicMock(spec=ServerJsonConfigurator), MagicMock())
+        join_thread(server.engine.job_roster._thread)
+    finally:
+        if server.engine.job_roster is not None:
+            server.engine.job_roster.close()
+
+
+def test_start_run_creates_roster_without_parent_link(monkeypatch):
+    """A server job that has no parent process, as in the simulator, holds every client of its engine as active."""
+    seen_in_the_run = []
+
+    def run(server):
+        roster = server.engine.job_roster
+        seen_in_the_run.append((roster._thread.is_alive(), roster.status("site-1"), roster.status("site-2")))
+        server.end_cause.set(EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
+
+    server, _, _, (site_1, site_2, _) = _server_job(monkeypatch, "simulate_job", run)
+    assert server.engine.job_roster is None and server.parent_link is None
+
+    _start_run(server, "simulate_job")
+
+    roster = server.engine.job_roster
+    assert seen_in_the_run == [(True, SiteStatus.ACTIVE, SiteStatus.ACTIVE)]
+    assert roster.version == -1
+    assert roster.client_of_origin("site-1.simulate_job") is site_1
+    assert roster.client_of_origin("site-2.simulate_job") is site_2
+    assert server.engine.get_client_disconnect_time("site-1") is None
+
+
+_WORKFLOWS_DONE = (EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE, "")
+
+
+def _site_policy_violated(violation):
+    return EndOutcome.EXECUTION_EXCEPTION, EndReason.SITE_POLICY_VIOLATED, violation
+
+
+@pytest.mark.parametrize(
+    "job_meta, lost, expected_cause",
+    [
+        pytest.param(
+            {JobMetaKey.MIN_CLIENTS: 1, JobMetaKey.MANDATORY_CLIENTS: ["site-2"]},
+            ["site-1", "site-2"],
+            _site_policy_violated("required site(s) lost: ['site-2']"),
+            id="required_site",
+        ),
+        pytest.param(
+            {JobMetaKey.MIN_CLIENTS: 2},
+            ["site-1", "site-3"],
+            _site_policy_violated("1 usable site(s) < min_sites 2; lost: ['site-1', 'site-3']"),
+            id="min_sites",
+        ),
+        pytest.param(
+            {JobMetaKey.MIN_CLIENTS: 1, JobMetaKey.MANDATORY_CLIENTS: ["site-2"]},
+            ["site-1", "site-3"],
+            _WORKFLOWS_DONE,
+            id="tolerated",
+        ),
+    ],
+)
+def test_start_run_judges_a_lost_site_by_the_site_policy_of_the_job_meta(monkeypatch, job_meta, lost, expected_cause):
+    """With a parent process, sites that the parent reports lost end the run only when the job meta rules it out.
+
+    Each violation comes with the second loss: the policy of the job meta tolerates the first one. The run ends
+    as completed after its reports, so a loss that does not stop it shows as that cause.
+    """
+
+    def run(server):
+        for site in lost:
+            server.engine.job_roster.report_suspect(site, RosterReason.CJ_ENDED)
+        server.end_cause.set(*_WORKFLOWS_DONE)
+
+    server, runner, run_manager, _ = _server_job(monkeypatch, "job-1", run, job_meta)
+    # a parent that goes on owning the job
+    server.parent_link = SimpleNamespace(owner_gone=Event(), probe=lambda: None, contact=lambda period: period)
+
+    _start_run(server, "job-1")
+
+    cause = server.end_cause
+    assert (cause.outcome, cause.reason, cause.detail) == expected_cause
+    if expected_cause == _WORKFLOWS_DONE:
+        runner.abort.assert_not_called()
+        runner.system_panic.assert_not_called()
+    else:
+        runner.abort.assert_called_once_with()
+        (panic,) = runner.system_panic.call_args_list
+        assert panic.args[0] == "Aborting job due to deployment policy violation: " + cause.detail
+    disconnected = [
+        fl_ctx.get_prop(FLContextKey.DISCONNECTED_CLIENT_NAME)
+        for event_type, fl_ctx in (fired.args for fired in run_manager.fire_event.call_args_list)
+        if event_type == EventType.CLIENT_DISCONNECTED
+    ]
+    assert disconnected == lost
+    assert all(server.engine.get_client_disconnect_time(site) is not None for site in lost)
+
+
 @pytest.mark.parametrize(
     "enable_admin_listener, admin_port, admin_host, expected_root_urls",
     [
@@ -855,6 +978,7 @@ class TestFederatedServer:
         engine = ServerEngine.__new__(ServerEngine)
         engine.server = server
         engine.run_manager = None
+        engine.job_roster = None
         server.engine = engine
         server.ssid = ssid
 
@@ -1121,10 +1245,15 @@ class TestFederatedServer:
         fl_ctx.get_engine.return_value = engine
         engine.new_context = MagicMock(return_value=nullcontext(fl_ctx))
         engine.dispatch = MagicMock(return_value=Shareable())
+        engine.job_roster = roster = MagicMock(spec=JobRoster)
         request_cb = self._registered_request_cb(cell, channel)
 
         def return_code_for(ssid):
-            headers = {MessageHeaderKey.TOPIC: topic, CellMessageHeaderKeys.TOKEN: client.token}
+            headers = {
+                MessageHeaderKey.TOPIC: topic,
+                CellMessageHeaderKeys.TOKEN: client.token,
+                CellMessageHeaderKeys.CLIENT_NAME: client.name,
+            }
             if ssid is not None:
                 headers[CellMessageHeaderKeys.SSID] = ssid
             return request_cb(new_cell_message(headers, Shareable())).get_header(MessageHeaderKey.RETURN_CODE)
@@ -1134,9 +1263,11 @@ class TestFederatedServer:
 
             assert return_code_for(request_ssid) == F3ReturnCode.AUTHENTICATION_ERROR
             served.assert_not_called()
+            roster.touch.assert_not_called()
 
             assert return_code_for("expected-ssid") == F3ReturnCode.OK
             served.assert_called_once()
+            roster.touch.assert_called_once_with(client.name)
 
     def test_server_defaults_to_non_empty_session_id(self):
         with patch("nvflare.private.fed.server.fed_server.ServerEngine"):

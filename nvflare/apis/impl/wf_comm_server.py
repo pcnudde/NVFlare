@@ -23,7 +23,6 @@ from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import ConfigVarName, FLContextKey, ReservedKey, SystemConfigs, TaskResultReceipt
 from nvflare.apis.fl_context import FLContext
-from nvflare.apis.job_def import job_from_meta
 from nvflare.apis.shareable import ReservedHeaderKey, Shareable, make_copy
 from nvflare.apis.signal import Signal
 from nvflare.apis.wf_comm_spec import WFCommSpec
@@ -38,7 +37,7 @@ from nvflare.fuel.sec.task_audit import (
 )
 from nvflare.fuel.utils.config_service import ConfigService
 from nvflare.fuel.utils.msg_root_utils import delete_msg_root
-from nvflare.security.logging import secure_format_exception
+from nvflare.security.logging import secure_format_exception, secure_log_traceback
 from nvflare.widgets.info_collector import GroupInfoCollector, InfoCollector
 
 from .any_relay_manager import AnyRelayTaskManager
@@ -84,12 +83,6 @@ def _check_inputs(task: Task, fl_ctx: FLContext, targets: Union[List[Client], Li
                 )
 
 
-class _DeadClientStatus:
-    def __init__(self):
-        self.report_time = time.time()
-        self.disconnect_time = None
-
-
 class _CompletedClientTaskInfo:
     """Retired assignment identity and whether its complete result was received."""
 
@@ -120,16 +113,11 @@ class WFCommServer(FLComponent, WFCommSpec):
         self._stopped = threading.Event()
         # the monitor reports its first failure only
         self._monitor_failed = False
-        # the monitor reports a deployment policy violation only once
-        self._policy_panicked = False
         self._task_lock = Lock()
         # guards the first setting of a task's completion status; leaf lock: nothing is called while it is held
         self._status_lock = Lock()
         self._task_monitor = threading.Thread(target=self._monitor_tasks, args=(), name="wf_task", daemon=True)
         self._task_check_period = task_check_period
-        self._dead_client_grace = 60.0
-        self._dead_clients = {}  # clients reported dead: name => _DeadClientStatus
-        self._dead_clients_lock = Lock()  # need lock since dead_clients can be modified from different threads
         # make sure check_tasks, process_task_request, process_submission does not interfere with each other
         self._controller_lock = Lock()
 
@@ -151,9 +139,6 @@ class WFCommServer(FLComponent, WFCommSpec):
         self._engine = engine
         self._task_audit_base = prepare(
             lambda: build_context(fl_ctx, workflow_id=fl_ctx.get_prop(FLContextKey.WORKFLOW, ""))
-        )
-        self._dead_client_grace = ConfigService.get_float_var(
-            name=ConfigVarName.DEAD_CLIENT_GRACE_PERIOD, conf=SystemConfigs.APPLICATION_CONF, default=60.0
         )
         self._completed_client_task_cache_size = ConfigService.get_int_var(
             name=ConfigVarName.TASK_RESULT_HISTORY_SIZE,
@@ -209,15 +194,6 @@ class WFCommServer(FLComponent, WFCommSpec):
         """
         if event_type == InfoCollector.EVENT_TYPE_GET_STATS:
             self._set_stats(fl_ctx)
-
-    def process_dead_client_report(self, client_name: str, fl_ctx: FLContext):
-        with self._dead_clients_lock:
-            self.log_warning(fl_ctx, f"received dead job report for client {client_name}")
-            if not self._dead_clients.get(client_name):
-                self.log_warning(fl_ctx, f"client {client_name} is placed on dead client watch list")
-                self._dead_clients[client_name] = _DeadClientStatus()
-            else:
-                self.log_warning(fl_ctx, f"discarded dead client report {client_name=}: already on watch list")
 
     def process_task_request(self, client: Client, fl_ctx: FLContext) -> Tuple[str, str, Shareable]:
         """Called by runner when a client asks for a task.
@@ -1368,36 +1344,12 @@ class WFCommServer(FLComponent, WFCommSpec):
         )
         self.wait_for_task(task, abort_signal)
 
-    def _check_dead_clients(self):
-        if not self._dead_clients:
-            return
-
-        now = time.time()
-        with self._dead_clients_lock:
-            for client_name, status in self._dead_clients.items():
-                if status.disconnect_time:
-                    # already disconnected
-                    continue
-
-                if now - status.report_time < self._dead_client_grace:
-                    # this report is still fresh - consider the client to be still alive
-                    continue
-
-                # consider client disconnected
-                status.disconnect_time = now
-                self.logger.error(f"Client {client_name} is deemed disconnected!")
-                with self._engine.new_context() as fl_ctx:
-                    fl_ctx.set_prop(FLContextKey.DISCONNECTED_CLIENT_NAME, client_name)
-                    self.fire_event(EventType.CLIENT_DISCONNECTED, fl_ctx)
-
     def _monitor_tasks(self):
         while not self._stopped.is_set():
-            # a failing liveness check must not keep the tasks from being checked
-            for step in (self._check_liveness, self.check_tasks):
-                try:
-                    step()
-                except BaseException as e:
-                    self._on_monitor_failure(e)
+            try:
+                self.check_tasks()
+            except BaseException as e:
+                self._on_monitor_failure(e)
             self._stopped.wait(self._task_check_period)
 
     def _on_monitor_failure(self, error: BaseException):
@@ -1410,8 +1362,10 @@ class WFCommServer(FLComponent, WFCommSpec):
             with self._engine.new_context() as fl_ctx:
                 self.log_exception(fl_ctx, reason)
                 self.system_panic(reason, fl_ctx)
-        except Exception:
-            self.logger.exception("could not report the task monitor failure")
+        except BaseException as e:
+            # whatever a handler of the panic raises must not end the monitor thread
+            self.logger.error(f"could not report the task monitor failure: {type(e).__name__}")
+            secure_log_traceback(self.logger)
 
     @staticmethod
     def _monitor_failure_reason(error: BaseException) -> str:
@@ -1421,15 +1375,6 @@ class WFCommServer(FLComponent, WFCommSpec):
             # an error whose text cannot be produced is reported by its type
             detail = type(error).__name__
         return f"task monitor failed: {detail}"
-
-    def _check_liveness(self):
-        # determine clients are still active or not
-        self._check_dead_clients()
-
-        if not self._policy_panicked and self._job_policy_violated():
-            self._policy_panicked = True
-            with self._engine.new_context() as fl_ctx:
-                self.system_panic("Aborting job due to deployment policy violation", fl_ctx)
 
     @collect_events
     def check_tasks(self):
@@ -1606,55 +1551,10 @@ class WFCommServer(FLComponent, WFCommSpec):
                 return
             retired.wait(self._task_check_period)
 
-    def _job_policy_violated(self):
-        if not self._engine:
-            return False
-
-        with self._engine.new_context() as fl_ctx:
-            clients = self._engine.get_clients()
-            alive_clients = []
-            dead_clients = []
-
-            for client in clients:
-                if self.get_client_disconnect_time(client.name):
-                    dead_clients.append(client.name)
-                else:
-                    alive_clients.append(client.name)
-
-            if not dead_clients:
-                return False
-
-            if not alive_clients:
-                self.log_error(fl_ctx, f"All clients are dead: {dead_clients}")
-                return True
-
-            job_meta = fl_ctx.get_prop(FLContextKey.JOB_META)
-            job = job_from_meta(job_meta)
-            if len(alive_clients) < job.min_sites:
-                self.log_error(fl_ctx, f"Alive clients {len(alive_clients)} < required min {job.min_sites}")
-                return True
-
-            # check required clients:
-            if dead_clients and job.required_sites:
-                dead_required_clients = [c for c in dead_clients if c in job.required_sites]
-                if dead_required_clients:
-                    self.log_error(fl_ctx, f"Required client(s) dead: {dead_required_clients}")
-                    return True
-            return False
-
-    def client_is_active(self, client_name: str, reason: str, fl_ctx: FLContext):
-        with self._dead_clients_lock:
-            self.log_debug(fl_ctx, f"client {client_name} is active: {reason}")
-            if client_name in self._dead_clients:
-                self.log_info(fl_ctx, f"Client {client_name} is removed from watch list: {reason}")
-                status = self._dead_clients.pop(client_name)
-                if status.disconnect_time:
-                    self.log_info(fl_ctx, f"Client {client_name} is reconnected")
-                    fl_ctx.set_prop(FLContextKey.RECONNECTED_CLIENT_NAME, client_name)
-                    self.fire_event(EventType.CLIENT_RECONNECTED, fl_ctx)
-
     def get_client_disconnect_time(self, client_name: str):
         """Get the time that the client was deemed disconnected
+
+        The answer is the same in every workflow of the job.
 
         Args:
             client_name: name of the client
@@ -1662,7 +1562,4 @@ class WFCommServer(FLComponent, WFCommSpec):
         Returns: time at which the client was deemed disconnected; or None if the client is not disconnected
 
         """
-        status = self._dead_clients.get(client_name)
-        if status:
-            return status.disconnect_time
-        return None
+        return self._engine.get_client_disconnect_time(client_name) if self._engine else None

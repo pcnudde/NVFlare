@@ -100,6 +100,7 @@ class ServerCommandAgent(object):
                     error = self.engine.server.authentication_check(request)
                     if error:
                         return make_reply(ReturnCode.AUTHENTICATION_ERROR, error, None)
+                    self._note_request_of(client.name)
 
                 reply = command.process(data=data, fl_ctx=new_fl_ctx)
                 if reply is not None:
@@ -156,6 +157,16 @@ class ServerCommandAgent(object):
         clients = client_manager.clients
         return clients.get(token)
 
+    def _note_request_of(self, client_name) -> None:
+        """Tells the roster of the job that a request of this site's job process arrived.
+
+        The name is that of the authenticated sender; what the sender states about itself in the request is not
+        used.
+        """
+        roster = self.engine.job_roster
+        if roster is not None and isinstance(client_name, str):
+            roster.touch(client_name)
+
     def aux_communicate(self, request: CellMessage) -> CellMessage:
 
         assert isinstance(request, CellMessage), "request must be CellMessage but got {}".format(type(request))
@@ -184,12 +195,9 @@ class ServerCommandAgent(object):
 
             # The cell authenticator validates this transport header. Keep it
             # separate from sender-controlled peer context used by aux handlers.
-            fl_ctx.set_prop(
-                FLContextKey.CLIENT_NAME,
-                request.get_header(CellMessageHeaderKeys.CLIENT_NAME),
-                private=True,
-                sticky=False,
-            )
+            client_name = request.get_header(CellMessageHeaderKeys.CLIENT_NAME)
+            fl_ctx.set_prop(FLContextKey.CLIENT_NAME, client_name, private=True, sticky=False)
+            self._note_request_of(client_name)
             reply = engine.dispatch(topic=topic, request=data, fl_ctx=fl_ctx)
             if reply:
                 shared_fl_ctx = gen_new_peer_ctx(fl_ctx)

@@ -142,7 +142,6 @@ class ServerRunner(TBI):
 
     def _handle_sync_runner(self, topic: str, request: Shareable, fl_ctx: FLContext) -> Shareable:
         # simply ack
-        self._report_client_active("syncRunner", fl_ctx)
         return make_reply(ReturnCode.OK)
 
     def _audit_context(self, fl_ctx=None, **overrides):
@@ -333,21 +332,24 @@ class ServerRunner(TBI):
                         )
         elif event_type == EventType.FATAL_SYSTEM_ERROR:
             fl_ctx.set_prop(key=FLContextKey.FATAL_SYSTEM_ERROR, value=True, private=True, sticky=True)
-            detail = self._fatal_error_detail(fl_ctx.get_prop(key=FLContextKey.EVENT_DATA, default=""))
+            detail = self._fatal_error_detail(fl_ctx)
             self.log_error(fl_ctx, "Aborting current RUN due to FATAL_SYSTEM_ERROR received: {}".format(detail))
             self.end_cause.set(EndOutcome.EXECUTION_EXCEPTION, EndReason.FATAL_SYSTEM_ERROR, detail)
             self.abort(fl_ctx)
 
     @staticmethod
-    def _fatal_error_detail(event_data) -> str:
-        """Returns the text of a fatal error from the data of its event.
+    def _fatal_error_detail(fl_ctx: FLContext) -> str:
+        """Returns the text of the fatal error whose event is being handled.
 
         A panic raised in this process carries its reason; one reported by another site arrives as a
         federation event, which names the site.
         """
+        event_data = fl_ctx.get_prop(key=FLContextKey.EVENT_DATA, default="")
         if isinstance(event_data, Shareable):
-            return f"fatal system error reported by {event_data.get_header(FedEventHeader.ORIGIN, 'a client')}"
-        if isinstance(event_data, str) and event_data:
+            origin = event_data.get_header(FedEventHeader.ORIGIN)
+            if origin and origin != fl_ctx.get_identity_name():
+                return f"fatal system error reported by {origin}"
+        elif isinstance(event_data, str) and event_data:
             return event_data
         return "fatal system error"
 
@@ -397,8 +399,6 @@ class ServerRunner(TBI):
             task_audit.record("task.assignment.rejected", reason="missing_peer_context")
             self.log_debug(fl_ctx, "invalid task request: no peer context - asked client to try again later")
             return self._task_try_again()
-
-        self._report_client_active("getTask", fl_ctx)
 
         peer_job_id = peer_ctx.get_job_id()
         if not peer_job_id or peer_job_id != self.job_id:
@@ -559,20 +559,6 @@ class ServerRunner(TBI):
         # ask client to retry
         return "", "", None
 
-    def handle_dead_job(self, client_name: str, fl_ctx: FLContext):
-        with self.wf_lock:
-            try:
-                if self.current_wf is None:
-                    return
-
-                if self.current_wf.controller:
-                    self.current_wf.controller.communicator.process_dead_client_report(client_name, fl_ctx)
-
-            except Exception as e:
-                self.log_exception(
-                    fl_ctx, f"Error processing dead job by workflow {self.current_wf.id}: {secure_format_exception(e)}"
-                )
-
     @task_audit.collect_events
     def process_submission(self, client: Client, task_name: str, task_id: str, result: Shareable, fl_ctx: FLContext):
         """Confirm complete result receipt independently of application processing."""
@@ -590,14 +576,13 @@ class ServerRunner(TBI):
             try:
                 return self._process_submission(client, task_name, task_id, result, fl_ctx)
             except Exception:
-                # Preserve existing propagation, including activity bookkeeping,
-                # legacy audit calls and submission cleanup outside the inner catch.
+                # Preserve existing propagation, including legacy audit calls and
+                # submission cleanup outside the inner catch.
                 task_audit.record("task.result.handling_error", reason="processing_error", stage="admission_or_cleanup")
                 raise
 
     def _process_submission(self, client: Client, task_name: str, task_id: str, result: Shareable, fl_ctx: FLContext):
         self.log_info(fl_ctx, f"got result from client {client.name} for task: name={task_name}, id={task_id}")
-        self._report_client_active("submitTaskResult", fl_ctx)
 
         if not isinstance(result, Shareable):
             task_audit.record("task.result.rejected", reason="invalid_result_type")
@@ -782,21 +767,11 @@ class ServerRunner(TBI):
             finally:
                 communicator.finish_submission(task_id, fl_ctx)
 
-    def _report_client_active(self, reason: str, fl_ctx: FLContext):
-        with self.wf_lock:
-            if self.current_wf and self.current_wf.controller:
-                peer_ctx = fl_ctx.get_peer_context()
-                assert isinstance(peer_ctx, FLContext)
-                client_name = peer_ctx.get_identity_name()
-                self.current_wf.controller.communicator.client_is_active(client_name, reason, fl_ctx)
-
     def _handle_job_heartbeat(self, topic: str, request: Shareable, fl_ctx: FLContext) -> Shareable:
         self.log_debug(fl_ctx, "received client job_heartbeat")
-        self._report_client_active("jobHeartbeat", fl_ctx)
         return make_reply(ReturnCode.OK)
 
     def _handle_task_check(self, topic: str, request: Shareable, fl_ctx: FLContext) -> Shareable:
-        self._report_client_active("taskCheck", fl_ctx)
         task_id = request.get_header(ReservedHeaderKey.TASK_ID)
         if not task_id:
             self.log_error(fl_ctx, f"missing {ReservedHeaderKey.TASK_ID} in task_check request")
