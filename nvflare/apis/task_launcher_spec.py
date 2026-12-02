@@ -43,6 +43,13 @@ class TaskLaunchError(TaskLauncherError):
         self.handle = handle
 
 
+class TaskLaunchRejected(TaskLauncherError):
+    """The launch was refused and no execution was acquired.
+
+    There is no handle and nothing to cancel or settle.
+    """
+
+
 class UnsupportedTaskResourceError(TaskLauncherError):
     """A launcher cannot provide admission and reservation for requested resources."""
 
@@ -249,5 +256,9 @@ class TaskLauncherSpec(FLComponent, ABC):
             TaskLaunchError: If launch fails after an execution was acquired.
                 Its handle retains cleanup responsibility and the attempt
                 identity must not be reused.
+            TaskLaunchRejected: If the launch was refused before any execution
+                was acquired. The attempt is settled as never started.
+
+        Any other exception leaves it unknown whether an execution was acquired.
         """
         raise NotImplementedError()

@@ -38,6 +38,7 @@ from nvflare.apis.task_launcher_spec import (
     TaskHandleSpec,
     TaskLaunchError,
     TaskLauncherSpec,
+    TaskLaunchRejected,
     TaskLaunchRequest,
     TaskSettlementError,
 )
@@ -292,6 +293,10 @@ class TaskSupervisor:
             try:
                 attempt.launch_called = True
                 handle = launcher.launch_task(request)
+            except TaskLaunchRejected:
+                # Nothing was acquired: the attempt settles as never started.
+                attempt.launch_called = False
+                raise
             except TaskLaunchError as e:
                 # Acquiring a handle is ownership, including post-spawn errors.
                 with self._state_lock:

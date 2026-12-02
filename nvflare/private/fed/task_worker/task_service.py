@@ -17,6 +17,8 @@
 Only inert JSON is accepted. The CP installs each job's trusted backend before
 starting CJ; callers cannot choose runtime authority.
 Cleanup stays in CP after a CJ exits, disconnects, or loses its launch reply.
+A refused request is answered with ``{"rejected": true, "reason": ...}``; a
+refused launch acquired nothing. Any other failure leaves the outcome unknown.
 """
 
 import json
@@ -33,6 +35,7 @@ from nvflare.apis.task_launcher_spec import (
     TaskHandleSpec,
     TaskLauncherError,
     TaskLaunchError,
+    TaskLaunchRejected,
     TaskLaunchRequest,
     TaskSettlementError,
 )
@@ -44,7 +47,32 @@ _TOPIC = "request"
 _MAX_MESSAGE = 65536
 _CJ_OBSERVATION_INTERVAL = 10.0
 _MANAGED_CJ_OBSERVATION_INTERVAL = 1.0
+_MAX_LOGGED_REJECTIONS = 16
+_REJECTION_CODES = (ReturnCode.INVALID_REQUEST, ReturnCode.UNAUTHENTICATED)
 logger = logging.getLogger(__name__)
+
+
+class TaskRequestRejected(TaskLauncherError):
+    """The CP task service answered a request and refused it."""
+
+
+def _rejected(return_code, reason):
+    # The Cell layer can answer with the same return codes before the service
+    # sees a request. Only this body proves that the service itself refused it.
+    return make_reply(return_code, error=reason, body=json.dumps({"rejected": True, "reason": reason}))
+
+
+def _rejection_reason(reply):
+    """Return the CP's reason for an explicit rejection, or None for any other reply."""
+    if reply.get_header(MessageHeaderKey.RETURN_CODE) not in _REJECTION_CODES:
+        return None
+    try:
+        body = json.loads(reply.payload)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(body, dict) or body.get("rejected") is not True:
+        return None
+    return str(body.get("reason", ""))
 
 
 def _status_dict(status):
@@ -86,6 +114,7 @@ class _Job:
         self.wake = threading.Event()
         self.attempts = {}
         self.cancel_fences = 0
+        self.logged_rejections = set()
         self.next_cj_observation = 0.0
         self.closed = False
         self.released = False
@@ -351,8 +380,18 @@ class CPTaskService:
     def _new_attempt(self, request, **kwargs):
         return _Attempt(request, execution_id=self.job_class.pending_id, **kwargs)
 
+    def _log_rejection(self, job, reason):
+        # Once per reason, and bounded: a reason can carry request text.
+        with job.lock:
+            if reason in job.logged_rejections or len(job.logged_rejections) >= _MAX_LOGGED_REJECTIONS:
+                return
+            job.logged_rejections.add(reason)
+        logger.warning("%s task request rejected for job %s: %s", self.backend_name, job.job_id, reason)
+
     def _request(self, message):
         # The channel deliberately does not accept arbitrary component/request objects.
+        # A caller must prove the job capability and origin before it can add to the CP log.
+        authenticated_job = None
         try:
             if not isinstance(message.payload, str) or len(message.payload) > _MAX_MESSAGE:
                 raise ValueError("task control requires bounded JSON")
@@ -369,7 +408,8 @@ class CPTaskService:
                 or not secrets.compare_digest(token, job.token)
                 or message.get_header(MessageHeaderKey.ORIGIN) != job.origin
             ):
-                return make_reply(ReturnCode.UNAUTHENTICATED)
+                return _rejected(ReturnCode.UNAUTHENTICATED, "unknown job or invalid task capability")
+            authenticated_job = job
             action = data.get("action")
             if action == "close" and set(data) == {"job_id", "token", "action"}:
                 job.close()
@@ -461,7 +501,10 @@ class CPTaskService:
             job.wake.set()
             return make_reply(ReturnCode.OK, body=json.dumps(result))
         except (ValueError, TypeError, KeyError) as error:
-            return make_reply(ReturnCode.INVALID_REQUEST, error=str(error))
+            reason = str(error)
+            if authenticated_job is not None:
+                self._log_rejection(authenticated_job, reason)
+            return _rejected(ReturnCode.INVALID_REQUEST, reason)
 
 
 class CPTaskClient:
@@ -490,11 +533,14 @@ class CPTaskClient:
             request=new_cell_message({}, payload),
             timeout=self.request_timeout,
         )
-        if reply.get_header(MessageHeaderKey.RETURN_CODE) != ReturnCode.OK:
-            raise TaskLauncherError(
-                f"CP task {action} rejected or unavailable: {reply.get_header(MessageHeaderKey.RETURN_CODE)}"
-            )
-        return json.loads(reply.payload)
+        return_code = reply.get_header(MessageHeaderKey.RETURN_CODE)
+        if return_code == ReturnCode.OK:
+            return json.loads(reply.payload)
+        reason = _rejection_reason(reply)
+        if reason is not None:
+            raise TaskRequestRejected(f"CP task {action} rejected: {reason}")
+        # The request may or may not have been applied.
+        raise TaskLauncherError(f"CP task {action} unavailable: {return_code}")
 
     def launch(self, request):
         if self.closed:
@@ -522,6 +568,9 @@ class CPTaskClient:
                     cwd=request.cwd,
                 )
             )
+        except TaskRequestRejected as error:
+            # The CP acquired nothing, so there is no handle to cancel or fence.
+            raise TaskLaunchRejected(str(error)) from error
         except Exception as error:
             # The request can have reached CP even when its reply was lost.
             raise TaskLaunchError("CP task launch reply unavailable", handle) from error

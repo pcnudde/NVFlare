@@ -27,7 +27,12 @@ import pytest
 
 from nvflare.apis.fl_constant import ReturnCode, TaskResultReceipt
 from nvflare.apis.shareable import Shareable
-from nvflare.apis.task_launcher_spec import TaskExecutionInterrupted, TaskLaunchError, TaskSettlementError
+from nvflare.apis.task_launcher_spec import (
+    TaskExecutionInterrupted,
+    TaskLaunchError,
+    TaskLaunchRejected,
+    TaskSettlementError,
+)
 from nvflare.private.fed.resource_stats import task_rollup
 from nvflare.private.fed.task_worker.artifacts import FileTaskArtifactStore, IncompleteTaskArtifactError
 from nvflare.private.fed.task_worker.protocol import read_bootstrap
@@ -141,6 +146,26 @@ def test_ambiguous_launch_error_is_not_reported_as_observed_zero_work(tmp_path):
     with pytest.raises(OSError, match="lost launch response"):
         supervisor.run(**attempt)
     reducer.settle.assert_called_once_with(attempt["bootstrap"].identity, None, started=None, settled=False)
+
+
+def test_rejected_launch_is_reported_as_not_started(tmp_path):
+    reducer = task_rollup.TaskResourceReducer()
+    settle = reducer.settle = Mock(wraps=reducer.settle)
+    supervisor = TaskSupervisor(resource_reducer=reducer)
+    attempt, _ = _attempt(tmp_path)
+    attempt["launcher"].launch_task.side_effect = TaskLaunchRejected("job task admission is closed")
+    with pytest.raises(TaskLaunchRejected, match="job task admission is closed"):
+        supervisor.run(**attempt)
+    settle.assert_called_once_with(attempt["bootstrap"].identity, None, started=False, settled=False)
+    assert not supervisor.owns_execution
+    assert not supervisor.settlement_unconfirmed
+    snapshot = reducer.snapshot()
+    assert snapshot["duration_contained"]
+    assert snapshot["cpu_consumed"] is None and not snapshot["issues"]
+    assert _records(attempt)[-1]["error_type"] == "TaskLaunchRejected"
+
+    following, _ = _attempt(tmp_path, attempt_id="attempt-2")
+    assert supervisor.run(**following).result["value"] == 2
 
 
 def test_late_cleanup_proof_folds_resources_without_clearing_the_runtime_fence(tmp_path):

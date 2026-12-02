@@ -27,9 +27,11 @@ from unittest.mock import Mock
 import pytest
 
 from nvflare.apis.job_launcher_spec import JobReturnCode
-from nvflare.apis.task_launcher_spec import TaskLauncherError, TaskLaunchError, TaskResourceRequest
+from nvflare.apis.shareable import Shareable
+from nvflare.apis.task_launcher_spec import TaskLauncherError, TaskLaunchError, TaskLaunchRejected, TaskResourceRequest
 from nvflare.apis.workspace import Workspace
 from nvflare.app_opt.job_launcher.slurm.config import CommandResult, LookupStatus, QueryResult, SubmissionResult
+from nvflare.app_opt.job_launcher.slurm.task_launcher import SlurmTaskLauncher
 from nvflare.app_opt.job_launcher.slurm.task_service import (
     ENV_TASK_OWNER,
     ENV_TASK_TOKEN,
@@ -40,6 +42,7 @@ from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, ReturnCode
 from nvflare.fuel.f3.cellnet.utils import new_cell_message
 from nvflare.private.fed.client.task_runtime import JobHandleWithTaskWorkers
 from nvflare.private.fed.task_worker.protocol import read_bootstrap, write_bootstrap
+from nvflare.private.fed.task_worker.supervisor import TaskSupervisor
 from tests.slurm_test_utils import _accounting, _backend, _query, _supervisor_case
 
 
@@ -110,6 +113,7 @@ def owned(tmp_path, monkeypatch, request):
         owner=owner,
         client=client,
         cell=cell,
+        supervision=arguments,
     )
     try:
         yield case
@@ -306,7 +310,7 @@ def test_lost_cell_launch_reply_does_not_lose_or_duplicate_allocation(owned):
 
 def test_cancel_before_delayed_launch_fences_the_attempt(owned):
     owned.client.call("cancel", task_id="task-1", attempt_id="attempt-1")
-    with pytest.raises(TaskLaunchError):
+    with pytest.raises(TaskLaunchRejected, match="already bound to another request"):
         owned.client.launch(owned.request)
     assert not owned.adapter.submit.called
 
@@ -469,13 +473,61 @@ def test_proxy_settlement_timeout_does_not_sleep_past_deadline(owned):
 
 
 @pytest.mark.parametrize("full_history", [False, True])
-def test_closed_admission_settles_cancellation_of_a_rejected_launch(owned, full_history):
+def test_closed_admission_rejects_launch_without_handle_or_fence(owned, full_history):
+    if full_history:
+        owned.backend.max_attempts = 1
+        owned.client.call("cancel", task_id="earlier-task", attempt_id="earlier-attempt")
+    owned.owner.close()
+    proxy = SlurmTaskLauncher(
+        workspace_path=owned.backend.manager.config.workspace_path, shared_filesystem=True, cgroup_enforced=True
+    )
+    proxy._client = owned.client
+    actions = []
+    send = owned.cell.send_request
+
+    def recorded_send(**kwargs):
+        actions.append(json.loads(kwargs["request"].payload)["action"])
+        return send(**kwargs)
+
+    owned.cell.send_request = recorded_send
+    reducer = Mock(register=Mock(return_value=True))
+    supervisor = TaskSupervisor(resource_reducer=reducer)
+    arguments = dict(
+        owned.supervision,
+        input_payload=Shareable({"value": 1}),
+        launcher=proxy,
+        request_factory=lambda identity, path: replace(
+            owned.request, argv=(*owned.request.argv[:4], path, *owned.request.argv[5:])
+        ),
+    )
+    with pytest.raises(TaskLaunchRejected, match="job task admission is closed"):
+        supervisor.run(**arguments)
+    assert actions == ["launch"], "a rejected launch must not be cancelled or polled"
+    assert not supervisor.settlement_unconfirmed
+    assert not supervisor.owns_execution
+    assert len(owned.owner.attempts) == int(full_history)
+    assert ("task-1", "attempt-1") not in owned.owner.attempts
+    assert not owned.adapter.submit.called
+    assert not owned.adapter.cancel.called
+    reducer.settle.assert_called_once_with(arguments["bootstrap"].identity, None, started=False, settled=False)
+
+
+@pytest.mark.parametrize("full_history", [False, True])
+def test_lost_launch_reply_on_closed_job_settles_cancel(owned, full_history):
     if full_history:
         owned.backend.max_attempts = 1
         owned.client.call("cancel", task_id="earlier-task", attempt_id="earlier-attempt")
     owned.client.call("close")
+    send = owned.cell.send_request
+
+    def lose_reply(**kwargs):
+        send(**kwargs)
+        raise TimeoutError("reply lost after CP answered the request")
+
+    owned.cell.send_request = lose_reply
     with pytest.raises(TaskLaunchError) as failure:
         owned.client.launch(owned.request)
+    owned.cell.send_request = send
 
     # A failed regression must report unconfirmed cleanup immediately, rather
     # than spending the normal cleanup deadline waiting for a nonexistent job.

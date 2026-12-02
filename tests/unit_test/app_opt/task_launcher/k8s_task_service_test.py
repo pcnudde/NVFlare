@@ -14,22 +14,29 @@
 
 import copy
 import json
+import logging
 import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
 from nvflare.apis.event_type import EventType
-from nvflare.apis.task_launcher_spec import TaskExecutionPhase, TaskLaunchError
+from nvflare.apis.shareable import Shareable
+from nvflare.apis.signal import Signal
+from nvflare.apis.task_launcher_spec import TaskExecutionPhase, TaskLaunchError, TaskLaunchRejected
 from nvflare.app_opt.job_launcher.workspace_cell_transfer import ENV_WORKSPACE_OWNER_FQCN
 from nvflare.app_opt.task_launcher.k8s_launcher import SETTLEMENT_FINALIZER, K8sTaskLauncher
 from nvflare.app_opt.task_launcher.k8s_task_service import K8sTaskClient
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, ReturnCode
-from nvflare.fuel.f3.cellnet.utils import new_cell_message
+from nvflare.fuel.f3.cellnet.utils import make_reply, new_cell_message
+from nvflare.private.fed.task_worker import task_service
+from nvflare.private.fed.task_worker.supervisor import TaskSupervisor, TaskSupervisorOptions
 from tests.k8s_task_test_utils import ApiError, wire_client
+
+SERVICE_LOGGER = task_service.__name__
 
 
 def eventually(check, timeout=2):
@@ -87,6 +94,44 @@ def raw(cell, **overrides):
     )
     data.update(overrides)
     return cell.send_request(request=new_cell_message({}, json.dumps(data)))
+
+
+@pytest.fixture
+def supervised(control, setup, tmp_path):
+    """A CJ task supervisor that reaches the CP service through the Kubernetes proxy launcher."""
+    _, _, request, store, bootstrap = setup
+    _, _, _, cell, _, _, client = control
+    proxy = K8sTaskLauncher("site", "trusted", request.cwd, "pvc", "no-api")
+    proxy._client = client
+    reducer = Mock(register=Mock(return_value=True))
+    supervisor = TaskSupervisor(resource_reducer=reducer)
+    actions = []
+    send = cell.send_request
+
+    def recorded_send(*, request, **kwargs):
+        actions.append(json.loads(request.payload)["action"])
+        return send(request=request, **kwargs)
+
+    cell.send_request = recorded_send
+
+    def identity(attempt_id):
+        return replace(bootstrap.identity, attempt_id=attempt_id)
+
+    def run(attempt_id):
+        return supervisor.run(
+            bootstrap=replace(bootstrap, identity=identity(attempt_id)),
+            store=store,
+            input_payload=Shareable(),
+            runtime_root=str(tmp_path / "runtime"),
+            launcher=proxy,
+            abort_signal=Signal(),
+            request_factory=lambda actual, path: replace(
+                request, attempt_id=actual.attempt_id, argv=(*request.argv[:4], path, *request.argv[5:])
+            ),
+            options=TaskSupervisorOptions(worker_timeout=10, settlement_timeout=5, poll_interval=0.001),
+        )
+
+    return SimpleNamespace(supervisor=supervisor, reducer=reducer, actions=actions, identity=identity, run=run)
 
 
 @pytest.mark.parametrize(
@@ -181,7 +226,7 @@ def test_lost_reply_cancel_fences_delayed_launch_before_acquisition(control):
     with client.cell.service.lock:
         client.cell.service.jobs["job"] = owner
     client.call("cancel", task_id=request.task_id, attempt_id=request.attempt_id)
-    with pytest.raises(TaskLaunchError):
+    with pytest.raises(TaskLaunchRejected, match="already bound to another request"):
         client.launch(request)
     assert not api.calls
     assert client.call("poll", task_id=request.task_id, attempt_id=request.attempt_id)["settled"]
@@ -249,7 +294,7 @@ def test_new_attempt_cannot_overlap_an_unsettled_worker(control):
     client.launch(request)
     eventually(lambda: api.pod is not None)
     api.running()
-    with pytest.raises(TaskLaunchError):
+    with pytest.raises(TaskLaunchRejected, match="already owns an unsettled task"):
         client.launch(replace(request, attempt_id="another"))
     assert api.calls.count("create") == 1
 
@@ -356,9 +401,9 @@ def test_unknown_cancel_flood_seals_admission_without_evicting_fences(control, m
     assert len(owner.attempts) == 3
     for index in range(3):
         assert client.call("cancel", task_id=request.task_id, attempt_id=str(index))["settled"]
-        with pytest.raises(TaskLaunchError):
+        with pytest.raises(TaskLaunchRejected, match="already bound to another request"):
             client.launch(replace(request, attempt_id=str(index)))
-    with pytest.raises(TaskLaunchError):
+    with pytest.raises(TaskLaunchRejected, match="job task admission is closed"):
         client.launch(request)
     assert not api.calls
 
@@ -403,10 +448,112 @@ def test_rejected_launch_flood_is_bounded_and_seals_admission(control):
     for index in range(3):
         handle = client.launch(replace(invalid, attempt_id=str(index)))
         assert handle.wait_for_settlement(2).failure_reason
-    with pytest.raises(TaskLaunchError):
+    with pytest.raises(TaskLaunchRejected, match="task attempt history limit reached"):
         client.launch(replace(invalid, attempt_id="overflow"))
     assert owner.closed
     assert len(owner.attempts) == 3
     assert owner.cancel_fences == 0
     assert not api.calls
     assert client.call("cancel", task_id=request.task_id, attempt_id="0")["settled"]
+
+
+def test_closed_admission_rejects_launch_without_handle_or_fence(control, supervised):
+    _, api, _, _, _, owner, _ = control
+    owner.close()
+    with pytest.raises(TaskLaunchRejected, match="job task admission is closed"):
+        supervised.run("after-close")
+    assert supervised.actions == ["launch"], "a rejected launch must not be cancelled or polled"
+    assert not supervised.supervisor.settlement_unconfirmed
+    assert not supervised.supervisor.owns_execution
+    assert not owner.attempts
+    assert not api.calls
+    supervised.reducer.settle.assert_called_once_with(
+        supervised.identity("after-close"), None, started=False, settled=False
+    )
+
+
+def test_attempt_history_limit_fails_task_with_reason(control, setup, supervised):
+    backend, api, _, _, _, owner, _ = control
+    store = setup[3]
+    backend.max_attempts = 1
+
+    def complete_worker():
+        store.commit_result(supervised.identity("first"), Shareable({"value": 1}))
+        api.finish()
+
+    api.on_create = complete_worker
+    assert supervised.run("first").result["value"] == 1
+    api.on_create = None
+    supervised.actions.clear()
+
+    with pytest.raises(TaskLaunchRejected, match="task attempt history limit reached"):
+        supervised.run("second")
+    assert supervised.actions == ["launch"], "a rejected launch must not be cancelled or polled"
+    assert not supervised.supervisor.settlement_unconfirmed
+    assert not supervised.supervisor.owns_execution
+    assert owner.closed
+    assert list(owner.attempts) == [("task", "first")]
+    assert api.calls.count("create") == 1
+    assert supervised.reducer.settle.call_args == call(
+        supervised.identity("second"), None, started=False, settled=False
+    )
+
+
+@pytest.mark.parametrize(
+    "return_code,error,body",
+    [
+        (ReturnCode.INVALID_REQUEST, "", None),
+        (ReturnCode.UNAUTHENTICATED, "origin does not belong to sending peer", None),
+        (ReturnCode.INVALID_REQUEST, "", "not a task control reply"),
+        (ReturnCode.INVALID_REQUEST, "", json.dumps({"reason": "no rejection marker"})),
+        (ReturnCode.INVALID_REQUEST, "", json.dumps({"rejected": "true", "reason": "marker is not a boolean"})),
+        (ReturnCode.PROCESS_EXCEPTION, "", json.dumps({"rejected": True, "reason": "not a rejection code"})),
+    ],
+    ids=["cell-invalid", "cell-unauthenticated", "not-json", "no-marker", "non-boolean-marker", "other-code"],
+)
+def test_cell_level_rejection_is_not_an_explicit_rejection(control, return_code, error, body):
+    _, api, request, cell, _, owner, client = control
+    cell.send_request = lambda **kwargs: make_reply(return_code, error, body)
+    with pytest.raises(TaskLaunchError, match="reply unavailable") as failure:
+        client.launch(request)
+    assert failure.value.handle.request == request
+    assert not owner.attempts and not api.calls
+
+
+def test_rejection_is_logged_once_per_job_and_not_before_authentication(control, caplog, monkeypatch):
+    _, _, request, cell, _, owner, client = control
+    caplog.set_level(logging.WARNING, logger=SERVICE_LOGGER)
+
+    def logged():
+        return [record.getMessage() for record in caplog.records if record.name == SERVICE_LOGGER]
+
+    owner.close()
+    for _ in range(2):
+        with pytest.raises(TaskLaunchRejected, match="job task admission is closed"):
+            client.launch(request)
+    assert logged() == ["Kubernetes task request rejected for job job: job task admission is closed"]
+
+    for _ in range(2):
+        assert raw(cell, action="adopt").get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.INVALID_REQUEST
+    assert len(logged()) == 2 and logged()[1].endswith("unsupported task control fields or action")
+
+    monkeypatch.setattr(task_service, "_MAX_LOGGED_REJECTIONS", 2)
+    assert raw(cell, task_id="").get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.INVALID_REQUEST
+    assert len(logged()) == 2, "the per-job rejection log must stay bounded"
+
+    caplog.clear()
+    replies = [
+        raw(cell, token="other-job-token"),
+        raw(cell, job_id="other-job"),
+        raw(cell, token="job-token\N{LATIN SMALL LETTER O WITH DIAERESIS}"),
+        cell.send_request(request=new_cell_message({}, "not json")),
+    ]
+    cell.origin = "site-parent.other-job"
+    replies.append(raw(cell, bootstrap=request.argv[4], cwd=request.cwd))
+    for reply in replies:
+        assert reply.get_header(MessageHeaderKey.RETURN_CODE) in (
+            ReturnCode.UNAUTHENTICATED,
+            ReturnCode.INVALID_REQUEST,
+        )
+        assert json.loads(reply.payload) == {"rejected": True, "reason": reply.get_header(MessageHeaderKey.ERROR)}
+    assert not logged()
