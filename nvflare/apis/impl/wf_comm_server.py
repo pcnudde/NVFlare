@@ -84,13 +84,6 @@ def _check_inputs(task: Task, fl_ctx: FLContext, targets: Union[List[Client], Li
                 )
 
 
-def _get_client_task(target, task: Task):
-    for ct in task.client_tasks:
-        if target == ct.client.name:
-            return ct
-    return None
-
-
 class _DeadClientStatus:
     def __init__(self):
         self.report_time = time.time()
@@ -1509,10 +1502,21 @@ class WFCommServer(FLComponent, WFCommSpec):
             self._complete_task(task, TaskCompletionStatus.TIMEOUT)
             return
 
-        # check whether clients that the task is waiting are all dead
-        dead_clients = self._get_task_dead_clients(task)
-        if dead_clients:
-            self.logger.info(f"client {dead_clients} is dead - set task {task.name} to TIMEOUT")
+        # check whether every client that the task is waiting for is lost: nothing can advance the task then
+        if manager is None:
+            # only its manager knows which clients a task is waiting for
+            return
+
+        lead_time = ConfigService.get_float_var(
+            name=ConfigVarName.DEAD_CLIENT_CHECK_LEAD_TIME, conf=SystemConfigs.APPLICATION_CONF, default=30.0
+        )
+        if now - task.schedule_time < lead_time:
+            # which clients are lost may not have settled yet right after the task is scheduled
+            return
+
+        blocking_clients = manager.get_blocking_clients(task)
+        if blocking_clients and all(self.get_client_disconnect_time(name) for name in blocking_clients):
+            self.logger.info(f"clients {blocking_clients} are lost - task {task.name} ends with CLIENT_DEAD")
             self._complete_task(task, TaskCompletionStatus.CLIENT_DEAD)
 
     def _remove_task(self, task: Task, retirement_contexts: dict):
@@ -1579,38 +1583,6 @@ class WFCommServer(FLComponent, WFCommSpec):
     def _retired_event(task: Task) -> threading.Event:
         """The event that is set when the task has fully left the communicator, also for a task not scheduled here."""
         return task.props.setdefault(_TASK_KEY_RETIRED, threading.Event())
-
-    def _get_task_dead_clients(self, task: Task):
-        """
-        See whether the task is only waiting for response from a dead client
-        """
-        now = time.time()
-        lead_time = ConfigService.get_float_var(
-            name=ConfigVarName.DEAD_CLIENT_CHECK_LEAD_TIME, conf=SystemConfigs.APPLICATION_CONF, default=30.0
-        )
-        if now - task.schedule_time < lead_time:
-            # due to potential race conditions, we'll wait for at least 1 minute after the task
-            # is started before checking dead clients.
-            return None
-
-        dead_clients = []
-        for target in task.targets:
-            ct = _get_client_task(target, task)
-            if ct is not None and ct.result_received_time:
-                # response has been received from this client
-                continue
-
-            # either we have not sent the task to this client or we have not received response
-            # is the client already dead?
-            if self.get_client_disconnect_time(target):
-                # this client is dead - remember it
-                dead_clients.append(target)
-            else:
-                # this client is still alive
-                # we let the task continue its course since we still have live clients
-                return None
-
-        return dead_clients
 
     def wait_for_task(self, task: Task, abort_signal: Signal):
         """Block until the task has fully left the communicator.

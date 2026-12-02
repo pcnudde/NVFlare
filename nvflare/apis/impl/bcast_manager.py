@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import time
-from typing import Tuple
+from typing import List, Tuple
 
 from nvflare.apis.controller_spec import ClientTask, Task, TaskCompletionStatus
 from nvflare.apis.fl_context import FLContext
@@ -124,3 +124,17 @@ class BcastForeverTaskManager(TaskManager):
         """
         # never exit
         return False, TaskCompletionStatus.IGNORED
+
+    def get_blocking_clients(self, task: Task) -> List[str]:
+        """Determine the clients that the task is waiting for in its current state.
+
+        The task is sent to a target each time the target asks, whether or not it has returned a result,
+        so every target keeps the task going.
+
+        Args:
+            task (Task): an instance of Task
+
+        Returns:
+            List[str]: names of all targets
+        """
+        return list(task.targets or [])

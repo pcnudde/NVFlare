@@ -39,6 +39,7 @@ from nvflare.apis.fl_constant import FLContextKey, TaskResultReceipt
 from nvflare.apis.fl_context import FLContext, FLContextManager
 from nvflare.apis.impl.controller import Controller
 from nvflare.apis.impl.wf_comm_server import WFCommServer
+from nvflare.apis.job_def import JobMetaKey
 from nvflare.apis.server_engine_spec import ServerEngineSpec
 from nvflare.apis.shareable import ReservedHeaderKey, Shareable
 from nvflare.apis.signal import Signal
@@ -48,6 +49,9 @@ logger = logging.getLogger()
 logger.setLevel(logging.DEBUG)
 
 _real_sleep = time.sleep
+
+# How long a client that was reported dead is still taken to be alive.
+_DEAD_CLIENT_GRACE_PERIOD = 60.0
 
 # Production modules whose `time` reference is replaced with a FakeClock-backed namespace.
 # Each module imports `time` at the top, so we patch the module-level attribute.
@@ -263,7 +267,8 @@ def _setup_system(num_clients=1):
         identity_name="__mock_server_engine",
         job_id="job_1",
         public_stickers={},
-        private_stickers={},
+        # the job tolerates the loss of all clients but one
+        private_stickers={FLContextKey.JOB_META: {JobMetaKey.MIN_CLIENTS: 1}},
     )
     mock_server_engine.new_context.return_value = context_manager.new_context()
     mock_server_engine.get_clients.return_value = clients_list
@@ -329,6 +334,20 @@ class TestController:
     def teardown_system(self, controller, fl_ctx):
         controller.communicator.finalize_run(fl_ctx=fl_ctx)
         self._systems.remove((controller, fl_ctx))
+
+    def lose_client(self, controller, fl_ctx, client):
+        """Report the client dead and let the report outlive the grace period, so the client counts as lost.
+
+        The grace period is longer than the time a task must have been scheduled before it is judged for
+        lost clients, so the next monitor pass judges every task that is standing now.
+        """
+        communicator = controller.communicator
+        communicator.process_dead_client_report(client.name, fl_ctx)
+        self.clock.advance(_DEAD_CLIENT_GRACE_PERIOD)
+        wait_for(
+            lambda: communicator.get_client_disconnect_time(client.name),
+            message=f"{client.name} was not deemed disconnected",
+        )
 
 
 class TestTaskManagement(TestController):
@@ -2566,6 +2585,81 @@ class TestRelayBehavior(TestController):
         join_thread(launch_thread)
         self.teardown_system(controller, fl_ctx)
 
+    @pytest.mark.parametrize("send_order", [SendOrder.SEQUENTIAL, SendOrder.ANY], ids=["sequential", "any"])
+    def test_relay_assignee_lost_ends_client_dead(self, method, send_order):
+        controller, fl_ctx, clients = self.setup_system(3)
+        communicator = controller.communicator
+        assignee, waiting_target, _ = clients
+        task = create_task("__test_task")
+        launch_thread = self.make_thread(
+            target=launch_task,
+            kwargs={
+                "controller": controller,
+                "task": task,
+                "method": method,
+                "fl_ctx": fl_ctx,
+                "kwargs": {"targets": clients, "send_order": send_order, "dynamic_targets": False},
+            },
+        )
+        get_ready(launch_thread, controller, task)
+        task_name, _, _ = communicator.process_task_request(assignee, fl_ctx)
+        assert task_name == "__test_task"
+
+        # A target that does not have the task decides nothing: the relay waits for its assignee.
+        self.lose_client(controller, fl_ctx, waiting_target)
+        communicator.check_tasks()
+        assert task.completion_status is None
+        assert controller.get_num_standing_tasks() == 1
+
+        # The last target is alive, but it is not given the task before the assignee answers.
+        self.lose_client(controller, fl_ctx, assignee)
+        communicator.check_tasks()
+        assert task.completion_status == TaskCompletionStatus.CLIENT_DEAD
+        assert controller.get_num_standing_tasks() == 0
+
+        join_thread(launch_thread)
+        self.teardown_system(controller, fl_ctx)
+
+    def test_relay_overdue_assignee_passes_the_wait_to_the_next_target(self, method):
+        task_result_timeout = int(2 * _DEAD_CLIENT_GRACE_PERIOD)
+        controller, fl_ctx, clients = self.setup_system(3)
+        communicator = controller.communicator
+        assignee, next_target, _ = clients
+        task = create_task("__test_task")
+        launch_thread = self.make_thread(
+            target=launch_task,
+            kwargs={
+                "controller": controller,
+                "task": task,
+                "method": method,
+                "fl_ctx": fl_ctx,
+                "kwargs": {
+                    "targets": clients,
+                    "send_order": SendOrder.SEQUENTIAL,
+                    "task_result_timeout": task_result_timeout,
+                    "dynamic_targets": False,
+                },
+            },
+        )
+        get_ready(launch_thread, controller, task)
+        task_name, _, _ = communicator.process_task_request(assignee, fl_ctx)
+        assert task_name == "__test_task"
+
+        # The assignee is alive and may still answer in time, so the lost next target does not end the relay.
+        self.lose_client(controller, fl_ctx, next_target)
+        communicator.check_tasks()
+        assert task.completion_status is None
+        assert controller.get_num_standing_tasks() == 1
+
+        # Once the assignee is overdue the relay only waits for the next target to take the task.
+        self.clock.advance(task_result_timeout)
+        communicator.check_tasks()
+        assert task.completion_status == TaskCompletionStatus.CLIENT_DEAD
+        assert controller.get_num_standing_tasks() == 0
+
+        join_thread(launch_thread)
+        self.teardown_system(controller, fl_ctx)
+
 
 def _assert_other_clients_get_no_task(controller, fl_ctx, client_idx: int, clients):
     """Assert clients get no task."""
@@ -2794,6 +2888,104 @@ class TestSendBehavior(TestController):
         assert controller.get_num_standing_tasks() == 0
         assert task.completion_status == TaskCompletionStatus.OK
         join_thread(launch_thread)
+        self.teardown_system(controller, fl_ctx)
+
+    def test_send_assignee_lost_ends_client_dead(self, method):
+        controller, fl_ctx, clients = self.setup_system(3)
+        communicator = controller.communicator
+        assignee, other_target, _ = clients
+        task = create_task("__test_task")
+        launch_thread = self.make_thread(
+            target=launch_task,
+            kwargs={
+                "controller": controller,
+                "task": task,
+                "method": method,
+                "fl_ctx": fl_ctx,
+                "kwargs": {"targets": [assignee, other_target], "send_order": SendOrder.ANY},
+            },
+        )
+        get_ready(launch_thread, controller, task)
+        task_name, _, _ = communicator.process_task_request(assignee, fl_ctx)
+        assert task_name == "__test_task"
+
+        # The other target is alive, but the task is sent to one client only.
+        assert communicator.process_task_request(other_target, fl_ctx) == ("", "", None)
+        self.lose_client(controller, fl_ctx, assignee)
+        communicator.check_tasks()
+        assert task.completion_status == TaskCompletionStatus.CLIENT_DEAD
+        assert controller.get_num_standing_tasks() == 0
+
+        join_thread(launch_thread)
+        self.teardown_system(controller, fl_ctx)
+
+    def test_send_first_target_lost_before_assignment(self, method):
+        controller, fl_ctx, clients = self.setup_system(3)
+        communicator = controller.communicator
+        first_target, second_target, _ = clients
+        task = create_task("__test_task")
+        launch_thread = self.make_thread(
+            target=launch_task,
+            kwargs={
+                "controller": controller,
+                "task": task,
+                "method": method,
+                "fl_ctx": fl_ctx,
+                "kwargs": {"targets": [first_target, second_target], "send_order": SendOrder.SEQUENTIAL},
+            },
+        )
+        get_ready(launch_thread, controller, task)
+
+        # The second target is alive, but without an assignment timeout its turn never comes.
+        assert communicator.process_task_request(second_target, fl_ctx) == ("", "", None)
+        self.lose_client(controller, fl_ctx, first_target)
+        communicator.check_tasks()
+        assert task.completion_status == TaskCompletionStatus.CLIENT_DEAD
+        assert controller.get_num_standing_tasks() == 0
+
+        join_thread(launch_thread)
+        self.teardown_system(controller, fl_ctx)
+
+
+class TestBroadcastForeverBehavior(TestController):
+    def _broadcast_forever_answered_once(self):
+        """A broadcast_forever to two of three clients; the first target has answered once."""
+        controller, fl_ctx, clients = self.setup_system(3)
+        communicator = controller.communicator
+        targets = clients[:2]
+        task = create_task("__test_task")
+        controller.broadcast_forever(task=task, fl_ctx=fl_ctx, targets=targets)
+        task_name, task_id, _ = communicator.process_task_request(targets[0], fl_ctx)
+        _submit_result(
+            communicator, client=targets[0], task_name=task_name, task_id=task_id, fl_ctx=fl_ctx, result=Shareable()
+        )
+        return controller, fl_ctx, task, targets
+
+    def test_broadcast_forever_survives_one_lost_target(self):
+        controller, fl_ctx, task, (answering_target, lost_target) = self._broadcast_forever_answered_once()
+        communicator = controller.communicator
+
+        self.lose_client(controller, fl_ctx, lost_target)
+        communicator.check_tasks()
+        assert task.completion_status is None
+        assert controller.get_num_standing_tasks() == 1
+
+        # The target that is left is still given the task each time it asks.
+        task_name, _, _ = communicator.process_task_request(answering_target, fl_ctx)
+        assert task_name == "__test_task"
+
+        self.teardown_system(controller, fl_ctx)
+
+    def test_broadcast_forever_all_targets_lost(self):
+        controller, fl_ctx, task, targets = self._broadcast_forever_answered_once()
+        communicator = controller.communicator
+
+        for target in targets:
+            self.lose_client(controller, fl_ctx, target)
+        communicator.check_tasks()
+
+        assert task.completion_status == TaskCompletionStatus.CLIENT_DEAD
+        assert controller.get_num_standing_tasks() == 0
         self.teardown_system(controller, fl_ctx)
 
 

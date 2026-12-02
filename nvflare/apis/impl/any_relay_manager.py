@@ -14,7 +14,7 @@
 
 import time
 from collections import Counter
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from nvflare.apis.controller_spec import ClientTask, Task, TaskCompletionStatus
 from nvflare.apis.fl_context import FLContext
@@ -110,6 +110,21 @@ class AnyRelayTaskManager(TaskManager):
             return False, TaskCompletionStatus.IGNORED
 
         return True, TaskCompletionStatus.OK
+
+    def get_blocking_clients(self, task: Task) -> List[str]:
+        """Determine the clients that the task is waiting for in its current state.
+
+        Args:
+            task (Task): an instance of Task
+
+        Returns:
+            List[str]: names of the targets that have not returned all their results; only the name of the
+            client that has the task when there is no task result timeout to hand the task to another target.
+        """
+        pending = self._pending(task)
+        if pending is not None and not task.props[_KEY_TASK_RESULT_TIMEOUT]:
+            return [pending.client.name]
+        return list(self._owed(task))
 
     def check_task_result(self, result: Shareable, client_task: ClientTask, fl_ctx: FLContext):
         """Check the result received from the client.

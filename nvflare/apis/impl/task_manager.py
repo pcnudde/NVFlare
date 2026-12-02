@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from enum import Enum
-from typing import Tuple
+from typing import List, Tuple
 
 from nvflare.apis.controller_spec import ClientTask, Task, TaskCompletionStatus
 from nvflare.apis.fl_context import FLContext
@@ -81,6 +81,26 @@ class TaskManager(object):
                 second entry in the tuple indicates the TaskCompletionStatus.
         """
         pass
+
+    def get_blocking_clients(self, task: Task) -> List[str]:
+        """Determine the clients that the task is waiting for in its current state.
+
+        These are the clients of which at least one must act for the task to make progress. When every one of
+        them is lost, the task is ended with TaskCompletionStatus.CLIENT_DEAD.
+
+        Default logic:
+        The targets that have not returned a result.
+
+        Args:
+            task (Task): an instance of Task
+
+        Returns:
+            List[str]: names of the clients. An empty list means that the task is not waiting for a specific client.
+        """
+        answered = {
+            client_task.client.name for client_task in task.client_tasks if client_task.result_received_time is not None
+        }
+        return [name for name in task.targets or [] if name not in answered]
 
     def check_task_result(self, result: Shareable, client_task: ClientTask, fl_ctx: FLContext):
         """Check the result received from the client.

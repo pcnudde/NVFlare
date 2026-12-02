@@ -21,17 +21,24 @@ import pytest
 from nvflare.apis.client import Client
 from nvflare.apis.controller_spec import ClientTask, Task, TaskCompletionStatus
 from nvflare.apis.fl_constant import ReturnCode
-from nvflare.apis.fl_context import FLContext
+from nvflare.apis.fl_context import FLContext, FLContextManager
+from nvflare.apis.impl import seq_relay_manager, wf_comm_server
+from nvflare.apis.impl.wf_comm_server import WFCommServer
+from nvflare.apis.server_engine_spec import ServerEngineSpec
 from nvflare.apis.shareable import Shareable
 from nvflare.apis.signal import Signal
 from nvflare.app_common.abstract.learnable import Learnable
 from nvflare.app_common.app_constant import AppConstants
 from nvflare.app_common.app_event_type import AppEventType
 from nvflare.app_common.workflows.cyclic_ctl import CyclicController, RelayOrder
+from tests.timing_utils import CheckedThread, ManualClock, join_thread, wait_for
 
 SITE_1_ID = uuid.uuid4()
 SITE_2_ID = uuid.uuid4()
 SITE_3_ID = uuid.uuid4()
+
+# How long a site that stopped answering is still taken to be alive.
+DEAD_CLIENT_GRACE_PERIOD = 60.0
 
 ORDER_TEST_CASES = [
     (
@@ -329,3 +336,60 @@ class TestCyclicController:
             assert client_task.task.data.get_header(AppConstants.CURRENT_ROUND) == ctl._current_round
             assert client_task.task.data.get_header(AppConstants.NUM_ROUNDS) == ctl._num_rounds
             assert client_task.task.data.get_cookie(AppConstants.CONTRIBUTION_ROUND) == ctl._current_round
+
+
+def test_relay_dead_assignee_ends_round_without_round_done(monkeypatch):
+    clock = ManualClock()
+    for module in (wf_comm_server, seq_relay_manager):
+        monkeypatch.setattr(module, "time", clock)
+    sites = [Client("site-1", SITE_1_ID), Client("site-2", SITE_2_ID), Client("site-3", SITE_3_ID)]
+    assignee = sites[0]
+    engine = Mock(spec=ServerEngineSpec)
+    contexts = FLContextManager(engine=engine, identity_name="server", job_id="job-1")
+    engine.new_context.side_effect = contexts.new_context
+    engine.get_clients.return_value = sites
+
+    # The relays run on a real communicator. The test plays its task monitor and decides which sites it has lost.
+    communicator = WFCommServer()
+    communicator._engine = engine
+    disconnect_times = {}
+    monkeypatch.setattr(communicator, "get_client_disconnect_time", disconnect_times.get)
+
+    ctl = CyclicController(num_rounds=2, persist_every_n_rounds=0, snapshot_every_n_rounds=0, memory_gc_rounds=0)
+    ctl.set_communicator(communicator)
+    ctl.shareable_generator = Mock()
+    ctl.shareable_generator.learnable_to_shareable.side_effect = lambda *args: Shareable()
+    ctl._participating_clients = sites
+    events = []
+    monkeypatch.setattr(ctl, "fire_event", lambda event_type, fl_ctx: events.append(event_type))
+    # (task, names of its targets) of every relay, in the order the controller started them
+    relays = []
+    relay_and_wait = ctl.relay_and_wait
+
+    def record_relay(task, targets, **kwargs):
+        relays.append((task, [target.name for target in targets]))
+        relay_and_wait(task=task, targets=targets, **kwargs)
+
+    monkeypatch.setattr(ctl, "relay_and_wait", record_relay)
+    control_flow = CheckedThread(target=ctl.control_flow, args=(Signal(), contexts.new_context()), name="control_flow")
+    control_flow.start()
+    try:
+        # The first round starts at site-1, which takes the task and is then lost.
+        wait_for(
+            lambda: communicator.process_task_request(assignee, contexts.new_context())[0],
+            message="the first site of the relay was not given the task",
+        )
+        clock.advance(DEAD_CLIENT_GRACE_PERIOD)
+        disconnect_times[assignee.name] = clock.time()
+        communicator.check_tasks()
+
+        first_task, _ = relays[0]
+        assert first_task.completion_status == TaskCompletionStatus.CLIENT_DEAD
+        wait_for(lambda: len(relays) == 2, message="the controller did not start the next round")
+    finally:
+        communicator.finalize_run(contexts.new_context())
+        join_thread(control_flow)
+
+    # The round of the lost site is not reported as done, and the next round goes to the sites that are left.
+    assert events == [AppEventType.ROUND_STARTED, AppEventType.ROUND_STARTED]
+    assert [targets for _, targets in relays] == [["site-1", "site-2", "site-3"], ["site-2", "site-3"]]

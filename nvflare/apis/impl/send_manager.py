@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import time
-from typing import Tuple
+from typing import List, Tuple
 
 from nvflare.apis.controller_spec import ClientTask, SendOrder, Task, TaskCompletionStatus
 from nvflare.apis.fl_context import FLContext
@@ -110,3 +110,23 @@ class SendTaskManager(TaskManager):
 
         # no one is working on this task yet or the task is not done
         return False, TaskCompletionStatus.IGNORED
+
+    def get_blocking_clients(self, task: Task) -> List[str]:
+        """Determine the clients that the task is waiting for in its current state.
+
+        Args:
+            task (Task): an instance of Task
+
+        Returns:
+            List[str]: name of the client that the task was sent to; before the task is sent, names of the
+            targets that it can be sent to.
+        """
+        if task.client_tasks:
+            # only a single client is sent the task: no other target can get it anymore
+            return [task.client_tasks[0].client.name]
+
+        targets = task.targets or []
+        if task.props[_KEY_ORDER] == SendOrder.SEQUENTIAL and task.props[_KEY_TASK_ASSIGN_TIMEOUT] == 0:
+            # no client timeout - can only send to the first target
+            return targets[:1]
+        return list(targets)

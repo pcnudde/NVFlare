@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import time
-from typing import Tuple
+from typing import List, Tuple
 
 from nvflare.apis.controller_spec import ClientTask, Task, TaskCompletionStatus
 from nvflare.apis.fl_context import FLContext
@@ -25,7 +25,6 @@ _KEY_DYNAMIC_TARGETS = "__dynamic_targets"
 _KEY_TASK_ASSIGN_TIMEOUT = "__task_assignment_timeout"
 _KEY_TASK_RESULT_TIMEOUT = "__task_result_timeout"
 _KEY_LAST_SEND_IDX = "__last_send_idx"
-_PENDING_CLIENT_TASK = "__pending_client_task"
 
 
 class SequentialRelayTaskManager(TaskManager):
@@ -49,7 +48,6 @@ class SequentialRelayTaskManager(TaskManager):
         task.props[_KEY_TASK_ASSIGN_TIMEOUT] = task_assignment_timeout
         task.props[_KEY_TASK_RESULT_TIMEOUT] = task_result_timeout
         task.props[_KEY_LAST_SEND_IDX] = -1  # client index of last send
-        task.props[_PENDING_CLIENT_TASK] = None
 
     def check_task_send(self, client_task: ClientTask, fl_ctx: FLContext) -> TaskCheckStatus:
         """Determine whether the task should be sent to the client.
@@ -206,6 +204,40 @@ class SequentialRelayTaskManager(TaskManager):
             return True, TaskCompletionStatus.TIMEOUT
         else:
             return False, TaskCompletionStatus.IGNORED
+
+    def get_blocking_clients(self, task: Task) -> List[str]:
+        """Determine the clients that the task is waiting for in its current state.
+
+        Args:
+            task (Task): an instance of Task
+
+        Returns:
+            List[str]: names of the targets that can get the task next; while the result of the last send is
+            awaited, name of the target it was sent to, followed by the targets that can get the task when that
+            target does not answer within the task result timeout.
+        """
+        targets = task.targets or []
+        if not targets:
+            return []
+
+        def candidates_from(start_idx: int) -> List[str]:
+            # without an assignment timeout the window never grows beyond its first target
+            return targets[start_idx:] if task.props[_KEY_TASK_ASSIGN_TIMEOUT] else targets[start_idx : start_idx + 1]
+
+        win_start_idx, win_end_idx = self._determine_window(task)
+        if win_start_idx >= 0:
+            # a target whose result timed out is not waited for: the relay has moved on to the window
+            return candidates_from(win_start_idx)
+
+        if win_end_idx == 0:
+            # the window is closed: the task exits
+            return []
+
+        last_send_idx = task.props[_KEY_LAST_SEND_IDX]
+        blocking_clients = [targets[last_send_idx]]
+        if task.props[_KEY_TASK_RESULT_TIMEOUT]:
+            blocking_clients.extend(candidates_from(last_send_idx + 1))
+        return blocking_clients
 
     def check_task_result(self, result: Shareable, client_task: ClientTask, fl_ctx: FLContext):
         """Check the result received from the client.
