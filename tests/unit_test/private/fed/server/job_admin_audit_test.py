@@ -127,9 +127,10 @@ def test_deletion_records_manager_effect_outside_lock_even_when_cleanup_fails(au
         finally:
             locked = False
 
-    def delete(*args):
+    def delete(*args, **kwargs):
         fail_at("delete")
         deleted.append(JOB_ID)
+        return True
 
     def mark_records(*args):
         fail_at("mark_records")
@@ -177,15 +178,44 @@ def test_deletion_records_manager_effect_outside_lock_even_when_cleanup_fails(au
     assert bool(conn.successes) == (failure is None)
 
 
-@pytest.mark.parametrize("status", [RunStatus.RUNNING.value, RunStatus.DISPATCHED.value])
-def test_running_job_delete_is_rejected_without_effect(audit_records, status):
+def kept_job_manager(stored_job):
+    """A job manager whose conditional delete keeps the job, and that has ``stored_job`` (None: no such job)."""
+    return SimpleNamespace(
+        delete=MagicMock(return_value=False),
+        get_job=lambda *args: stored_job,
+        mark_submit_records_job_deleted=MagicMock(),
+    )
+
+
+@pytest.mark.parametrize(
+    "status_after_delete",
+    [RunStatus.RUNNING.value, RunStatus.DISPATCHED.value, RunStatus.FINISHED_ABORTED.value],
+)
+def test_running_job_delete_is_rejected_without_effect(audit_records, status_after_delete):
     records, _writer = audit_records
-    manager = SimpleNamespace(delete=MagicMock())
-    conn = job_connection(make_engine(manager), status)
+    manager = kept_job_manager(make_job(status_after_delete))
+    conn = job_connection(make_engine(manager), RunStatus.SUBMITTED.value)
     JobCommandModule().delete_job(conn, ["delete_job", JOB_ID])
-    manager.delete.assert_not_called()
-    assert [event["action"] for event in records()] == ["job.delete.rejected"]
+    assert set(manager.delete.call_args.kwargs["unless_status"]) == {RunStatus.DISPATCHED, RunStatus.RUNNING}
+    manager.mark_submit_records_job_deleted.assert_not_called()
+    events = records()
+    assert [(event["action"], event["message"]) for event in events] == [("job.delete.rejected", "reason=job_running")]
+    assert events[0]["job"] == JOB_ID
     assert conn.errors[0][1][MetaKey.STATUS] == MetaStatusValue.JOB_RUNNING
+    assert not conn.successes
+
+
+def test_delete_of_a_job_that_is_gone_is_rejected_as_missing(audit_records):
+    records, _writer = audit_records
+    manager = kept_job_manager(None)
+    conn = job_connection(make_engine(manager))
+    JobCommandModule().delete_job(conn, ["delete_job", JOB_ID])
+    manager.mark_submit_records_job_deleted.assert_not_called()
+    events = records()
+    assert [(event["action"], event["message"]) for event in events] == [("job.delete.rejected", "reason=missing_job")]
+    assert events[0]["job"] == JOB_ID
+    assert conn.errors[0][1][MetaKey.STATUS] == MetaStatusValue.INVALID_JOB_ID
+    assert not conn.successes
 
 
 @pytest.mark.parametrize(

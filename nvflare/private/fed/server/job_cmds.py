@@ -148,6 +148,8 @@ CLONED_META_KEYS = {
 
 JSON_LOG_FILE_NAME = "log.json"
 
+_STATUSES_THAT_BLOCK_DELETION = (RunStatus.DISPATCHED, RunStatus.RUNNING)
+
 
 def _active_study_from_conn(conn: Connection) -> str:
     return conn.get_prop(ConnProps.ACTIVE_STUDY, DEFAULT_STUDY) or DEFAULT_STUDY
@@ -591,8 +593,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
         conn.append_success("")
 
     def delete_job(self, conn: Connection, args: List[str]):
-        job = conn.get_prop(self.JOB)
-        if not job:
+        if not conn.get_prop(self.JOB):
             record("job.delete.rejected", reason="missing_job")
             conn.append_error(
                 "program error: job not set in conn", meta=make_meta(MetaStatusValue.INTERNAL_ERROR, "no job")
@@ -600,16 +601,9 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
             return
 
         job_id = conn.get_prop(self.JOB_ID)
-        if job.meta.get(JobMetaKey.STATUS, "") in [RunStatus.DISPATCHED.value, RunStatus.RUNNING.value]:
-            record("job.delete.rejected", reason="job_running", job_id=job_id)
-            conn.append_error(
-                f"job: {job_id} is running, could not be deleted at this time.",
-                meta=make_meta(MetaStatusValue.JOB_RUNNING, job_id),
-            )
-            return
-
         deleted = False
         delete_error = False
+        blocked_by_status = False
         try:
             engine = conn.app_ctx
             job_def_manager = engine.job_def_manager
@@ -621,23 +615,30 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                     try:
                         if staging:
                             staging.prepare_delete(job_id)
-                        job_def_manager.delete(job_id, fl_ctx)
-                        deleted = True
+                        deleted = job_def_manager.delete(job_id, fl_ctx, unless_status=_STATUSES_THAT_BLOCK_DELETION)
                     except Exception:
                         if staging:
                             staging.cancel_delete(job_id)
                         raise
-                    if staging:
-                        staging.mark_deleted(job_id)
-                    mark_deleted = getattr(job_def_manager, "mark_submit_records_job_deleted", None)
-                    if callable(mark_deleted):
-                        marked_records = mark_deleted(job_id, self._submitter_from_conn(conn), fl_ctx)
-                    else:
-                        marked_records = []
-                    if staging:
-                        staging.remove_closed_job_logs(job_id)
-                marked_count = len(marked_records)
-                conn.append_string(f"Job {job_id} deleted. Submit records marked deleted: {marked_count}.")
+                    if deleted:
+                        if staging:
+                            staging.mark_deleted(job_id)
+                        mark_deleted = getattr(job_def_manager, "mark_submit_records_job_deleted", None)
+                        if callable(mark_deleted):
+                            marked_records = mark_deleted(job_id, self._submitter_from_conn(conn), fl_ctx)
+                        else:
+                            marked_records = []
+                        if staging:
+                            staging.remove_closed_job_logs(job_id)
+                    elif staging:
+                        staging.cancel_delete(job_id)
+                if deleted:
+                    marked_count = len(marked_records)
+                    conn.append_string(f"Job {job_id} deleted. Submit records marked deleted: {marked_count}.")
+                else:
+                    # The staging lock serializes deletions, so a job that is still stored was kept for the status
+                    # it had at delete time, whatever its status is now.
+                    blocked_by_status = job_def_manager.get_job(job_id, fl_ctx) is not None
         except Exception as e:
             delete_error = True
             conn.append_error(
@@ -655,6 +656,17 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                     reason="bookkeeping_failed" if deleted else "deletion_failed",
                     job_id=job_id,
                 )
+        if not deleted:
+            if blocked_by_status:
+                record("job.delete.rejected", reason="job_running", job_id=job_id)
+                conn.append_error(
+                    f"job: {job_id} is running, could not be deleted at this time.",
+                    meta=make_meta(MetaStatusValue.JOB_RUNNING, job_id),
+                )
+            else:
+                record("job.delete.rejected", reason="missing_job", job_id=job_id)
+                _append_no_such_job_error(conn, job_id)
+            return
         conn.append_success(
             "",
             meta=make_meta(

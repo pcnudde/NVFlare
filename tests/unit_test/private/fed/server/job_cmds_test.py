@@ -224,8 +224,12 @@ class _FakeSubmitTokenJobDefManager:
     def get_all_jobs(self, fl_ctx):
         return list(self.jobs.values())
 
-    def delete(self, jid, fl_ctx):
-        self.jobs.pop(jid, None)
+    def delete(self, jid, fl_ctx, unless_status=()):
+        job = self.jobs.get(jid)
+        if job is None or job.meta.get(JobMetaKey.STATUS) in unless_status:
+            return False
+        del self.jobs[jid]
+        return True
 
     def mark_submit_records_job_deleted(self, job_id, deleted_by, fl_ctx):
         if isinstance(deleted_by, dict):
@@ -3278,7 +3282,10 @@ def test_resource_reports_survive_the_produced_outputs_split(monkeypatch, tmp_pa
         assert not split.remove()
 
 
-def _staged_log_deletion_case(tmp_path, monkeypatch, external_log_root=False):
+_STAGED_JOB_ID = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+
+
+def _staged_log_deletion_case(tmp_path, monkeypatch, external_log_root=False, status=RunStatus.FINISHED_ABORTED):
     root = tmp_path / "workspace"
     (root / "startup").mkdir(parents=True)
     (root / "local").mkdir()
@@ -3297,15 +3304,19 @@ def _staged_log_deletion_case(tmp_path, monkeypatch, external_log_root=False):
     fl_ctx.put(FLContextKey.CLIENT_NAME, "site-1", private=True, sticky=False)
     peer = FLContext()
     peer.put(ReservedKey.IDENTITY_NAME, "site-1", private=True, sticky=False)
-    peer.put(ReservedKey.RUN_NUM, "job-1", private=True, sticky=False)
+    peer.put(ReservedKey.RUN_NUM, _STAGED_JOB_ID, private=True, sticky=False)
     fl_ctx.set_peer_context(peer)
-    manager.create({JobMetaKey.JOB_ID.value: "job-1"}, b"job content", fl_ctx)
-    manager.set_status("job-1", RunStatus.FINISHED_ABORTED, fl_ctx)
+    manager.create({JobMetaKey.JOB_ID.value: _STAGED_JOB_ID}, b"job content", fl_ctx)
+    if status != RunStatus.SUBMITTED:
+        assert manager.transition_status(_STAGED_JOB_ID, RunStatus.SUBMITTED, status, fl_ctx)
     conn = _MockConnection(
         app_ctx=engine,
-        props={JobCommandModule.JOB: manager.get_job("job-1", fl_ctx), JobCommandModule.JOB_ID: "job-1"},
+        props={
+            JobCommandModule.JOB: manager.get_job(_STAGED_JOB_ID, fl_ctx),
+            JobCommandModule.JOB_ID: _STAGED_JOB_ID,
+        },
     )
-    path = Path(client_log_staging_root(workspace)) / "job-1/site-1/log.txt"
+    path = Path(client_log_staging_root(workspace)) / _STAGED_JOB_ID / "site-1/log.txt"
     return JobLogReceiver(), fl_ctx, conn, path
 
 
@@ -3316,9 +3327,9 @@ def test_delete_job_removes_closed_partial_logs(tmp_path, monkeypatch, external_
     receiver._on_chunk_received(b"retained partial\n", stream, fl_ctx)
     receiver._on_stream_done(stream, fl_ctx)
     assert path.read_bytes() == b"retained partial\n"
-    JobCommandModule().delete_job(conn, ["delete_job", "job-1"])
+    JobCommandModule().delete_job(conn, ["delete_job", _STAGED_JOB_ID])
     assert conn.errors == []
-    assert fl_ctx.get_engine().job_def_manager.get_job("job-1", fl_ctx) is None
+    assert fl_ctx.get_engine().job_def_manager.get_job(_STAGED_JOB_ID, fl_ctx) is None
     assert not path.parent.parent.exists()
     assert list(path.parents[2].iterdir()) == [path.parents[2] / ".lock"]
 
@@ -3333,7 +3344,7 @@ def test_delete_job_drains_active_streams_without_recreating_deleted_job(tmp_pat
     other_receiver._on_chunk_received(b"other stream\n", second, fl_ctx)
     manager = fl_ctx.get_engine().job_def_manager
     monkeypatch.setattr(manager, "set_client_data", MagicMock(wraps=manager.set_client_data))
-    JobCommandModule().delete_job(conn, ["delete_job", "job-1"])
+    JobCommandModule().delete_job(conn, ["delete_job", _STAGED_JOB_ID])
     assert conn.errors == []
     assert path.read_bytes() == b"before deletion\n"
     # A delayed/stale job-store response must not override an explicit deletion.
@@ -3351,7 +3362,7 @@ def test_delete_job_drains_active_streams_without_recreating_deleted_job(tmp_pat
     other_receiver._on_stream_done(second, fl_ctx)
     assert not path.parent.parent.exists()
     manager.set_client_data.assert_not_called()
-    assert manager.get_job("job-1", fl_ctx) is None
+    assert manager.get_job(_STAGED_JOB_ID, fl_ctx) is None
     with pytest.raises(ValueError, match="deleted or unknown job"):
         receiver._on_chunk_received(b"late data", {KEY_FILE_NAME: "late.txt"}, fl_ctx)
     assert not path.parent.parent.exists()
@@ -3365,12 +3376,63 @@ def test_failed_job_deletion_retains_partial_logs(tmp_path, monkeypatch):
     monkeypatch.setattr(
         fl_ctx.get_engine().job_def_manager, "delete", MagicMock(side_effect=RuntimeError("store error"))
     )
-    JobCommandModule().delete_job(conn, ["delete_job", "job-1"])
+    JobCommandModule().delete_job(conn, ["delete_job", _STAGED_JOB_ID])
     assert len(conn.errors) == 1
     assert path.read_bytes() == b"retained partial\n"
-    assert fl_ctx.get_engine().job_def_manager.get_job("job-1", fl_ctx) is not None
+    assert fl_ctx.get_engine().job_def_manager.get_job(_STAGED_JOB_ID, fl_ctx) is not None
     assert not (path.parents[1] / ClientLogStaging.DELETE_INTENT).exists()
     assert not (path.parents[1] / ClientLogStaging.DELETED_MARKER).exists()
+
+
+def test_delete_job_uses_status_at_delete_time(tmp_path, monkeypatch):
+    receiver, fl_ctx, conn, path = _staged_log_deletion_case(tmp_path, monkeypatch, status=RunStatus.SUBMITTED)
+    manager = fl_ctx.get_engine().job_def_manager
+    assert conn.get_prop(JobCommandModule.JOB).meta[JobMetaKey.STATUS.value] == RunStatus.SUBMITTED.value
+    assert manager.transition_status(_STAGED_JOB_ID, RunStatus.SUBMITTED, RunStatus.DISPATCHED, fl_ctx)
+    stream = {KEY_FILE_NAME: "log.txt", StreamContextKey.RC: ReturnCode.TIMEOUT}
+    receiver._on_chunk_received(b"retained partial\n", stream, fl_ctx)
+    receiver._on_stream_done(stream, fl_ctx)
+
+    JobCommandModule().delete_job(conn, ["delete_job", _STAGED_JOB_ID])
+
+    assert [meta[MetaKey.STATUS] for _, meta in conn.errors] == [MetaStatusValue.JOB_RUNNING]
+    assert conn.successes == []
+    stored_job = manager.get_job(_STAGED_JOB_ID, fl_ctx)
+    assert stored_job.meta[JobMetaKey.STATUS.value] == RunStatus.DISPATCHED.value
+    assert manager.get_content(stored_job.meta, fl_ctx) == b"job content"
+    assert path.read_bytes() == b"retained partial\n"
+    assert not (path.parents[1] / ClientLogStaging.DELETE_INTENT).exists()
+    assert not (path.parents[1] / ClientLogStaging.DELETED_MARKER).exists()
+
+
+def test_delete_job_reports_a_kept_job_that_ended_since_as_running(tmp_path, monkeypatch):
+    receiver, fl_ctx, conn, path = _staged_log_deletion_case(tmp_path, monkeypatch, status=RunStatus.DISPATCHED)
+    manager = fl_ctx.get_engine().job_def_manager
+    delete = manager.delete
+
+    def delete_then_end_the_job(*args, **kwargs):
+        deleted = delete(*args, **kwargs)
+        manager.transition_status(_STAGED_JOB_ID, RunStatus.DISPATCHED, RunStatus.FINISHED_ABORTED, fl_ctx)
+        return deleted
+
+    monkeypatch.setattr(manager, "delete", delete_then_end_the_job)
+
+    JobCommandModule().delete_job(conn, ["delete_job", _STAGED_JOB_ID])
+
+    assert [meta[MetaKey.STATUS] for _, meta in conn.errors] == [MetaStatusValue.JOB_RUNNING]
+    assert conn.successes == []
+    assert manager.get_job(_STAGED_JOB_ID, fl_ctx).meta[JobMetaKey.STATUS.value] == RunStatus.FINISHED_ABORTED.value
+
+
+def test_delete_job_reports_a_job_that_was_deleted_since_authorization(tmp_path, monkeypatch):
+    receiver, fl_ctx, conn, path = _staged_log_deletion_case(tmp_path, monkeypatch)
+    manager = fl_ctx.get_engine().job_def_manager
+    assert manager.delete(_STAGED_JOB_ID, fl_ctx)
+
+    JobCommandModule().delete_job(conn, ["delete_job", _STAGED_JOB_ID])
+
+    assert [meta[MetaKey.STATUS] for _, meta in conn.errors] == [MetaStatusValue.INVALID_JOB_ID]
+    assert conn.successes == []
 
 
 def test_receiver_restart_removes_abandoned_deleted_job_logs(tmp_path, monkeypatch):
@@ -3380,9 +3442,9 @@ def test_receiver_restart_removes_abandoned_deleted_job_logs(tmp_path, monkeypat
     receiver._on_stream_done(stream, fl_ctx)
     # Simulate a server failure after deletion was recorded but before cleanup.
     with ClientLogStaging(fl_ctx.get_engine().get_workspace()).locked() as staging:
-        staging.prepare_delete("job-1")
-        fl_ctx.get_engine().job_def_manager.delete("job-1", fl_ctx)
-        staging.mark_deleted("job-1")
+        staging.prepare_delete(_STAGED_JOB_ID)
+        fl_ctx.get_engine().job_def_manager.delete(_STAGED_JOB_ID, fl_ctx)
+        staging.mark_deleted(_STAGED_JOB_ID)
     restarted = JobLogReceiver()
     with patch("nvflare.app_common.logging.job_log_receiver.LogStreamer.register_stream_processing"):
         restarted._register(EventType.SYSTEM_START, fl_ctx)
@@ -3398,11 +3460,11 @@ def test_delete_intent_recovers_interruption_after_store_deletion(tmp_path, monk
     with patch.object(ClientLogStaging, "mark_deleted", side_effect=failure):
         if isinstance(failure, SystemExit):
             with pytest.raises(SystemExit):
-                JobCommandModule().delete_job(conn, ["delete_job", "job-1"])
+                JobCommandModule().delete_job(conn, ["delete_job", _STAGED_JOB_ID])
         else:
-            JobCommandModule().delete_job(conn, ["delete_job", "job-1"])
+            JobCommandModule().delete_job(conn, ["delete_job", _STAGED_JOB_ID])
             assert len(conn.errors) == 1
-    assert not fl_ctx.get_engine().job_def_manager.job_exists("job-1", fl_ctx)
+    assert not fl_ctx.get_engine().job_def_manager.job_exists(_STAGED_JOB_ID, fl_ctx)
     assert path.read_bytes() == b"retained partial\n"
     assert (path.parents[1] / ClientLogStaging.DELETE_INTENT).exists()
     with patch("nvflare.app_common.logging.job_log_receiver.LogStreamer.register_stream_processing"):
@@ -3418,10 +3480,10 @@ def test_intent_write_failure_does_not_delete_job(tmp_path, monkeypatch):
     manager = fl_ctx.get_engine().job_def_manager
     monkeypatch.setattr(manager, "delete", MagicMock(wraps=manager.delete))
     with patch("nvflare.app_common.logging.log_staging.os.fsync", side_effect=OSError(errno.ENOSPC, "disk full")):
-        JobCommandModule().delete_job(conn, ["delete_job", "job-1"])
+        JobCommandModule().delete_job(conn, ["delete_job", _STAGED_JOB_ID])
     assert len(conn.errors) == 1
     manager.delete.assert_not_called()
-    assert manager.job_exists("job-1", fl_ctx)
+    assert manager.job_exists(_STAGED_JOB_ID, fl_ctx)
     assert path.read_bytes() == b"keep log\n"
     # Preparation failure cancels immediately; delayed error uploads need no restart.
     assert path.read_bytes() == b"keep log\n"
@@ -3429,7 +3491,7 @@ def test_intent_write_failure_does_not_delete_job(tmp_path, monkeypatch):
     late_stream = {KEY_FILE_NAME: "error_log.txt", StreamContextKey.RC: ReturnCode.OK}
     receiver._on_chunk_received(b"delayed error\n", late_stream, fl_ctx)
     receiver._on_stream_done(late_stream, fl_ctx)
-    assert manager.get_client_data("job-1", "site-1", "ERRORLOG", fl_ctx) == b"delayed error\n"
+    assert manager.get_client_data(_STAGED_JOB_ID, "site-1", "ERRORLOG", fl_ctx) == b"delayed error\n"
 
 
 def test_new_stream_recovers_intent_after_failed_rollback(tmp_path, monkeypatch):
@@ -3441,14 +3503,14 @@ def test_new_stream_recovers_intent_after_failed_rollback(tmp_path, monkeypatch)
     monkeypatch.setattr(manager, "delete", MagicMock(wraps=manager.delete))
     with patch("nvflare.app_common.logging.log_staging.os.fsync", side_effect=OSError(errno.ENOSPC, "disk full")):
         with patch.object(ClientLogStaging, "cancel_delete", side_effect=PermissionError("rollback unavailable")):
-            JobCommandModule().delete_job(conn, ["delete_job", "job-1"])
+            JobCommandModule().delete_job(conn, ["delete_job", _STAGED_JOB_ID])
     assert len(conn.errors) == 1
     manager.delete.assert_not_called()
     assert (path.parents[1] / ClientLogStaging.DELETE_INTENT).exists()
     late_stream = {KEY_FILE_NAME: "error_log.txt", StreamContextKey.RC: ReturnCode.OK}
     receiver._on_chunk_received(b"delayed error\n", late_stream, fl_ctx)
     receiver._on_stream_done(late_stream, fl_ctx)
-    assert manager.get_client_data("job-1", "site-1", "ERRORLOG", fl_ctx) == b"delayed error\n"
+    assert manager.get_client_data(_STAGED_JOB_ID, "site-1", "ERRORLOG", fl_ctx) == b"delayed error\n"
     assert path.read_bytes() == b"keep log\n"
     assert not (path.parents[1] / ClientLogStaging.DELETE_INTENT).exists()
 
@@ -3460,7 +3522,7 @@ def test_new_stream_preserves_unresolved_intent_on_lookup_failure(tmp_path, monk
     receiver._on_chunk_received(b"keep log\n", stream, fl_ctx)
     receiver._on_stream_done(stream, fl_ctx)
     with ClientLogStaging(fl_ctx.get_engine().get_workspace()).locked() as staging:
-        staging.prepare_delete("job-1")
+        staging.prepare_delete(_STAGED_JOB_ID)
     manager = fl_ctx.get_engine().job_def_manager
     late_stream = {KEY_FILE_NAME: "error_log.txt", StreamContextKey.RC: ReturnCode.OK}
     with patch.object(manager, "job_exists", side_effect=failure):
@@ -3471,7 +3533,7 @@ def test_new_stream_preserves_unresolved_intent_on_lookup_failure(tmp_path, monk
     assert not path.with_name("error_log.txt").exists()
     receiver._on_chunk_received(b"delayed error\n", late_stream, fl_ctx)
     receiver._on_stream_done(late_stream, fl_ctx)
-    assert manager.get_client_data("job-1", "site-1", "ERRORLOG", fl_ctx) == b"delayed error\n"
+    assert manager.get_client_data(_STAGED_JOB_ID, "site-1", "ERRORLOG", fl_ctx) == b"delayed error\n"
 
 
 def test_new_stream_recovery_cannot_recreate_deleted_job(tmp_path, monkeypatch):
@@ -3481,12 +3543,12 @@ def test_new_stream_recovery_cannot_recreate_deleted_job(tmp_path, monkeypatch):
     receiver._on_stream_done(stream, fl_ctx)
     manager = fl_ctx.get_engine().job_def_manager
     with ClientLogStaging(fl_ctx.get_engine().get_workspace()).locked() as staging:
-        staging.prepare_delete("job-1")
-        manager.delete("job-1", fl_ctx)
+        staging.prepare_delete(_STAGED_JOB_ID)
+        manager.delete(_STAGED_JOB_ID, fl_ctx)
     with patch.object(manager, "get_job", return_value=conn.get_prop(JobCommandModule.JOB)):
         with pytest.raises(ValueError, match="deleted or unknown job"):
             receiver._on_chunk_received(b"late error", {KEY_FILE_NAME: "error_log.txt"}, fl_ctx)
-    assert manager.job_exists("job-1", fl_ctx) is False
+    assert manager.job_exists(_STAGED_JOB_ID, fl_ctx) is False
     assert not path.parent.parent.exists()
 
 
@@ -3497,9 +3559,9 @@ def test_delete_intent_before_store_mutation_preserves_existing_job(tmp_path, mo
     receiver._on_stream_done(stream, fl_ctx)
     with patch.object(fl_ctx.get_engine().job_def_manager, "delete", side_effect=SystemExit("server stopped")):
         with pytest.raises(SystemExit):
-            JobCommandModule().delete_job(conn, ["delete_job", "job-1"])
+            JobCommandModule().delete_job(conn, ["delete_job", _STAGED_JOB_ID])
     assert (path.parents[1] / ClientLogStaging.DELETE_INTENT).exists()
-    assert fl_ctx.get_engine().job_def_manager.job_exists("job-1", fl_ctx)
+    assert fl_ctx.get_engine().job_def_manager.job_exists(_STAGED_JOB_ID, fl_ctx)
     with patch("nvflare.app_common.logging.job_log_receiver.LogStreamer.register_stream_processing"):
         JobLogReceiver()._register(EventType.SYSTEM_START, fl_ctx)
     assert path.read_bytes() == b"keep log\n"
@@ -3513,7 +3575,7 @@ def test_uncertain_deletion_recovery_preserves_logs_and_intent(tmp_path, monkeyp
     receiver._on_chunk_received(b"keep until confirmed\n", stream, fl_ctx)
     receiver._on_stream_done(stream, fl_ctx)
     with ClientLogStaging(fl_ctx.get_engine().get_workspace()).locked() as staging:
-        staging.prepare_delete("job-1")
+        staging.prepare_delete(_STAGED_JOB_ID)
     manager = fl_ctx.get_engine().job_def_manager
     lookup = MagicMock(side_effect=failure) if failure else MagicMock(return_value=None)
     with patch.object(manager, "job_exists", lookup):
@@ -3584,7 +3646,7 @@ def test_job_deletion_and_log_publication_are_serialized(tmp_path, monkeypatch, 
             if second:
                 second_attempted.set()
             if operation == "delete":
-                JobCommandModule().delete_job(conn, ["delete_job", "job-1"])
+                JobCommandModule().delete_job(conn, ["delete_job", _STAGED_JOB_ID])
             else:
                 receiver._on_stream_done(stream, fl_ctx)
         except Exception as ex:
@@ -3606,7 +3668,7 @@ def test_job_deletion_and_log_publication_are_serialized(tmp_path, monkeypatch, 
     assert not first.is_alive() and not second.is_alive()
     assert errors == []
     assert conn.errors == []
-    assert manager.get_job("job-1", fl_ctx) is None
+    assert manager.get_job(_STAGED_JOB_ID, fl_ctx) is None
     assert not path.parent.parent.exists()
     # When deletion wins, the stream is discarded without entering publication.
     assert second_entered.is_set() == (first_operation == "publish")
