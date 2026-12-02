@@ -258,17 +258,7 @@ class FederatedClientBase:
         mpm.add_cleanup_cb(self.net_agent.close)
         mpm.add_cleanup_cb(self.cell.stop)
 
-        if self.args.job_id:
-            start = time.time()
-            self.logger.info("Wait for client_runner to be created.")
-            while not self.client_runner:
-                if time.time() - start > self.engine_create_timeout:
-                    raise RuntimeError(f"Failed get client_runner after {self.engine_create_timeout} seconds")
-                time.sleep(self.cell_check_frequency)
-            self.logger.info(f"Got client_runner after {time.time() - start} seconds")
-            self.client_runner.engine.cell = self.cell
-            self.client_runner.set_cell(self.cell)
-        else:
+        if not self.args.job_id:
             start = time.time()
             self.logger.info("Wait for engine to be created.")
             while not self.engine:
@@ -436,7 +426,10 @@ class FederatedClientBase:
         self.engine = engine
 
     def set_client_runner(self, client_runner):
+        """Attach the client job's runner; its engine communicates through this client's cell."""
         self.client_runner = client_runner
+        if self.cell:
+            client_runner.engine.cell = self.cell
 
     def stop_cell(self):
         """Stop the cell communication"""

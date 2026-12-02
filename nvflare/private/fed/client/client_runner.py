@@ -254,9 +254,6 @@ class ClientRunner(TBI):
         else:
             self.fire_event(event, fl_ctx)
 
-    def set_cell(self, cell):
-        pass
-
     def find_executor(self, task_name):
         return self.task_router.route(task_name)
 

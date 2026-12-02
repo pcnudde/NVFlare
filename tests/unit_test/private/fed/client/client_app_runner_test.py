@@ -12,14 +12,71 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Select task accounting at the existing validated configuration boundary."""
+"""Client job boot: the job cell, the job config and the task accounting selected from it."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from nvflare.fuel.common.excepts import ConfigError
 from nvflare.private.fed.client import client_app_runner
+
+_JOB_ARGS = SimpleNamespace(job_id="job-1", sp_target="server:8002", sp_scheme="grpc")
+
+
+def _boot(events):
+    """A ClientAppRunner and a fed client whose boot steps record their order."""
+    client = MagicMock()
+    client._get_project_name.return_value = "project"
+    client.connect_to_server.side_effect = lambda *target: events.append(("cell", target))
+    client.set_client_runner.side_effect = lambda _runner: events.append("runner bound to cell")
+    app = client_app_runner.ClientAppRunner()
+    app.start_command_agent = lambda *_args: events.append("command agent")
+    app.sync_up_parents_process = lambda _client: events.append("sync")
+    app.notify_job_status = MagicMock()
+    return app, client
+
+
+def test_job_cell_is_created_before_the_job_config_is_built():
+    events = []
+    app, client = _boot(events)
+    runner = MagicMock()
+
+    def build_job_config(*_args):
+        events.append("job config")
+        return runner
+
+    app.create_client_runner = build_job_config
+
+    app.start_run("/app", _JOB_ARGS, "config", client, True, [])
+
+    assert events == [
+        ("cell", ("project", "server:8002", "grpc")),
+        "job config",
+        "runner bound to cell",
+        "command agent",
+        "sync",
+    ]
+    client.set_client_runner.assert_called_once_with(runner)
+    runner.run.assert_called_once()
+
+
+def test_job_config_failure_happens_with_a_job_cell():
+    events = []
+    app, client = _boot(events)
+
+    def build_job_config(*_args):
+        events.append("job config")
+        raise ConfigError("bad job config")
+
+    app.create_client_runner = build_job_config
+
+    with pytest.raises(ConfigError, match="bad job config"):
+        app.start_run("/app", _JOB_ARGS, "config", client, True, [])
+
+    assert events == [("cell", ("project", "server:8002", "grpc")), "job config"]
+    client.stop_cell.assert_not_called()
 
 
 @pytest.mark.parametrize("lifetime", ["job", "task"])

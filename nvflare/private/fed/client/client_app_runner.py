@@ -51,15 +51,15 @@ class ClientAppRunner(Runner):
         self.client_runner = None
 
     def start_run(self, app_root, args, config_folder, federated_client, secure_train, event_handlers):
+        # Connect the CJ to its CP and the FL server using args populated by the CP. The job cell comes
+        # first, so the job config is built, and can fail, with the connection to the parent in place.
+        project_name = federated_client._get_project_name()
+        federated_client.connect_to_server(project_name, args.sp_target, args.sp_scheme)
+
         self.client_runner = self.create_client_runner(
             app_root, args, config_folder, federated_client, secure_train, event_handlers
         )
-
         federated_client.set_client_runner(self.client_runner)
-
-        # Connect the CJ to the FL server using args populated by the CP.
-        project_name = federated_client._get_project_name()
-        federated_client.connect_to_server(project_name, args.sp_target, args.sp_scheme)
 
         with self.client_runner.engine.new_context() as fl_ctx:
             self.start_command_agent(args, federated_client, fl_ctx)
