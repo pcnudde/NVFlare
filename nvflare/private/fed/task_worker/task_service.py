@@ -347,11 +347,31 @@ class CPTaskService:
         thread.start()
         return job
 
+    @staticmethod
+    def _unsettled_attempts(job):
+        with job.lock:
+            return [
+                (a.request.task_id, a.request.attempt_id, a.execution_id, a.status.failure_reason)
+                for a in job.attempts.values()
+                if not a.status.settled
+            ]
+
     def shutdown(self, timeout=30.0):
         with self.lock:
             jobs = list(self.jobs.values())
         for job in jobs:
             job.release()
+        # A process supervisor can kill CP before the join deadline below,
+        # so name what is being cancelled before waiting for it.
+        for job in jobs:
+            held = self._unsettled_attempts(job)
+            if held:
+                logger.warning(
+                    "%s shutdown: cancelling job %s attempts %s; CP retains them until settlement is confirmed",
+                    self.backend_name,
+                    job.job_id,
+                    held,
+                )
         deadline = time.monotonic() + timeout
         for job in jobs:
             job.thread.join(max(0.0, deadline - time.monotonic()))
@@ -359,17 +379,11 @@ class CPTaskService:
         for job in jobs:
             if job.thread.is_alive():
                 pending.append(job.job_id)
-                with job.lock:
-                    held = [
-                        (a.request.task_id, a.request.attempt_id, a.execution_id, a.status.failure_reason)
-                        for a in job.attempts.values()
-                        if not a.status.settled
-                    ]
                 logger.warning(
                     "%s shutdown deadline: CP retains job %s attempts %s; reconcile before releasing resources",
                     self.backend_name,
                     job.job_id,
-                    held,
+                    self._unsettled_attempts(job),
                 )
         return tuple(pending)
 

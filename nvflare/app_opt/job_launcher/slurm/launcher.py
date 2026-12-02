@@ -76,7 +76,7 @@ from nvflare.fuel.utils.config_service import ConfigService
 from nvflare.fuel.utils.secret_utils import has_secret_refs
 from nvflare.job_config.defs import ExecutionLifetime
 from nvflare.job_config.task_execution import get_client_execution_lifetime
-from nvflare.private.fed.client.task_runtime import JobHandleWithTaskWorkers
+from nvflare.private.fed.client.task_runtime import JobHandleWithTaskWorkers, add_task_job
 from nvflare.private.fed.utils.job_cert_utils import JobCertError, require_job_cert
 from nvflare.utils.job_launcher_utils import (
     get_cj_resource_spec,
@@ -702,16 +702,22 @@ class ClientSlurmJobLauncher(SlurmJobLauncher):
             return self.manager.launch(plan)
         from nvflare.app_opt.job_launcher.slurm.task_service import ENV_TASK_OWNER, ENV_TASK_TOKEN, SlurmTaskService
 
-        cell = fl_ctx.get_engine().get_cell()
-        service = SlurmTaskService.get_or_create(cell)
-        self._task_service = service
+        engine = fl_ctx.get_engine()
         token = secrets.token_hex(32)
-        owner = service.add_job(backend, plan.job_id, plan.site_name, token)
+        owner = add_task_job(
+            engine,
+            SlurmTaskService,
+            backend,
+            plan.job_id,
+            plan.site_name,
+            token,
+            cleanup_timeout=self.task_shutdown_timeout,
+        )
         plan = replace(
             plan,
             study_secret_env={
                 **plan.study_secret_env,
-                ENV_TASK_OWNER: cell.get_fqcn(),
+                ENV_TASK_OWNER: engine.get_cell().get_fqcn(),
                 ENV_TASK_TOKEN: token,
             },
         )
@@ -739,10 +745,6 @@ class ClientSlurmJobLauncher(SlurmJobLauncher):
                 "does not provide filesystem or credential isolation.",
             )
         super().handle_event(event_type, fl_ctx)
-        if event_type == EventType.SYSTEM_END:
-            service = getattr(self, "_task_service", None)
-            if service is not None:
-                service.shutdown(timeout=self.task_shutdown_timeout)
 
 
 class ServerSlurmJobLauncher(SlurmJobLauncher):

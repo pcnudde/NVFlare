@@ -15,6 +15,7 @@
 """CP ownership must survive CJ exit, lost replies and in-flight submissions."""
 
 import json
+import logging
 import os
 import sys
 import threading
@@ -41,9 +42,12 @@ from nvflare.app_opt.job_launcher.slurm.task_service import (
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, ReturnCode
 from nvflare.fuel.f3.cellnet.utils import new_cell_message
 from nvflare.private.fed.client.task_runtime import JobHandleWithTaskWorkers
+from nvflare.private.fed.task_worker import task_service
 from nvflare.private.fed.task_worker.protocol import read_bootstrap, write_bootstrap
 from nvflare.private.fed.task_worker.supervisor import TaskSupervisor
 from tests.slurm_test_utils import _accounting, _backend, _query, _supervisor_case
+
+SERVICE_LOGGER = task_service.__name__
 
 
 def _eventually(predicate):
@@ -596,12 +600,45 @@ def test_single_unsettled_attempt_is_enforced_by_the_cp_service(owned):
 
 def test_shutdown_deadline_retains_and_reports_unsettled_jobs(owned, caplog):
     _launch(owned)
+    caplog.set_level(logging.WARNING, logger=SERVICE_LOGGER)
     started = time.monotonic()
     assert owned.service.shutdown(timeout=0.02) == ("job-1",)
     assert time.monotonic() - started < 1
     assert owned.owner.thread.is_alive()
     assert "job-1" in owned.service.jobs
-    assert "job-1" in caplog.text and "task-1" in caplog.text
+    [reported] = [
+        message
+        for message in (record.getMessage() for record in caplog.records if record.name == SERVICE_LOGGER)
+        if message.startswith("Slurm shutdown deadline: CP retains job job-1 attempts ")
+    ]
+    assert repr(owned.request.task_id) in reported and repr(owned.request.attempt_id) in reported
+    assert reported.endswith("reconcile before releasing resources")
+    _settle(owned)
+
+
+def test_shutdown_logs_unsettled_attempts_before_join(owned, caplog, monkeypatch):
+    _launch(owned)
+    caplog.set_level(logging.WARNING, logger=SERVICE_LOGGER)
+    owner_thread = owned.owner.thread
+    join_owner = owner_thread.join
+    logged_when_join_began = []
+
+    def join(timeout=None):
+        if not logged_when_join_began:
+            assert owner_thread.is_alive(), "the owner must still hold its running allocation"
+            logged_when_join_began.append(
+                [record.getMessage() for record in caplog.records if record.name == SERVICE_LOGGER]
+            )
+        return join_owner(timeout)
+
+    monkeypatch.setattr(owner_thread, "join", join)
+    # CP can be killed before the join deadline, so a warning logged only after it may never be written.
+    assert owned.service.shutdown(timeout=0.02) == ("job-1",)
+    [messages] = logged_when_join_began
+    assert len(messages) == 1
+    assert messages[0].startswith("Slurm shutdown: cancelling job job-1 attempts ")
+    assert repr(owned.request.task_id) in messages[0] and repr(owned.request.attempt_id) in messages[0]
+    assert "CP retains them until settlement is confirmed" in messages[0]
     _settle(owned)
 
 

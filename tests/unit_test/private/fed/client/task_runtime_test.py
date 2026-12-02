@@ -31,6 +31,7 @@ from nvflare.private.fed.client.task_runtime import (
     TaskExecutionBinding,
     _launch_job_with_task_workers,
     _TaskExecutionState,
+    add_task_job,
     shutdown_task_execution,
 )
 from tests.timing_utils import ThreadGroup, join_thread
@@ -165,6 +166,33 @@ def test_shutdown_fences_a_later_launch_before_acquiring_owner_or_coordinator():
         _launch_job_with_task_workers(p.runtime, launcher, p.context, cleanup_timeout=p.cleanup_timeout)
     p.service.add_job.assert_not_called()
     launcher.launch_job.assert_not_called()
+
+
+def test_add_task_job_refused_while_closing():
+    p = runtime_fixture()
+    shutdown_task_execution(p.engine)
+    with pytest.raises(RuntimeError, match="shutting down"):
+        add_task_job(p.engine, p.service_class, p.runtime.backend, "job-1", "site-1", "token", cleanup_timeout=5)
+    p.service_class.get_or_create.assert_not_called()
+    p.service.add_job.assert_not_called()
+    assert not p.engine._task_execution_state.services
+
+
+@pytest.mark.parametrize("timeouts", [(30, 5), (5, 30)])
+def test_shared_service_keeps_largest_drain_timeout(timeouts):
+    p = runtime_fixture()
+    for index, timeout in enumerate(timeouts):
+        owner = add_task_job(
+            p.engine, p.service_class, p.runtime.backend, f"job-{index}", "site-1", "token", cleanup_timeout=timeout
+        )
+        assert owner is p.owner
+        p.service.add_job.assert_called_with(
+            p.runtime.backend, f"job-{index}", "site-1", "token", cj_launch_pending=False
+        )
+    p.service_class.get_or_create.assert_called_with(p.cell)
+    assert p.engine._task_execution_state.services == {p.service_class: (p.service, 30)}
+    shutdown_task_execution(p.engine)
+    p.service.shutdown.assert_called_once_with(timeout=30)
 
 
 def test_shutdown_uses_site_timeout_and_continues_after_a_service_failure(caplog):

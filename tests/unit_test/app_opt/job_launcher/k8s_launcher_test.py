@@ -98,6 +98,7 @@ from nvflare.app_opt.job_launcher.k8s_launcher import (
 )
 from nvflare.app_opt.job_launcher.workspace_cell_transfer import ENV_WORKSPACE_OWNER_FQCN, ENV_WORKSPACE_TRANSFER_TOKEN
 from nvflare.fuel.common.exit_codes import ProcessExitCode
+from nvflare.private.fed.client.task_runtime import _TaskExecutionState, shutdown_task_execution
 from tests.timing_utils import isolate_time
 
 _DEFAULT_DATA_VOLUME_NAME = study_dataset_volume_name("study-a", "training")
@@ -3790,7 +3791,9 @@ def _setup_cp_submission(tmp_path, monkeypatch, lifetime, extension="json"):
     workspace = Workspace(str(tmp_path), site_name=_TASK_SITE)
     fl_ctx = FLContext()
     fl_ctx.set_prop(ReservedKey.IDENTITY_NAME, _TASK_SITE, private=False, sticky=True)
-    fl_ctx.set_prop(ReservedKey.ENGINE, SimpleNamespace(cell=Mock()), private=True, sticky=False)
+    cell = Mock()
+    engine = SimpleNamespace(cell=cell, get_cell=lambda: cell, _task_execution_state=_TaskExecutionState())
+    fl_ctx.set_prop(ReservedKey.ENGINE, engine, private=True, sticky=False)
     fl_ctx.set_prop(FLContextKey.SECURE_MODE, False, private=True, sticky=False)
     fl_ctx.set_prop(FLContextKey.WORKSPACE_OBJECT, workspace, private=True, sticky=False)
     fl_ctx.set_prop(FLContextKey.ARGS, SimpleNamespace(workspace=str(tmp_path), set=[]), private=True, sticky=False)
@@ -4005,6 +4008,37 @@ def test_cp_submission_uses_shared_jobs_pvc_for_both_lifetimes(
     with pytest.raises(ValueError, match="already exists"):
         launcher._prepare_workspace_subpath(_TASK_JOB_ID, _TASK_SITE)
     assert (job_dir / "committed-checkpoint").read_bytes() == b"persist across CJ deletion"
+
+
+def test_task_cj_owner_joins_the_cp_shutdown_drain(tmp_path, monkeypatch):
+    if _k8s_quantity is None:
+        pytest.skip("Kubernetes quantity parser is required for the task backend binding")
+    launcher, fl_ctx, meta, _ = _setup_cp_submission(tmp_path, monkeypatch, "task")
+
+    handle, service, _ = _launch_cp_job(launcher, meta, fl_ctx)
+
+    task_service = service.get_or_create.return_value
+    assert handle.task_owner is task_service.add_job.return_value
+    task_service.shutdown.assert_not_called()
+    shutdown_task_execution(fl_ctx.get_engine())
+    backend = task_service.add_job.call_args.args[0]
+    task_service.shutdown.assert_called_once_with(timeout=backend.cleanup_timeout)
+
+
+def test_task_cj_launch_is_refused_once_cp_shutdown_began(tmp_path, monkeypatch, caplog):
+    if _k8s_quantity is None:
+        pytest.skip("Kubernetes quantity parser is required for the task backend binding")
+    launcher, fl_ctx, meta, pvc_root = _setup_cp_submission(tmp_path, monkeypatch, "task")
+    shutdown_task_execution(fl_ctx.get_engine())
+
+    handle, service, _ = _launch_cp_job(launcher, meta, fl_ctx)
+
+    assert handle.terminal_return_code == JobReturnCode.EXCEPTION
+    assert "parent task runtime is shutting down" in caplog.text
+    assert handle.task_owner is None
+    service.get_or_create.assert_not_called()
+    launcher.core_v1.create_namespaced_pod.assert_not_called()
+    assert not (pvc_root / job_workspace_subpath(_TASK_JOB_ID, _TASK_SITE)).exists()
 
 
 @pytest.mark.parametrize("lifetime, cj_image_override", [("job", True), ("task", True), ("task", False)])

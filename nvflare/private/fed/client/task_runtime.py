@@ -160,25 +160,52 @@ class TaskExecutionBinding:
     options: JobLaunchOptions
 
 
+def add_task_job(
+    engine,
+    service_class,
+    backend,
+    job_id: str,
+    site_name: str,
+    token: str,
+    *,
+    cleanup_timeout: float,
+    cj_launch_pending: bool = False,
+):
+    """Create the CP task owner of a job and make its service part of the CP shutdown drain.
+
+    Every launcher that gives a client job a CP-owned task backend creates the
+    owner here. One service exists per class and Cell, so jobs that share it
+    also share its drain; the drain waits for the largest ``cleanup_timeout``
+    registered. Raises ``RuntimeError`` once CP shutdown has begun.
+    """
+    state = engine._task_execution_state
+    with state.lock:
+        if state.closing:
+            raise RuntimeError("parent task runtime is shutting down")
+        service = service_class.get_or_create(engine.get_cell())
+        # Register and admit atomically with CP shutdown, so shutdown cannot
+        # miss an owner created just after its services snapshot.
+        registered = state.services.get(service_class)
+        timeout = cleanup_timeout if registered is None else max(registered[1], cleanup_timeout)
+        state.services[service_class] = (service, timeout)
+        return service.add_job(backend, job_id, site_name, token, cj_launch_pending=cj_launch_pending)
+
+
 def _launch_job_with_task_workers(prepared, launcher, fl_ctx, *, cleanup_timeout):
     engine = fl_ctx.get_engine()
     cell = engine.get_cell()
     state = engine._task_execution_state
     token = secrets.token_hex(32)
-    with state.lock:
-        if state.closing:
-            raise RuntimeError("parent task runtime is shutting down")
-        service = prepared.service_class.get_or_create(cell)
-        # Register and admit atomically with CP shutdown, so shutdown cannot
-        # miss an owner created just after its services snapshot.
-        state.services[prepared.service_class] = (service, cleanup_timeout)
-        owner = service.add_job(
-            prepared.backend,
-            prepared.meta[JobConstants.JOB_ID],
-            fl_ctx.get_identity_name(),
-            token,
-            cj_launch_pending=True,
-        )
+    owner = add_task_job(
+        engine,
+        prepared.service_class,
+        prepared.backend,
+        prepared.meta[JobConstants.JOB_ID],
+        fl_ctx.get_identity_name(),
+        token,
+        cleanup_timeout=cleanup_timeout,
+        cj_launch_pending=True,
+    )
     previous = {key: fl_ctx.get_prop_detail(key) for key in (JOB_LAUNCH_OPTIONS, FLContextKey.JOB_HANDLE_CALLBACK)}
     previous_callback = fl_ctx.get_prop(FLContextKey.JOB_HANDLE_CALLBACK)
     result = None

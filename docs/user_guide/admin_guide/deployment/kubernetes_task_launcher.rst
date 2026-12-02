@@ -53,13 +53,25 @@ The normal job handle observes CJ lifecycle. A separate ten-second CJ observer
 backs it up without using the shorter worker polling interval. CJ shutdown makes
 bounded cleanup calls; CP keeps responsibility for unresolved workers.
 
+A CP shutdown or restart requested through the admin command (``SYSTEM_END``)
+stops accepting task CJ launches, releases the task owner of every job CP still
+owns and requests deletion of their worker Pods. It then waits for their
+settlement for up to the task launcher's ``cleanup_timeout`` (default 60
+seconds). CP logs the attempts it is cancelling before that wait and the ones
+still unsettled after it. The wait is not a guarantee: a CP process that is
+killed or stopped earlier leaves those Pods held by their finalizer. Reconcile
+the logged Pods before releasing their resources.
+
 CP retains attempt identities to fence delayed requests and lost replies. The
 trusted task launcher ``max_attempts`` setting (positive integer, default 10,000)
 bounds all retained identities per job, including locally rejected launches.
 Unknown cancel-before-launch identities also have a limit of 128. Exceeding either
 quota closes admission and cancels owned execution without evicting old fences.
-Existing poll/cancel operations and CP cleanup remain available. Size the history
-quota for the expected number of assignments; it does not provide automatic retry.
+A launch that CP rejects, for example after admission closed, fails that task at
+once with CP's reason in the CJ log; no Pod was created, so nothing is left to
+cancel or settle. Existing poll/cancel operations and CP cleanup remain available.
+Size the history quota for the expected number of assignments; it does not provide
+automatic retry.
 
 Do not clear an unresolved finalizer solely to remove a stuck Pod. Verify runtime
 shutdown before operator reconciliation after CP loss, node loss or missing

@@ -26,6 +26,7 @@ import pytest
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import FLContextKey, JobConstants, ReservedKey
 from nvflare.apis.fl_context import FLContext
+from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.apis.task_launcher_spec import TaskLauncherError
 from nvflare.apis.workspace import Workspace
 from nvflare.app_opt.job_launcher.slurm.batch import _submission_argv
@@ -37,7 +38,8 @@ from nvflare.app_opt.job_launcher.slurm.task_launcher import (
     _SlurmTaskBackend,
     task_resources,
 )
-from nvflare.app_opt.job_launcher.slurm.task_service import ENV_TASK_OWNER, ENV_TASK_TOKEN
+from nvflare.app_opt.job_launcher.slurm.task_service import ENV_TASK_OWNER, ENV_TASK_TOKEN, SlurmTaskService
+from nvflare.private.fed.client.task_runtime import _TaskExecutionState, shutdown_task_execution
 from nvflare.tool.deploy.deploy_common import SLURM_CLIENT_LAUNCHER
 from nvflare.utils.job_launcher_utils import get_resource_manager_spec, normalize_cj_resource_spec
 from tests.slurm_test_utils import _backend
@@ -106,6 +108,11 @@ def _context(workspace, meta, job_id="job-1", site_name="site-1"):
     context.set_prop(FLContextKey.WORKSPACE_OBJECT, workspace)
     context.set_prop(FLContextKey.JOB_META, meta)
     return context
+
+
+def _cp_engine():
+    cell = SimpleNamespace(get_fqcn=lambda: "site-1", register_request_cb=Mock())
+    return SimpleNamespace(get_cell=lambda: cell, _task_execution_state=_TaskExecutionState()), cell
 
 
 @pytest.mark.parametrize("launcher_path", [CJ_LAUNCHER_PATH, SLURM_CLIENT_LAUNCHER])
@@ -433,8 +440,8 @@ def test_cj_recovery_requires_proof_for_every_independent_execution(profile, lif
     cj.manager = Mock()
     cj.manager.launch.return_value = native
     context = _fl_ctx(root)
-    cell = SimpleNamespace(get_fqcn=lambda: "site-1", register_request_cb=Mock())
-    context.set_prop(ReservedKey.ENGINE, SimpleNamespace(get_cell=lambda: cell))
+    engine, _ = _cp_engine()
+    context.set_prop(ReservedKey.ENGINE, engine)
     handle = cj.launch_job({"job_id": "job-1"}, context)
     if lifetime == "job":
         assert handle is native
@@ -563,8 +570,8 @@ def test_task_plan_loads_study_once_and_does_not_construct_a_resident_launcher(p
 def test_cj_submission_failure_seals_cp_task_admission(profile):
     root, _, _, cj, _ = profile
     context = _fl_ctx(root)
-    cell = SimpleNamespace(get_fqcn=lambda: "site-1", register_request_cb=Mock())
-    context.set_prop(ReservedKey.ENGINE, SimpleNamespace(get_cell=lambda: cell))
+    engine, cell = _cp_engine()
+    context.set_prop(ReservedKey.ENGINE, engine)
     cj.manager = Mock()
     captured = []
 
@@ -582,3 +589,34 @@ def test_cj_submission_failure_seals_cp_task_admission(profile):
     captured[0].thread.join(5)
     assert captured[0].closed and captured[0].released
     assert not captured[0].thread.is_alive()
+
+
+def test_slurm_cj_owner_is_drained_by_shutdown_task_execution(profile):
+    root, _, _, cj, _ = profile
+    context = _fl_ctx(root)
+    engine, cell = _cp_engine()
+    context.set_prop(ReservedKey.ENGINE, engine)
+    cj.manager = Mock()
+    # A running CJ: only the CP shutdown may release its task owner.
+    cj.manager.launch.return_value.poll.return_value = JobReturnCode.UNKNOWN
+    cj.launch_job({"job_id": "job-1"}, context)
+    service = cell._slurm_task_service
+    owner = service.jobs["job-1"]
+    try:
+        assert engine._task_execution_state.services == {SlurmTaskService: (service, cj.task_shutdown_timeout)}
+        drain = service.shutdown = Mock(wraps=service.shutdown)
+
+        cj.handle_event(EventType.SYSTEM_END, context)
+        cj.manager.shutdown.assert_called_once_with()
+        drain.assert_not_called()
+        assert not owner.released
+
+        shutdown_task_execution(engine)
+        drain.assert_called_once_with(timeout=cj.task_shutdown_timeout)
+        assert owner.released
+        assert not owner.thread.is_alive()
+        assert not service.jobs
+    finally:
+        owner.release()
+        owner.thread.join(5)
+        assert not owner.thread.is_alive(), "test left a CP owner running"

@@ -273,6 +273,9 @@ keeps owners for in-flight coordinator creation, and stops late-created
 coordinators. Its cleanup wait uses ``task_execution.finalization_timeout``;
 a timeout signals pending cleanup to the shared client executor, which retains
 registration, admission resources and credentials until cleanup is confirmed.
+``SYSTEM_END`` drains the site's Slurm task service once for all its jobs. If the
+site also ran Slurm CJs with task workers, that wait is the larger of this value
+and ``ClientSlurmJobLauncher.task_shutdown_timeout``.
 The task service continues physical cleanup for as long as CP remains alive;
 late confirmation automatically finalizes the retained job once. The Docker CJ needs no
 ``SLURM_JOB_ID`` or Slurm child marker. The existing Slurm CJ profile still
@@ -576,7 +579,11 @@ confirmation separately when investigating a run or demonstrating GPU reuse.
 
 The client job handle preserves CJ's outcome and limits its task-owner join to
 ``ClientSlurmJobLauncher.task_shutdown_timeout`` (default 30 seconds).
-``SYSTEM_END`` uses the same bounded budget. CP logs unresolved identities and
+``SYSTEM_END`` drains the site's Slurm task service once, for all its jobs, with
+the same bounded budget; if the site also ran Process or Docker coordinators with
+Slurm task workers, the budget is the larger of this value and
+``task_execution.finalization_timeout``. CP logs the attempts it is cancelling
+before that wait and the unresolved identities after it, and
 retains cleanup ownership while alive. Administrative investigation and native
 cancellation use the site's Slurm tools; there is no operator-release file or
 NVFlare override that declares an allocation released.

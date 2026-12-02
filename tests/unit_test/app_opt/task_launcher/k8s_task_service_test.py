@@ -27,14 +27,15 @@ from nvflare.apis.event_type import EventType
 from nvflare.apis.shareable import Shareable
 from nvflare.apis.signal import Signal
 from nvflare.apis.task_launcher_spec import TaskExecutionPhase, TaskLaunchError, TaskLaunchRejected
-from nvflare.app_opt.job_launcher.workspace_cell_transfer import ENV_WORKSPACE_OWNER_FQCN
+from nvflare.app_opt.job_launcher.workspace_cell_transfer import ENV_WORKSPACE_OWNER_FQCN, ENV_WORKSPACE_TRANSFER_TOKEN
 from nvflare.app_opt.task_launcher.k8s_launcher import SETTLEMENT_FINALIZER, K8sTaskLauncher
-from nvflare.app_opt.task_launcher.k8s_task_service import K8sTaskClient
+from nvflare.app_opt.task_launcher.k8s_task_service import K8sTaskClient, K8sTaskService
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, ReturnCode
 from nvflare.fuel.f3.cellnet.utils import make_reply, new_cell_message
+from nvflare.private.fed.client.task_runtime import _TaskExecutionState, add_task_job, shutdown_task_execution
 from nvflare.private.fed.task_worker import task_service
 from nvflare.private.fed.task_worker.supervisor import TaskSupervisor, TaskSupervisorOptions
-from tests.k8s_task_test_utils import ApiError, wire_client
+from tests.k8s_task_test_utils import ApiError, LoopbackCell, wire_client
 
 SERVICE_LOGGER = task_service.__name__
 
@@ -265,6 +266,41 @@ def test_cp_retains_and_cancels_a_create_returning_after_cj_exit(control):
         replacement.release()
         replacement.thread.join(2)
         assert not replacement.thread.is_alive()
+
+
+def test_k8s_task_owner_is_drained_at_system_end(setup, monkeypatch):
+    backend, api, request, _, _ = setup
+    cp_cell = SimpleNamespace(get_fqcn=lambda: "site-parent", register_request_cb=Mock())
+    engine = SimpleNamespace(get_cell=lambda: cp_cell, _task_execution_state=_TaskExecutionState())
+    monkeypatch.setenv(ENV_WORKSPACE_OWNER_FQCN, "site-parent")
+    monkeypatch.setenv(ENV_WORKSPACE_TRANSFER_TOKEN, "job-token")
+    owner = add_task_job(
+        engine, K8sTaskService, backend, "job", "site-1", "job-token", cleanup_timeout=backend.cleanup_timeout
+    )
+    try:
+        service = K8sTaskService.get_or_create(cp_cell)
+        assert engine._task_execution_state.services == {K8sTaskService: (service, backend.cleanup_timeout)}
+        handle = K8sTaskClient(LoopbackCell(service), "job", "site-1", 0.05, 0.001, 0.05).launch(request)
+        eventually(lambda: api.pod is not None)
+        api.running()
+        eventually(lambda: handle.poll().phase == TaskExecutionPhase.RUNNING)
+        assert not owner.released and "delete" not in api.calls
+        # The worker stops only because CP asks for its deletion.
+        api.on_delete = lambda: api.finish(exit_code=143)
+
+        shutdown_task_execution(engine)
+
+        assert owner.released
+        assert "delete" in api.calls and api.deleted
+        assert owner.attempts[(request.task_id, request.attempt_id)].status.settled
+        assert not owner.thread.is_alive()
+        assert not service.jobs
+    finally:
+        if api.pod is not None:
+            api.finish(exit_code=143)
+        owner.release()
+        owner.thread.join(2)
+        assert not owner.thread.is_alive(), "test left a CP owner running"
 
 
 def test_cj_death_cancels_workers_without_cj_rpc(control):

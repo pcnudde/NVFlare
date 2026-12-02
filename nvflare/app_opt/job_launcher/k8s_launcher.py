@@ -1424,6 +1424,7 @@ class ClientK8sJobLauncher(K8sJobLauncher):
             from nvflare.app_opt.task_launcher.k8s_launcher import K8sTaskLauncher
             from nvflare.app_opt.task_launcher.k8s_task_service import K8sTaskService
             from nvflare.private.fed.client.task_execution_policy import GPU_ENVIRONMENT_NAMES, TaskExecutionPolicy
+            from nvflare.private.fed.client.task_runtime import add_task_job
 
             policy = TaskExecutionPolicy.from_workspace(workspace)
             if type(policy.launcher) is not K8sTaskLauncher:
@@ -1486,8 +1487,15 @@ class ClientK8sJobLauncher(K8sJobLauncher):
         )
         if backend.study_env_names:
             container["env"].append({"name": ENV_WORKER_CONFIG_VARS, "value": backend.study_env_names})
-        cell = fl_ctx.get_engine().cell
-        return K8sTaskService.get_or_create(cell).add_job(backend, job_id, site_name, transfer_token)
+        return add_task_job(
+            fl_ctx.get_engine(),
+            K8sTaskService,
+            backend,
+            job_id,
+            site_name,
+            transfer_token,
+            cleanup_timeout=backend.cleanup_timeout,
+        )
 
     def _prepare_workspace_subpath(self, job_id, site_name, previous_handle=None):
         subpath = job_workspace_subpath(job_id, site_name)
