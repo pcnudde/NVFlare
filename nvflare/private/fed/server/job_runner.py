@@ -149,6 +149,11 @@ class JobRunner(FLComponent):
         self.lock = threading.Lock()
         self._start_lock = threading.Lock()
         self._starting_jobs = set()
+        self._admission_wake = threading.Event()
+
+    def wake_admission(self) -> None:
+        """Tells job admission that a job was stored or that a site connected."""
+        self._admission_wake.set()
 
     def is_client_outcome_pending(self, job_id: str, client_name: str) -> bool:
         with self.lock:

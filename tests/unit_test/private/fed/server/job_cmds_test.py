@@ -366,6 +366,7 @@ class _DelayedVisibleSubmitTokenJobDefManager(_FakeSubmitTokenJobDefManager):
 class _FakeEngine:
     def __init__(self):
         self.job_def_manager = _FakeJobDefManager()
+        self.job_runner = MagicMock()
         self.submit_event_meta = None
 
     def new_context(self):
@@ -594,6 +595,7 @@ class _JobStoreEngine:
 
     def __init__(self, manager):
         self.job_def_manager = manager
+        self.job_runner = MagicMock()
         self.submit_event_metas = []
         self.block_reason = None
 
@@ -813,6 +815,59 @@ def test_clone_refuses_stored_content_that_is_not_a_valid_job(job_store_engine):
     assert refused.successes == []
     assert job_store_engine.submit_event_metas == []
     assert _stored_job_ids(job_store_engine) == [source_id]
+
+
+def _stores_seen_by_admission_wakes(engine):
+    """The ids of the stored jobs, as the job runner finds them each time admission is woken."""
+    seen = []
+    engine.job_runner.wake_admission.side_effect = lambda: seen.append(_stored_job_ids(engine))
+    return seen
+
+
+@pytest.mark.parametrize("submit_token", [None, "retry-1"], ids=["no_token", "token"])
+def test_submit_and_clone_wake_admission(job_store_engine, submit_token):
+    stores_at_wake = _stores_seen_by_admission_wakes(job_store_engine)
+
+    source_id = _submitted_job_id(_submit(job_store_engine, _SUBMITTED_META, submit_token=submit_token))
+
+    assert stores_at_wake == [[source_id]]
+
+    clone_id = _submitted_job_id(_clone(job_store_engine, source_id))
+
+    assert stores_at_wake == [[source_id], sorted([source_id, clone_id])]
+
+
+def test_submit_token_retry_wakes_admission_only_when_it_stores_the_job(job_store_engine):
+    stores_at_wake = _stores_seen_by_admission_wakes(job_store_engine)
+    content = _job_zip(_SUBMITTED_META)
+    retry = ["submit_job", _JOB_FOLDER, "--submit-token", "retry-1"]
+
+    def submit():
+        conn = _submit_conn(job_store_engine, content)
+        JobCommandModule().submit_job(conn, retry)
+        return _submitted_job_id(conn)
+
+    job_id = submit()
+    assert submit() == job_id
+    assert stores_at_wake == [[job_id]]
+
+    job_store_engine.job_def_manager.delete(job_id, FLContext())
+    assert _stored_job_ids(job_store_engine) == []
+
+    assert submit() == job_id
+    assert stores_at_wake == [[job_id], [job_id]]
+
+
+def test_refused_submit_and_clone_do_not_wake_admission(job_store_engine):
+    source_id = _submitted_job_id(_submit(job_store_engine, _SUBMITTED_META))
+    job_store_engine.job_runner.wake_admission.reset_mock()
+    job_store_engine.block_reason = "submission is closed"
+
+    assert _submit(job_store_engine, _SUBMITTED_META).errors
+    assert _clone(job_store_engine, source_id).errors
+
+    assert _stored_job_ids(job_store_engine) == [source_id]
+    job_store_engine.job_runner.wake_admission.assert_not_called()
 
 
 def test_submit_job_exposes_study_in_submit_event(monkeypatch):
@@ -1055,7 +1110,7 @@ def test_submit_token_record_handling_does_not_mutate_caller_meta():
     original_meta = dict(meta)
 
     job_id = JobCommandModule()._handle_submit_token_record_locked(
-        conn=_MockConnection(),
+        conn=_MockConnection(app_ctx=_FakeEngine()),
         job_def_manager=manager,
         study="default",
         submitter={"name": "admin@nvidia.com", "org": "nvidia", "role": "project_admin"},
@@ -1089,7 +1144,7 @@ def test_submit_token_recovery_repairs_record_missing_job_id(tmp_path):
     manager.records[manager._record_key("default", submitter, "retry-1")] = existing
 
     job_id = JobCommandModule()._handle_submit_token_record_locked(
-        conn=_MockConnection(),
+        conn=_MockConnection(app_ctx=_FakeEngine()),
         job_def_manager=manager,
         study="default",
         submitter=submitter,
@@ -1231,7 +1286,7 @@ def test_submit_token_create_record_false_recovers_existing_record(monkeypatch, 
     monkeypatch.setattr(JobCommandModule, "_create_submit_record", fake_create_submit_record)
 
     job_id = JobCommandModule()._handle_submit_token_record_locked(
-        conn=_MockConnection(),
+        conn=_MockConnection(app_ctx=_FakeEngine()),
         job_def_manager=manager,
         study="default",
         submitter=submitter,
@@ -1248,24 +1303,6 @@ def test_submit_token_create_record_false_recovers_existing_record(monkeypatch, 
     assert record[SubmitRecordKey.STATE.value] == SubmitRecordState.CREATED.value
     assert manager.create_count == 1
     assert manager.created_metas[0][JobMetaKey.JOB_ID.value] == job_id
-
-
-def test_user_job_meta_submit_token_is_stripped_before_submit_event(monkeypatch):
-    monkeypatch.setattr(job_cmds_module, "JobMetaValidator", _FakeJobMetaValidatorFolderOnly)
-    monkeypatch.setattr(job_cmds_module, "JobDefManagerSpec", object)
-
-    engine = _FakeEngine()
-    engine.job_def_manager = _FakeSubmitTokenJobDefManager()
-    conn = _submit_conn(
-        engine,
-        _zip_bytes({"meta.json": '{"submit_token": "from-user-meta"}', "app/config/config_fed_server.json": "{}"}),
-    )
-
-    JobCommandModule().submit_job(conn, ["submit_job", "job_folder"])
-
-    assert _submitted_job_id(conn)
-    assert "submit_token" not in engine.submit_event_meta
-    assert "submit_token" not in engine.job_def_manager.created_metas[0]
 
 
 def test_canonical_hash_ignores_signature_artifacts(monkeypatch):

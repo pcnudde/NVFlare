@@ -895,10 +895,16 @@ class FederatedServer(BaseServer):
                 else:
                     result = {}
                 self.engine.fire_event(EventType.CLIENT_REGISTER_PROCESSED, fl_ctx=fl_ctx)
+                self._wake_job_admission()
                 return self._generate_reply(headers={}, payload=result, fl_ctx=fl_ctx)
             except NotAuthenticated as e:
                 self.logger.error(f"Failed to authenticate the register_client: {secure_format_exception(e)}")
                 return make_cellnet_reply(rc=F3ReturnCode.UNAUTHENTICATED, error="register_client unauthenticated")
+
+    def _wake_job_admission(self):
+        job_runner = self.engine.job_runner
+        if job_runner is not None:
+            job_runner.wake_admission()
 
     def quit_client(self, request: Message) -> Message:
         """Existing client quits the federated training process.
@@ -1008,7 +1014,7 @@ class FederatedServer(BaseServer):
             client_fqcn = request.get_header(MessageHeaderKey.ORIGIN)
             if self.client_manager.is_client_disabled(client_name):
                 return make_cellnet_reply(rc=F3ReturnCode.UNAUTHENTICATED, error=f"Client '{client_name}' is disabled")
-            self.client_manager.heartbeat(
+            reactivated = self.client_manager.heartbeat(
                 token,
                 client_name,
                 client_fqcn,
@@ -1016,6 +1022,8 @@ class FederatedServer(BaseServer):
                 request=request,
                 read_site_config=lambda: self._get_validated_site_config(data, client_name),
             )
+            if reactivated:
+                self._wake_job_admission()
             unauthenticated = fl_ctx.get_prop(FLContextKey.UNAUTHENTICATED, None)
             if isinstance(unauthenticated, str) and unauthenticated:
                 return make_cellnet_reply(rc=F3ReturnCode.UNAUTHENTICATED, error=str(unauthenticated))

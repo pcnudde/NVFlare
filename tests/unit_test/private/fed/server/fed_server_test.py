@@ -1963,9 +1963,9 @@ def _heartbeat_request(site, token, site_config=None, job_ids=()):
     )
 
 
-def _register(server, site):
-    """The site registers with the client manager; a session it held before is superseded."""
-    request = new_cell_message(
+def _register_request(site):
+    """A client parent's registration as the server receives it."""
+    return new_cell_message(
         {
             MessageHeaderKey.ORIGIN: site,
             CellMessageHeaderKeys.CLIENT_NAME: site,
@@ -1975,7 +1975,67 @@ def _register(server, site):
         },
         Shareable(),
     )
-    return server.client_manager.authenticate(request, FLContext())
+
+
+def _register(server, site):
+    """The site registers with the client manager; a session it held before is superseded."""
+    return server.client_manager.authenticate(_register_request(site), FLContext())
+
+
+def _sessions_seen_by_admission_wakes(server):
+    """The names of the sites with a session, as the job runner finds them each time admission is woken."""
+    seen = []
+    server.engine.job_runner.wake_admission.side_effect = lambda: seen.append(
+        sorted(client.name for client in server.client_manager.get_clients().values())
+    )
+    return seen
+
+
+def test_register_wakes_admission():
+    server = _server_with_request_contexts()
+    sessions_at_wake = _sessions_seen_by_admission_wakes(server)
+
+    reply = server.register_client(_register_request("site-a"))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    assert reply.payload[CellMessageHeaderKeys.TOKEN] == server.client_manager.get_client_from_name("site-a").token
+    assert sessions_at_wake == [["site-a"]]
+
+
+def test_register_is_served_before_the_job_runner_is_set():
+    server = _server_with_request_contexts()
+    server.engine.job_runner = None
+
+    reply = server.register_client(_register_request("site-a"))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    assert server.client_manager.get_client_from_name("site-a") is not None
+
+
+def test_heartbeat_reactivation_wakes_admission():
+    server = _server_with_request_contexts()
+    sessions_at_wake = _sessions_seen_by_admission_wakes(server)
+    heartbeat = _heartbeat_request("site-a", "token-from-before-restart")
+
+    reply = server.client_heartbeat(heartbeat)
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    assert sessions_at_wake == [["site-a"]]
+
+    reply = server.client_heartbeat(heartbeat)
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    assert sessions_at_wake == [["site-a"]]
+
+
+def test_rejected_heartbeat_does_not_wake_admission():
+    server = _server_with_request_contexts()
+    _register(server, "site-a")
+
+    reply = server.client_heartbeat(_heartbeat_request("site-a", "token-of-no-session"))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.COMM_ERROR
+    server.engine.job_runner.wake_admission.assert_not_called()
 
 
 def test_superseded_token_heartbeat_changes_no_roster():

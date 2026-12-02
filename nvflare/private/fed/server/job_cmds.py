@@ -1486,6 +1486,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                 meta[JobMetaKey.CLONED_FROM.value] = job_id
 
                 meta = job_def_manager.clone(from_jid=job_id, meta=meta, fl_ctx=fl_ctx)
+                engine.job_runner.wake_admission()
                 new_job_id = meta.get(JobMetaKey.JOB_ID)
                 conn.append_string(f"Cloned job {job_id} as: {new_job_id}")
         except Exception as e:
@@ -1603,6 +1604,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
 
     def _create_job_for_submit_record(
         self,
+        conn: Connection,
         job_def_manager: JobDefManagerSpec,
         record: dict,
         *,
@@ -1622,6 +1624,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
             raise RuntimeError("uploaded job content is no longer available for submit-token recovery")
         meta[JobMetaKey.JOB_ID.value] = job_id
         created_meta = job_def_manager.create(meta, zip_file_name, fl_ctx)
+        conn.app_ctx.job_runner.wake_admission()
         record[SubmitRecordKey.STATE.value] = SubmitRecordState.CREATED.value
         self._update_submit_record(job_def_manager, record, fl_ctx)
         return created_meta.get(JobMetaKey.JOB_ID.value)
@@ -1773,6 +1776,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                 fl_ctx=fl_ctx,
             )
             return self._create_job_for_submit_record(
+                conn,
                 job_def_manager,
                 record,
                 job_id=recorded_job_id,
@@ -1823,6 +1827,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                 fl_ctx=fl_ctx,
             )
             return self._create_job_for_submit_record(
+                conn,
                 job_def_manager,
                 existing,
                 job_id=recovered_job_id,
@@ -1856,6 +1861,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                 fl_ctx=fl_ctx,
             )
             return self._create_job_for_submit_record(
+                conn,
                 job_def_manager,
                 existing,
                 job_id=existing_job_id,
@@ -1865,6 +1871,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
             )
 
         created_meta = job_def_manager.create(meta, zip_file_name, fl_ctx)
+        conn.app_ctx.job_runner.wake_admission()
         record[SubmitRecordKey.STATE.value] = SubmitRecordState.CREATED.value
         self._update_submit_record(job_def_manager, record, fl_ctx)
         return created_meta.get(JobMetaKey.JOB_ID.value)
@@ -2054,6 +2061,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                         return
                 else:
                     meta = job_def_manager.create(meta, zip_file_name, fl_ctx)
+                    engine.job_runner.wake_admission()
                     job_id = meta.get(JobMetaKey.JOB_ID)
 
                 # os.remove(zip_file_name)  # the file is no longer needed
