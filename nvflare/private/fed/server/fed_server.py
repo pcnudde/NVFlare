@@ -19,12 +19,11 @@ import socket
 import threading
 import time
 from threading import Lock
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 import nvflare
 from nvflare.apis.client import Client
 from nvflare.apis.event_type import EventType
-from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
     ConfigVarName,
     ConnPropKey,
@@ -152,7 +151,6 @@ class BaseServer:
         min_num_clients=2,
         max_num_clients=10,
         heart_beat_timeout=600,
-        handlers: Optional[List[FLComponent]] = None,
         shutdown_period=30.0,
     ):
         """Base server that provides the clients management and server deployment."""
@@ -161,7 +159,6 @@ class BaseServer:
         self.max_num_clients = max(max_num_clients, 1)
 
         self.heart_beat_timeout = heart_beat_timeout
-        self.handlers = handlers
 
         self.client_manager = ClientManager(
             project_name=self.project_name, min_num_clients=self.min_num_clients, max_num_clients=self.max_num_clients
@@ -351,7 +348,6 @@ class FederatedServer(BaseServer):
         max_num_clients=10,
         cmd_modules=None,
         heart_beat_timeout=600,
-        handlers: Optional[List[FLComponent]] = None,
         args=None,
         secure_train=False,
         shutdown_period=30.0,
@@ -365,7 +361,6 @@ class FederatedServer(BaseServer):
             max_num_clients: maximum number of contributors at each round.
             cmd_modules: command modules.
             heart_beat_timeout: heartbeat timeout
-            handlers: A list of handler
             args: arguments
             secure_train: whether to use secure communication
             check_engine_frequency: how often, in seconds, a server job process asks its parent process whether
@@ -377,7 +372,6 @@ class FederatedServer(BaseServer):
             min_num_clients=min_num_clients,
             max_num_clients=max_num_clients,
             heart_beat_timeout=heart_beat_timeout,
-            handlers=handlers,
             shutdown_period=shutdown_period,
         )
 

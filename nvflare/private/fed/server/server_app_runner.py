@@ -40,7 +40,6 @@ def _set_up_run_config(workspace: Workspace, server, conf):
 
     server.heart_beat_timeout = conf.heartbeat_timeout
     server.runner_config = conf.runner_config
-    server.handlers = conf.handlers
 
 
 class ServerAppRunner(Runner):

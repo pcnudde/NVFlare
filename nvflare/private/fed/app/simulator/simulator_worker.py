@@ -32,7 +32,6 @@ from nvflare.fuel.utils.log_utils import dynamic_log_config
 from nvflare.private.fed.app.deployer.base_client_deployer import BaseClientDeployer
 from nvflare.private.fed.app.utils import check_parent_alive, init_security_content_service
 from nvflare.private.fed.client.client_engine import ClientEngine
-from nvflare.private.fed.client.client_status import ClientStatus
 from nvflare.private.fed.client.fed_client import FederatedClient
 from nvflare.private.fed.simulator.simulator_app_runner import SimulatorClientAppRunner
 from nvflare.private.fed.simulator.simulator_audit import SimulatorAuditor
@@ -210,7 +209,6 @@ class ClientTaskWorker(FLComponent):
         client.args = deploy_args
         # self.create_client_runner(client)
         client.simulate_running = False
-        client.status = ClientStatus.STARTED
 
     def _create_client_cell(self, federated_client, root_url, parent_url):
         fqcn = FQCN.join([federated_client.client_name, SimulatorConstants.JOB_NAME])

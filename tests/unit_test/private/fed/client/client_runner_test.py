@@ -535,7 +535,6 @@ def test_cj_status_notifications_preserve_startup_abort_and_retry_without_crashi
 
     def run(*_, on_ready, on_end):
         assert statuses == [ClientStatus.STARTED]
-        assert client.status == ClientStatus.STARTED  # Commands available during initialization.
         on_ready()
         app.end_cause.set(EndOutcome.COMPLETED, ClientEndReason.RUN_ENDED)
         on_end()
@@ -548,7 +547,6 @@ def test_cj_status_notifications_preserve_startup_abort_and_retry_without_crashi
     # A status that the parent does not acknowledge within the retry time is given up; the run goes on. The
     # report of the end is tried once when the run ends, so that the end of the run does not wait for it.
     assert statuses == [ClientStatus.STARTED] + [ClientStatus.READY] * 3 + [ClientStatus.STOPPED]
-    assert client.status == ClientStatus.STOPPED
     runner.abort.assert_not_called()
 
     app.report_end()  # The job process repeats the report before it exits.

@@ -12,9 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
-from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import FLContextKey, ReservedTopic, SiteType
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.shareable import Shareable
@@ -106,7 +105,6 @@ class SimulatorServer(FederatedServer):
         max_num_clients=10,
         cmd_modules=None,
         heart_beat_timeout=600,
-        handlers: Optional[List[FLComponent]] = None,
         args=None,
         secure_train=False,
         enable_byoc=False,
@@ -117,7 +115,6 @@ class SimulatorServer(FederatedServer):
             max_num_clients,
             cmd_modules,
             heart_beat_timeout,
-            handlers,
             args,
             secure_train,
             # enable_byoc,

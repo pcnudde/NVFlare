@@ -117,7 +117,6 @@ class ClientAppRunner(Runner):
         self.sync_up_parents_process(federated_client)
 
         self._announce(ClientStatus.STARTED)
-        federated_client.status = ClientStatus.STARTED
 
         def on_ready():
             self.run_started = True
@@ -126,7 +125,6 @@ class ClientAppRunner(Runner):
         # A run whose end cause is already recorded is not started. The end is reported when the task loop is
         # left, before any END_RUN handler; report_end() repeats a report that the parent did not acknowledge.
         self.client_runner.run(app_root, args, on_ready=on_ready, on_end=lambda: self.report_end(retry=False))
-        federated_client.status = ClientStatus.STOPPED
 
     def _bind_parent(self, cell, job_id) -> None:
         """Takes the cell that reaches the client parent, and watches the connection to the parent."""

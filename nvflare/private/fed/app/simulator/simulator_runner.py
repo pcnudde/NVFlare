@@ -63,7 +63,6 @@ from nvflare.fuel.utils.zip_utils import split_path, unzip_all_from_bytes, zip_d
 from nvflare.private.defs import AppFolderConstants
 from nvflare.private.fed.app.deployer.simulator_deployer import SimulatorDeployer
 from nvflare.private.fed.app.utils import init_security_content_service, kill_child_processes
-from nvflare.private.fed.client.client_status import ClientStatus
 from nvflare.private.fed.server.job_meta_validator import JobMetaValidator
 from nvflare.private.fed.server.server_app_runner import ServerAppRunner
 from nvflare.private.fed.simulator.simulator_audit import SimulatorAuditor
@@ -129,8 +128,6 @@ class SimulatorRunner(FLComponent):
         self.max_clients = max_clients
         self.end_run_for_all = end_run_for_all
         self.simulation_plan = os.path.abspath(simulation_plan) if simulation_plan else None
-
-        self.ask_to_stop = False
 
         self.simulator_root = None
         self.server = None
@@ -488,7 +485,6 @@ class SimulatorRunner(FLComponent):
             client.args = self.args
             # self.create_client_runner(client)
             client.simulate_running = False
-            client.status = ClientStatus.STARTED
 
     def run(self):
         try:
@@ -726,7 +722,6 @@ class SimulatorClientRunner(FLComponent):
             # time.sleep(3)
             client.terminate()
             # client.close()
-            client.status = ClientStatus.STOPPED
             client.communicator.cell.stop()
         except:
             # Ignore the exception for the simulator client shutdown
