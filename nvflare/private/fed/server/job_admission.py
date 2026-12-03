@@ -359,6 +359,24 @@ def launch_server_job(job: Job, fl_ctx: FLContext) -> Tuple[JobHandleSpec, str]:
     return job_handle, generation
 
 
+def read_exit_code(job_id: str, handle: JobHandleSpec) -> Optional[int]:
+    """Returns the exit code that the handle of a server job process gives; None when it gives none.
+
+    Only an integer is an exit code. The handle of a custom launcher may return anything: any other value is
+    read as no code, as in the outcome message of a client job, so that nothing but a number reaches the job
+    record and the job store.
+    """
+    code = handle.poll()
+    if isinstance(code, int) and not isinstance(code, bool):
+        return None if code == JobReturnCode.UNKNOWN else code
+    if code is not None:
+        logger.warning(
+            f"job {job_id}: the handle of the server job returned an exit code that is no integer "
+            f"({type(code).__name__}: {code!r:.80}): the exit code is not known"
+        )
+    return None
+
+
 def send_to_sites(engine, sites: Iterable[str], request: Message) -> None:
     """Sends an admin request to those of the sites that have a session now. Replies are not waited for."""
     requests = {}
@@ -638,18 +656,17 @@ class JobAdmission:
     def _exit_code_at_launch(job_id: str, handle: JobHandleSpec) -> Optional[int]:
         """Returns the exit code of a server job process that had ended when its launch returned; None: it runs.
 
-        A launcher may return the handle of a run that has ended. A handle that cannot be read is taken for a
-        running process: the launch succeeded, and the exit watcher reads the handle again.
+        A launcher may return the handle of a run that has ended. A handle that cannot be read, or that gives no
+        integer, is taken for a running process: the launch succeeded, and the exit watcher reads the handle again.
         """
         try:
-            code = handle.poll()
+            return read_exit_code(job_id, handle)
         except Exception as e:
             logger.error(
                 f"job {job_id}: cannot read the state of the server job after its launch: {secure_format_exception(e)}"
             )
             secure_log_traceback(logger)
             return None
-        return None if code == JobReturnCode.UNKNOWN else code
 
     def _register_resource_stats(self, job_id: str, client_sites: List[str]) -> bool:
         """Returns whether resource statistics are collected for the job. They are optional: never raises."""

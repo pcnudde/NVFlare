@@ -15,6 +15,7 @@
 """The job runner as its callers see it: stop requests, the shutdown guard, the queries of the admin commands
 and the messages of the server job process and of the client sites."""
 
+import decimal
 import json
 import logging
 import threading
@@ -719,6 +720,27 @@ def test_exit_zero_without_report_is_abnormal(rig):
     assert rig.history(job_id) == [SUBMITTED, DISPATCHED, RUNNING, ABNORMAL]
     assert rig.meta(job_id)[END_CAUSE]["reason"] == "server job exited without reporting its outcome"
     assert rig.meta(job_id)[SJ_EXIT]["post_run_error"] is None
+
+
+@pytest.mark.parametrize(
+    "code", [object(), decimal.Decimal(1), "Failed", True], ids=["object", "decimal", "str", "bool"]
+)
+def test_exit_code_that_is_no_integer_is_an_exit_without_a_readable_code(rig, caplog, code):
+    # The handle of a custom launcher may return anything: only an integer is stored as the exit code.
+    job_id = rig.run_job()
+
+    rig.sj_exit(job_id, code)
+    rig.run_close()
+
+    assert rig.history(job_id) == [SUBMITTED, DISPATCHED, RUNNING, ABNORMAL]
+    assert rig.runner.jobs_blocking_shutdown() == []
+    assert rig.runner.unpublished_job_ids() == []
+    assert rig.meta(job_id)[END_CAUSE]["reason"] == "server job process was lost"
+    assert rig.meta(job_id)[SJ_EXIT]["code"] is None
+    assert (
+        caplog.text.count(f"job {job_id}: the handle of the server job returned an exit code that is no integer") == 1
+    )
+    assert "stage 'publish'" not in caplog.text
 
 
 def test_nonzero_exit_after_completed_report_keeps_report(rig):

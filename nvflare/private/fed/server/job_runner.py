@@ -50,7 +50,7 @@ from nvflare.apis.fl_constant import (
 )
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import JobMetaKey, RunStatus, is_valid_job_id
-from nvflare.apis.job_launcher_spec import JobHandleSpec, JobReturnCode
+from nvflare.apis.job_launcher_spec import JobHandleSpec
 from nvflare.apis.shareable import Shareable
 from nvflare.apis.storage import StorageException, StorageLockHeld
 from nvflare.app_common.utils.tensor_disk_offload_context import server_root_dir_prefix
@@ -73,7 +73,7 @@ from nvflare.private.fed.resource_stats.handoff import (
     remove_terminal_handoff,
 )
 from nvflare.private.fed.resource_stats.message_traffic import retire_job_traffic
-from nvflare.private.fed.server.job_admission import JobAdmission, send_to_sites
+from nvflare.private.fed.server.job_admission import JobAdmission, read_exit_code, send_to_sites
 from nvflare.private.fed.server.job_archive import archive_meta, archive_workspace, remove_archive_sources
 from nvflare.private.fed.server.job_record import (
     ARCHIVE_RETRY_BUDGET,
@@ -759,7 +759,7 @@ class JobRunner(FLComponent):
         while True:
             try:
                 handle.wait()
-                code = handle.poll()
+                code = read_exit_code(job_id, handle)
                 break
             except Exception as e:
                 self.logger.error(f"job {job_id}: waiting for the server job failed: {secure_format_exception(e)}")
@@ -772,7 +772,7 @@ class JobRunner(FLComponent):
             self._remove_tensor_offload_leftovers(job_id)
         except Exception as e:
             self._log_failure(f"job {job_id}: cannot remove tensor offload leftovers", e)
-        self._dispatch(job_id, SJExited(None if code == JobReturnCode.UNKNOWN else code))
+        self._dispatch(job_id, SJExited(code))
 
     def _remove_tensor_offload_leftovers(self, job_id: str) -> None:
         # A killed or fail-fast job process skips its own tensor offload cleanup.

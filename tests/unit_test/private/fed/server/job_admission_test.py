@@ -19,6 +19,7 @@ Every test runs the admission pass on its own thread. What happens while a step 
 for the claim, and by the test that a step in flight holds back no stop request.
 """
 
+import decimal
 import logging
 import os
 import threading
@@ -666,6 +667,32 @@ def test_handle_that_cannot_be_read_after_the_launch_is_left_to_the_exit_watcher
     assert rig.view(job_id).sj_exit.code == JobReturnCode.EXCEPTION
     rig.run_close()
     assert rig.status(job_id) == RunStatus.FINISHED_EXECUTION_EXCEPTION.value
+
+
+@pytest.mark.parametrize(
+    "code", [object(), decimal.Decimal(1), "Failed", True], ids=["object", "decimal", "str", "bool"]
+)
+def test_exit_code_after_the_launch_that_is_no_integer_is_left_to_the_exit_watcher(rig, caplog, code):
+    # The handle of a custom launcher may return anything: only an integer tells that the process has ended.
+    rig.sj_exit_at_launch = code
+
+    job_id = rig.run_job()
+    started = (rig.told(START, job_id), rig.spawner.held("sj-watch-"))
+    rig.run_sj_threads()
+    rig.run_close()
+
+    assert rig.history(job_id) == [SUBMITTED, DISPATCHED, RUNNING, RunStatus.FINISHED_ABNORMAL.value]
+    assert rig.runner.jobs_blocking_shutdown() == []
+    assert rig.runner.unpublished_job_ids() == []
+    # The launch succeeded: the job was started and the exit watcher read the handle again.
+    assert started == (list(rig.sites), [f"sj-watch-{job_id}"])
+    assert rig.meta(job_id)[JobMetaKey.END_CAUSE.value]["reason"] == "server job process was lost"
+    assert rig.meta(job_id)[JobMetaKey.SJ_EXIT.value]["code"] is None
+    # Each of the two readers says what it could not read.
+    assert (
+        caplog.text.count(f"job {job_id}: the handle of the server job returned an exit code that is no integer") == 2
+    )
+    assert "stage 'publish'" not in caplog.text
 
 
 def test_completed_report_during_launch_commits_without_starting_clients(rig):
