@@ -23,7 +23,7 @@ from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import FLContextKey, ReservedTopic, ReturnCode, RunnerTask
 from nvflare.apis.fl_context import FLContextManager
-from nvflare.apis.shareable import Shareable, make_reply
+from nvflare.apis.shareable import ReservedHeaderKey, Shareable, make_reply
 from nvflare.apis.signal import Signal
 from nvflare.apis.utils.event import fire_event_to_components
 from nvflare.private.fed.app.simulator import simulator_worker
@@ -65,14 +65,16 @@ class _PreparedAppRunner:
         pass
 
 
-def _first_turn_with_end_run_during_sync(monkeypatch, task_name, sync_answered):
-    """Runs the first turn of a worker whose runner gets the server's end-run request while it syncs.
+def _first_turn(monkeypatch, task_name, sync_answered=True, during_sync=None, during_task_fetch=None):
+    """Runs the first turn of a worker; the server gives it no task.
+
+    ``during_sync(client_runner, fl_ctx)`` is called while the runner syncs with the server, and
+    ``during_task_fetch(client_runner)`` while it fetches a task.
 
     Returns the outcome the worker reports, the run events its components saw, and the engine.
     """
     engine = Mock()
     engine.get_cell.return_value = None
-    engine.get_task_assignment.return_value = None
 
     client_runner = ClientRunner.__new__(ClientRunner)
     FLComponent.__init__(client_runner)
@@ -95,10 +97,17 @@ def _first_turn_with_end_run_during_sync(monkeypatch, task_name, sync_answered):
     engine.fire_event.side_effect = lambda event, ctx: fire_event_to_components(event, [client_runner, recorder], ctx)
 
     def sync(**kwargs):
-        client_runner._handle_end_run(ReservedTopic.END_RUN, Shareable(), kwargs["fl_ctx"])
+        if during_sync:
+            during_sync(client_runner, kwargs["fl_ctx"])
         return {"server": make_reply(ReturnCode.OK)} if sync_answered else {}
 
+    def fetch_task(*_args):
+        if during_task_fetch:
+            during_task_fetch(client_runner)
+        return None
+
     engine.send_aux_request.side_effect = sync
+    engine.get_task_assignment.side_effect = fetch_task
     monkeypatch.setattr("nvflare.private.fed.client.client_runner.ReliableMessage.enable", MagicMock())
     monkeypatch.setattr(simulator_worker, "SimulatorClientAppRunner", lambda: _PreparedAppRunner(client_runner))
     client = SimpleNamespace(
@@ -117,9 +126,30 @@ def _first_turn_with_end_run_during_sync(monkeypatch, task_name, sync_answered):
     return (stop_run, end_run_client, fatal_error), recorder.run_events, engine
 
 
+def _server_ends_the_run(client_runner, fl_ctx):
+    client_runner._handle_end_run(ReservedTopic.END_RUN, Shareable(), fl_ctx)
+
+
+def _peer_task_for_a_job_that_the_site_rejected(client_runner):
+    """A task that another client job sends directly, after this site has rejected the job as unsafe."""
+    request = Shareable()
+    request.set_header(ReservedHeaderKey.TASK_NAME, "train")
+    request.set_header(ReservedHeaderKey.TASK_ID, "peer-task")
+    with client_runner.engine.new_context() as fl_ctx:
+        fl_ctx.set_job_is_unsafe()
+        reply = client_runner._handle_do_task(ReservedTopic.DO_TASK, request, fl_ctx)
+    assert reply.get_return_code() == ReturnCode.UNSAFE_JOB
+
+
+def _site_stops_its_run(client_runner):
+    client_runner.abort("stopped by the site")
+
+
 @pytest.mark.parametrize("task_name", [RunnerTask.END_RUN, RunnerTask.TASK_EXEC])
 def test_worker_fires_no_end_run_events_for_a_run_that_was_not_started(monkeypatch, task_name):
-    outcome, run_events, engine = _first_turn_with_end_run_during_sync(monkeypatch, task_name, sync_answered=False)
+    outcome, run_events, engine = _first_turn(
+        monkeypatch, task_name, sync_answered=False, during_sync=_server_ends_the_run
+    )
 
     # Components that never got START_RUN get no END_RUN, and a run that was not started fetches no task.
     assert run_events == []
@@ -130,7 +160,26 @@ def test_worker_fires_no_end_run_events_for_a_run_that_was_not_started(monkeypat
 
 @pytest.mark.parametrize("task_name", [RunnerTask.END_RUN, RunnerTask.TASK_EXEC])
 def test_worker_ends_a_started_run_that_was_stopped_during_the_sync(monkeypatch, task_name):
-    outcome, run_events, _ = _first_turn_with_end_run_during_sync(monkeypatch, task_name, sync_answered=True)
+    outcome, run_events, _ = _first_turn(monkeypatch, task_name, during_sync=_server_ends_the_run)
 
     assert run_events == list(_RUN_EVENTS)
+    assert outcome == (True, "site-1", False)
+
+
+def test_worker_reports_a_site_that_rejected_the_job_as_unsafe_as_failed(monkeypatch):
+    outcome, run_events, engine = _first_turn(
+        monkeypatch, RunnerTask.TASK_EXEC, during_task_fetch=_peer_task_for_a_job_that_the_site_rejected
+    )
+
+    # The run of the site ended in order, and the site still counts as a failed client of the simulation.
+    assert run_events == list(_RUN_EVENTS)
+    assert engine.get_task_assignment.call_count == 1
+    assert outcome == (True, "site-1", True)
+
+
+def test_worker_does_not_report_a_site_that_stopped_its_run_as_failed(monkeypatch):
+    outcome, run_events, engine = _first_turn(monkeypatch, RunnerTask.TASK_EXEC, during_task_fetch=_site_stops_its_run)
+
+    assert run_events == list(_RUN_EVENTS)
+    assert engine.get_task_assignment.call_count == 1
     assert outcome == (True, "site-1", False)

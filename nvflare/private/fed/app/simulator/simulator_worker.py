@@ -29,6 +29,7 @@ from nvflare.fuel.f3.mpm import MainProcessMonitor as mpm
 from nvflare.fuel.hci.server.authz import AuthorizationService
 from nvflare.fuel.sec.audit import AuditService
 from nvflare.fuel.utils.log_utils import dynamic_log_config
+from nvflare.private.defs import ClientEndReason
 from nvflare.private.fed.app.deployer.base_client_deployer import BaseClientDeployer
 from nvflare.private.fed.app.utils import check_parent_alive, init_security_content_service
 from nvflare.private.fed.client.client_engine import ClientEngine
@@ -42,6 +43,15 @@ from nvflare.security.security import EmptyAuthorizer
 
 CELL_CONNECT_CHECK_TIMEOUT = 10.0
 FETCH_TASK_RUN_RETRY = 3
+
+
+def _site_rejected_job(client_runner) -> bool:
+    """Whether the run of the site ended because the site rejects the job as unsafe.
+
+    Such a run ends without a system panic. A simulated site has no client parent that would get the cause
+    with the end report of the run, so the worker reports the site as failed.
+    """
+    return client_runner.end_cause.reason == ClientEndReason.UNSAFE_JOB
 
 
 class ClientTaskWorker(FLComponent):
@@ -132,7 +142,8 @@ class ClientTaskWorker(FLComponent):
                                 time.sleep(0.5)
 
                 # check after both the task and the END_RUN paths, START_RUN may have failed in either
-                fatal_error = fl_ctx.get_prop(FLContextKey.FATAL_SYSTEM_ERROR, False)
+                system_panic = fl_ctx.get_prop(FLContextKey.FATAL_SYSTEM_ERROR, False)
+                fatal_error = system_panic or _site_rejected_job(client_runner)
         except Exception as e:
             self.logger.error(f"do_one_task execute exception: {secure_format_exception(e)}")
             secure_log_traceback()
