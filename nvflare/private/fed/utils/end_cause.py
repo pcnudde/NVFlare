@@ -92,7 +92,10 @@ class ProcessEndCause:
 
     @property
     def late_error(self) -> str:
-        """``"<reason>: <detail>"`` of the first failure that came after the run completed, else empty."""
+        """The first failure that came after the run completed, else empty.
+
+        It reads ``"<reason>: <detail>"``, or ``"<reason>"`` when the failure has no detail.
+        """
         return self._late_error
 
     @property
@@ -122,7 +125,7 @@ class ProcessEndCause:
                     and self._cause.outcome == EndOutcome.COMPLETED
                     and not self._late_error
                 ):
-                    self._late_error = f"{reason}: {detail}"
+                    self._late_error = f"{reason}: {detail}" if detail else reason
                 return False
             self._cause = _Cause(outcome, reason, detail, time.time())
             self._event.set()

@@ -28,6 +28,7 @@ from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
 from tests.process_test_utils import OwnedProcesses, process_running
 from tests.server_job_process_test_utils import (
     ABORT_REASON,
+    BUILD_ERROR_TEXT,
     JOB_FQCN,
     JOB_ID,
     JOB_PROCESS_WATCHDOG,
@@ -145,6 +146,18 @@ def test_workflow_that_exits_the_interpreter_when_built_ends_the_process_nonzero
     assert parent_events(workspace, HELLO) == [], "the job is configured before the parent is asked for its sites"
     # The process went through its shutdown instead of leaving with the exit request of the workflow.
     assert PROCESS_SHUTDOWN_COMPLETE in job_process_output(workspace), process_output(workspace)
+
+
+def test_job_that_cannot_be_configured_is_reported_as_a_boot_failure(tmp_path, processes):
+    workspace = build_server_workspace(tmp_path, ScriptedController.FAIL_WHEN_BUILT)
+
+    exit_event = _run_to_exit(processes, workspace)
+
+    # The failure comes right after the job process made its cell: the report is its first request to the parent.
+    assert parent_events(workspace, HELLO) == [], "the job is configured before the parent is asked for its sites"
+    _assert_one_report(workspace, EndOutcome.EXECUTION_EXCEPTION, EndReason.BOOT_FAILED, BUILD_ERROR_TEXT)
+    assert not controller_started(workspace)
+    assert exit_event["code"] == ProcessExitCode.CONFIG_ERROR, process_output(workspace)
 
 
 def test_parent_killed_during_a_blocked_end_sequence_bounds_the_process(tmp_path, processes):

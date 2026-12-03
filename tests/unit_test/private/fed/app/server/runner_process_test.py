@@ -71,14 +71,14 @@ class _JobProcess:
         self.server.stop_run.side_effect = lambda outcome, reason, detail="": self.end_cause.set(
             outcome, reason, detail or ""
         )
-        self.server.engine = MagicMock(spec=ServerEngine, engine_info=MagicMock(name="engine_info"))
+        self.server.engine = MagicMock(spec=ServerEngine)
         self.server.create_job_cell.return_value = self.parent
         self.job_config = MagicMock(name="job_config")
 
-        config = MagicMock(name="starter_config")
-        config.deployer.create_fl_server.return_value = ({}, self.server)
+        self.starter_config = MagicMock(name="starter_config")
+        self.starter_config.deployer.create_fl_server.return_value = ({}, self.server)
         monkeypatch.setattr(runner_process, "parse_vars", lambda _: {"secure_train": False})
-        monkeypatch.setattr(runner_process, "FLServerStarterConfiger", lambda **_: config)
+        monkeypatch.setattr(runner_process, "FLServerStarterConfiger", lambda **_: self.starter_config)
         monkeypatch.setattr(runner_process.os, "chdir", lambda _: None)
         local_threading = SimpleNamespace(**vars(runner_process.threading))
         local_threading.Thread = MagicMock(name="parent_monitor")
@@ -174,6 +174,20 @@ def test_hello_stop_skips_start_run(process):
     assert exit_code == 0
 
 
+def test_hello_answer_without_participants_is_a_reported_boot_failure(process):
+    process.parent_answers({ServerCommandKey.JOB_ID: JOB_ID, ServerCommandKey.CLIENTS: None})
+
+    with pytest.raises(RuntimeError, match="without participants"):
+        process.run()
+
+    process.server.start_run.assert_not_called()
+    outcome, reason, detail = process.cause()
+    assert (outcome, reason) == (EndOutcome.EXECUTION_EXCEPTION, EndReason.BOOT_FAILED)
+    ((_, report),) = process.reports()
+    assert (report["outcome"], report["reason"], report["detail"]) == (outcome, reason, detail)
+    assert process.steps == [HELLO, REPORT, RUNTIME_SHUTDOWN]
+
+
 def test_fatal_run_exits_nonzero(process):
     process.parent_answers(PARTICIPANTS)
     process.run_ends_with(PANIC)
@@ -190,7 +204,6 @@ def test_fatal_run_exits_nonzero(process):
                 "reason": reason,
                 "detail": detail,
                 "time": process.end_cause.time,
-                "execution_error": True,
             },
         )
     ]
@@ -204,11 +217,12 @@ def test_completed_run_is_reported_and_exits_zero(process):
 
     ((job_id, report),) = process.reports()
     assert job_id == JOB_ID
-    assert (report["outcome"], report["reason"], report["execution_error"]) == (
-        EndOutcome.COMPLETED,
-        EndReason.WORKFLOWS_DONE,
-        False,
-    )
+    assert report == {
+        "outcome": EndOutcome.COMPLETED,
+        "reason": EndReason.WORKFLOWS_DONE,
+        "detail": "",
+        "time": process.end_cause.time,
+    }
 
 
 def test_late_error_exits_nonzero(process):
@@ -220,7 +234,7 @@ def test_late_error_exits_nonzero(process):
     assert exit_code == ProcessExitCode.EXCEPTION, "an error after the run completed must leave a trace"
     assert process.cause() == COMPLETED
     ((_, report),) = process.reports()
-    assert (report["outcome"], report["execution_error"]) == (EndOutcome.COMPLETED, False)
+    assert (report["outcome"], report["reason"]) == (EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
 
 
 def test_report_sent_before_runtime_shutdown(process):
@@ -281,9 +295,8 @@ def process_monitor(monkeypatch):
     return mpm
 
 
-@pytest.mark.parametrize("stop", [SystemExit(0), KeyboardInterrupt()], ids=lambda stop: type(stop).__name__)
-def test_main_thread_stopped_without_an_error_ends_the_process_as_failed(stop, process, process_monitor, tmp_path):
-    process.job_config.return_value.configure.side_effect = stop
+def _run_under_monitor(process, process_monitor, tmp_path):
+    """Runs the main function as the process does; returns the exit code of the process."""
 
     def process_cleanup():
         process.steps.append(PROCESS_CLEANUP)
@@ -291,11 +304,53 @@ def test_main_thread_stopped_without_an_error_ends_the_process_as_failed(stop, p
     process_monitor.add_cleanup_cb(process_cleanup)
 
     try:
-        exit_code = process_monitor.run(
+        return process_monitor.run(
             main_func=runner_process.main, run_dir=str(tmp_path), shutdown_grace_time=0, args=process.args
         )
     except BaseException as error:
         pytest.fail(f"{type(error).__name__} left the process monitor: the process would exit with its code")
+
+
+EXIT_REQUESTS = pytest.mark.parametrize(
+    "stop", [SystemExit(0), KeyboardInterrupt()], ids=lambda stop: type(stop).__name__
+)
+
+
+@EXIT_REQUESTS
+@pytest.mark.parametrize("stopped_in", ["job_decomposers", "starter_config", "site_decomposers"])
+def test_main_thread_stopped_before_the_server_exists_ends_the_process_as_failed(
+    stopped_in, stop, process, process_monitor, tmp_path
+):
+    if stopped_in == "job_decomposers":
+        runner_process.fobs_initialize.side_effect = stop
+    elif stopped_in == "starter_config":
+        process.starter_config.configure.side_effect = stop
+    else:
+        runner_process.register_ext_decomposers.side_effect = stop
+
+    exit_code = _run_under_monitor(process, process_monitor, tmp_path)
+
+    assert exit_code == ProcessExitCode.EXCEPTION, "exit code 0 would tell the parent nothing of the failure"
+    process.starter_config.deployer.create_fl_server.assert_not_called()
+    assert process.steps == [PROCESS_CLEANUP], "the process must end through its shutdown"
+    assert process_monitor.is_stopping()
+
+
+def test_exit_of_the_startup_content_check_keeps_its_exit_code(process):
+    runner_process.security_init_for_job.side_effect = SystemExit(1)
+
+    with pytest.raises(SystemExit) as exit_request:
+        process.run()
+
+    assert exit_request.value.code == 1
+    process.starter_config.configure.assert_not_called()
+
+
+@EXIT_REQUESTS
+def test_main_thread_stopped_without_an_error_ends_the_process_as_failed(stop, process, process_monitor, tmp_path):
+    process.job_config.return_value.configure.side_effect = stop
+
+    exit_code = _run_under_monitor(process, process_monitor, tmp_path)
 
     assert exit_code == ProcessExitCode.EXCEPTION, "the exit code must agree with the recorded failure"
     outcome, reason, detail = process.cause()

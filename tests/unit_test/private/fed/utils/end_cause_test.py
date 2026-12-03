@@ -171,6 +171,16 @@ def test_failure_after_completed_is_kept_as_late_error(clock):
     assert notified == [EndOutcome.COMPLETED]
 
 
+def test_late_error_without_detail_is_the_reason_alone():
+    cause = ProcessEndCause()
+    cause.set(EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
+
+    cause.set(EndOutcome.EXECUTION_EXCEPTION, EndReason.RUNNER_FAILED)
+
+    assert cause.late_error == "runner_failed"
+    assert cause.failed
+
+
 @pytest.mark.parametrize(
     "first, later",
     [

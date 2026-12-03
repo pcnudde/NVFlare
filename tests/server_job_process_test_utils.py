@@ -52,6 +52,7 @@ JOB_FQCN = FQCN.join([FQCN.ROOT_SERVER, JOB_ID])
 ABORT_REASON = "abort requested by the test"
 HELLO_STOP_DETAIL = "stopped by the test before the run"
 PANIC_TEXT = "scripted workflow failure"
+BUILD_ERROR_TEXT = "scripted workflow cannot be built"
 
 # How often the job process asks its parent whether it still owns the job (``check_engine_frequency``).
 PROBE_PERIOD = 0.5
@@ -69,17 +70,20 @@ class ScriptedController(Controller):
     """A workflow that returns at once, waits for the abort of the run, or fails the run.
 
     It can also keep the end of the run from completing, which leaves the run thread of the job process blocked,
-    or exit the interpreter with code 0 when the job process builds it.
+    and fail or exit the interpreter with code 0 when the job process builds it.
     """
 
     RETURN = "return"
     WAIT_FOR_ABORT = "wait_for_abort"
     PANIC = "panic"
     EXIT_WHEN_BUILT = "exit_when_built"
+    FAIL_WHEN_BUILT = "fail_when_built"
 
     def __init__(self, mode: str, marker_dir: str, block_end_run: bool = False):
         if mode == self.EXIT_WHEN_BUILT:
             sys.exit(0)
+        if mode == self.FAIL_WHEN_BUILT:
+            raise ValueError(BUILD_ERROR_TEXT)
         super().__init__()
         self._mode = mode
         self._marker_dir = Path(marker_dir)

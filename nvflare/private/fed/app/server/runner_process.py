@@ -56,6 +56,14 @@ PARENT_MONITOR_JOIN_TIMEOUT = 2.0
 THREAD_GRACE_TIME = 2.0
 
 
+def _stopped_by(exit_request: BaseException) -> RuntimeError:
+    """Returns the failure that stands for a request to leave the interpreter.
+
+    The process then ends through its normal exit path, with the exit code of a failure, as for any other error.
+    """
+    return RuntimeError(f"server job stopped by {type(exit_request).__name__}")
+
+
 def main(args):
     launch_generation = launch_generation_from_options(args.set)
     kv_list = parse_vars(args.set)
@@ -88,17 +96,21 @@ def main(args):
         pass
     set_stats_pool_config_for_job(workspace, args.job_id)
 
+    os.chdir(args.workspace)
+    try:
+        fobs_initialize(workspace=workspace, job_id=args.job_id)
+    except (SystemExit, KeyboardInterrupt) as e:
+        raise _stopped_by(e) from e
+
+    # initialize security processing and ensure that content in the startup has not been tampered with.
+    # The check ends the process itself, with its own exit code, when the content is not secure.
+    security_init_for_job(secure_train, workspace, SiteType.SERVER, args.job_id)
+
     server = None
     logger = None
     parent_monitor = None
     message_traffic_incomplete = False
     try:
-        os.chdir(args.workspace)
-        fobs_initialize(workspace=workspace, job_id=args.job_id)
-
-        # initialize security processing and ensure that content in the startup has not been tampered with.
-        security_init_for_job(secure_train, workspace, SiteType.SERVER, args.job_id)
-
         conf = FLServerStarterConfiger(
             workspace=workspace,
             args=args,
@@ -160,8 +172,7 @@ def main(args):
                 server.stop_run(EndOutcome.EXECUTION_EXCEPTION, reason, detail)
             if isinstance(e, Exception):
                 raise
-            # The process ends through its normal exit path, as for any other failure.
-            raise RuntimeError(f"server job stopped by {type(e).__name__}") from e
+            raise _stopped_by(e) from e
         finally:
             command_agent = getattr(server, "command_agent", None)
             cell = getattr(server, "cell", None)
@@ -217,6 +228,8 @@ def main(args):
         logger.exception(f"ConfigError: {secure_format_exception(e)}")
         secure_log_traceback(logger)
         raise e
+    except (SystemExit, KeyboardInterrupt) as e:
+        raise _stopped_by(e) from e
 
     # A failure of the run, or one after the run completed, also shows in the exit code: it is all that the parent
     # has when no report reached it.

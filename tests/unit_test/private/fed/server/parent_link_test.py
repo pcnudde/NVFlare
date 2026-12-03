@@ -94,6 +94,10 @@ class _Parent:
     set = connect  # lets a ThreadGroup end a connection wait that a failed test left behind
 
 
+# No scripted wait takes real time, so a loop that does not end is failed by the number of its waits.
+MAX_WAITS = 50
+
+
 class _EndCause(ProcessEndCause):
     """The end cause of the process; a wait for it is noted and handed to the test instead of being spent."""
 
@@ -103,6 +107,7 @@ class _EndCause(ProcessEndCause):
         self.on_wait = None
 
     def wait(self, timeout=None):
+        assert len(self.waits) < MAX_WAITS, "the wait for the end cause is repeated without end"
         self.waits.append(timeout)
         if self.on_wait is not None:
             self.on_wait(timeout)
@@ -110,12 +115,7 @@ class _EndCause(ProcessEndCause):
 
 
 class _OwnerGone(threading.Event):
-    """The loss of the owner of the process; a wait for it is noted and handed to the test instead of being spent.
-
-    No wait takes real time, so a loop that does not end is failed by the number of its waits.
-    """
-
-    MAX_WAITS = 50
+    """The loss of the owner of the process; a wait for it is noted and handed to the test instead of being spent."""
 
     def __init__(self):
         super().__init__()
@@ -123,7 +123,7 @@ class _OwnerGone(threading.Event):
         self.on_wait = None
 
     def wait(self, timeout=None):
-        assert len(self.waits) < self.MAX_WAITS, "the wait for the loss of the owner is repeated without end"
+        assert len(self.waits) < MAX_WAITS, "the wait for the loss of the owner is repeated without end"
         self.waits.append(timeout)
         if self.on_wait is not None:
             self.on_wait(timeout)
@@ -406,23 +406,38 @@ def test_hello_ends_when_cause_is_set_during_connection_wait(process):
     assert process.end_cause.reason == EndReason.PARENT_LOST
 
 
-def test_hello_asks_again_until_the_parent_answers_with_participants(process):
+def test_hello_asks_again_until_the_parent_answers(process):
     parent = process.parent
-    not_registered_yet = {ServerCommandKey.JOB_ID: JOB_ID, ServerCommandKey.CLIENTS: None}
     parent.script = [
         _unanswered(ReturnCode.TIMEOUT),
         _unanswered(ReturnCode.SERVICE_UNAVAILABLE),
         RuntimeError("the cell is closed"),
-        make_reply(ReturnCode.OK, "", not_registered_yet),
-        make_reply(ReturnCode.OK, "", None),
         make_reply(ReturnCode.OK, "", PARTICIPANTS),
     ]
 
     assert process.link.hello() == PARTICIPANTS
 
-    assert len(parent.requests) == 6
-    assert process.end_cause.waits == pytest.approx([0.1, 0.2, 0.4, 0.8, 1.0])
+    assert len(parent.requests) == 4
+    assert process.end_cause.waits == pytest.approx([0.1, 0.2, 0.4])
     assert process.stops == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [None, {ServerCommandKey.JOB_ID: JOB_ID, ServerCommandKey.CLIENTS: None}, {ServerCommandKey.JOB_ID: JOB_ID}],
+    ids=["no_payload", "participants_none", "participants_missing"],
+)
+def test_hello_answer_without_stop_and_without_participants_is_a_failure(answer, process):
+    process.parent.answer(answer)
+
+    # Returning None would mean "there is an end cause, no run": the process would end without one.
+    with pytest.raises(RuntimeError, match=f"answered the hello of job {JOB_ID} without participants"):
+        process.link.hello()
+
+    assert len(process.parent.requests) == 1, "an answer of the parent must not be asked for again"
+    assert process.end_cause.waits == []
+    assert process.stops == []
+    assert not process.end_cause.is_set()
 
 
 def test_hello_that_the_parent_lost_is_asked_again_soon(process, monkeypatch):
@@ -541,7 +556,6 @@ def test_report_is_retried_until_acknowledged(process, monkeypatch):
         "reason": EndReason.FATAL_SYSTEM_ERROR,
         "detail": "fatal system error reported by site-1",
         "time": process.end_cause.time,
-        "execution_error": True,
     }
 
     assert link.contact(PROBE_PERIOD) == pytest.approx(ParentLink.REPORT_RETRY_INTERVAL)
@@ -566,14 +580,14 @@ def test_report_is_retried_until_acknowledged(process, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "outcome, reason, failed",
+    "outcome, reason",
     [
-        (EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE, False),
-        (EndOutcome.EXECUTION_EXCEPTION, EndReason.SITE_POLICY_VIOLATED, True),
-        (EndOutcome.EXECUTION_EXCEPTION, EndReason.RUNNER_FAILED, True),
+        (EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE),
+        (EndOutcome.EXECUTION_EXCEPTION, EndReason.SITE_POLICY_VIOLATED),
+        (EndOutcome.EXECUTION_EXCEPTION, EndReason.RUNNER_FAILED),
     ],
 )
-def test_every_cause_that_the_parent_cannot_know_is_reported(outcome, reason, failed, process):
+def test_every_cause_that_the_parent_cannot_know_is_reported(outcome, reason, process):
     process.end_cause.set(outcome, reason, "")
 
     assert process.link.report_owed()
@@ -581,8 +595,12 @@ def test_every_cause_that_the_parent_cannot_know_is_reported(outcome, reason, fa
 
     (request,) = process.parent.requests
     assert request["topic"] == REPORT
-    payload = request["request"].payload
-    assert (payload["outcome"], payload["reason"], payload["execution_error"]) == (outcome, reason, failed)
+    assert request["request"].payload == {
+        "outcome": outcome,
+        "reason": reason,
+        "detail": "",
+        "time": process.end_cause.time,
+    }
     assert not process.link.report_owed()
 
 
@@ -639,8 +657,9 @@ def test_unacknowledged_report_is_given_up_after_the_budget(process, monkeypatch
     assert link.report_owed()
     assert process.asked()[1:] == [REPORT] * 5
     assert process.owner_gone.waits == pytest.approx([ParentLink.REPORT_RETRY_INTERVAL] * 4)
-    last_attempt_started = clock.monotonic() - start - ParentLink.REPORT_TIMEOUT
-    assert last_attempt_started < ParentLink.REPORT_BUDGET, "no attempt may start after the budget"
+    timeouts = [request["timeout"] for request in parent.requests[1:]]
+    assert timeouts == pytest.approx([ParentLink.REPORT_TIMEOUT] * 4 + [2.0]), "the last attempt gets what is left"
+    assert clock.monotonic() - start == pytest.approx(ParentLink.REPORT_BUDGET), "the budget bounds the attempts too"
 
 
 def test_wait_for_the_next_report_attempt_ends_with_the_budget(process, monkeypatch):
@@ -691,6 +710,83 @@ def test_report_gets_one_attempt_when_the_parent_never_answered(process):
 
     assert process.asked() == [REPORT]
     assert process.owner_gone.waits == []
+
+
+BOOT_FAILURE = (EndOutcome.EXECUTION_EXCEPTION, EndReason.BOOT_FAILED, "ConfigError: no workflow is defined")
+
+
+def test_report_of_a_boot_failure_waits_for_the_parent_connection(process):
+    parent = process.parent
+    parent.connected = False
+    process.end_cause.set(*BOOT_FAILURE)
+    reported = []
+
+    with ThreadGroup(parent) as threads:
+        report = threads.start(lambda: reported.append(process.link.report_until_done()))
+        assert parent.connection_checked.wait(WAIT_TIMEOUT), "the report did not look for the parent connection"
+        parent.connect()
+        report.join(WAIT_TIMEOUT)
+        assert not report.is_alive(), "the report did not go on when the parent connection was made"
+
+    assert reported == [True]
+    assert process.asked() == [REPORT]
+    assert parent.connected_at_request == [True], "a report that is sent before the connection exists is lost"
+    payload = parent.requests[0]["request"].payload
+    assert (payload["outcome"], payload["reason"], payload["detail"]) == BOOT_FAILURE
+    assert not process.owner_gone.is_set(), "the connection must not be taken for the loss of the parent"
+    assert process.stops == []
+
+
+def test_wait_for_the_parent_connection_before_a_report_ends_on_parent_loss(process, monkeypatch):
+    # The wait must be ended by the loss of the parent, not by its own bound.
+    monkeypatch.setattr(ParentLink, "REPORT_TIMEOUT", 10 * WAIT_TIMEOUT)
+    parent = process.parent
+    parent.connected = False
+    process.end_cause.set(*BOOT_FAILURE)
+    reported = []
+
+    with ThreadGroup(parent) as threads:
+        report = threads.start(lambda: reported.append(process.link.report_until_done()))
+        assert parent.connection_checked.wait(WAIT_TIMEOUT), "the report did not look for the parent connection"
+        process.link.parent_lost()
+        report.join(WAIT_TIMEOUT)
+        assert not report.is_alive(), "the loss of the parent did not end the wait for its connection"
+
+    assert reported == [True], "a report is no longer owed to a parent that is gone"
+    assert parent.requests == []
+    assert process.cause() == BOOT_FAILURE
+
+
+def test_report_without_parent_connection_gets_one_attempt_within_the_budget(process, monkeypatch):
+    waits = []
+
+    def never_connected(cell, target_fqcn, timeout, wake):
+        waits.append((cell, target_fqcn, timeout))
+        return False
+
+    monkeypatch.setattr(parent_link, "wait_for_cell_connection", never_connected)
+    process.parent.reply = _unanswered()
+    process.end_cause.set(*BOOT_FAILURE)
+
+    assert not process.link.report_until_done()
+
+    assert waits == [(process.parent, FQCN.ROOT_SERVER, ParentLink.REPORT_TIMEOUT)]
+    assert process.asked() == [REPORT]
+
+    assert not process.link.report_until_done(budget=1.5)
+
+    assert waits[1:] == [(process.parent, FQCN.ROOT_SERVER, 1.5)], "the wait for the connection is part of the budget"
+    assert process.owner_gone.waits == []
+
+
+def test_report_to_a_parent_that_answered_before_does_not_wait_for_the_connection(process, monkeypatch):
+    monkeypatch.setattr(parent_link, "wait_for_cell_connection", lambda *_: pytest.fail("waited for the connection"))
+    process.parent_has_answered_before()
+    process.end_cause.set(*FAILED_RUN)
+
+    assert process.link.report_until_done()
+
+    assert process.asked() == [PROBE, REPORT]
 
 
 @pytest.mark.parametrize("request_kind", ["hello", "probe", "report"])

@@ -77,6 +77,9 @@ class ParentLink:
 
         # Set once: the parent process is gone, or it answered that it does not own this job process.
         self.owner_gone = threading.Event()
+        # Ends the wait for the connection to the parent that precedes a report: set when the connection is
+        # made, and when the parent process is gone.
+        self._connection_wake = threading.Event()
 
         # Set by the owner of the job roster: the version of the roster that this process holds, sent with every
         # probe, and the receiver of a roster that the parent sends back. The receiver must not block.
@@ -97,7 +100,8 @@ class ParentLink:
             cause, from a stop in the answer or from anywhere else: there must be no run
 
         Raises:
-            RuntimeError: the parent rejected this job process, or it did not answer within the budget
+            RuntimeError: the parent rejected this job process, it answered with neither a stop nor the
+                participants, or it did not answer within the budget
         """
         deadline = time.monotonic() + self.HELLO_BUDGET
         wake = threading.Event()
@@ -127,10 +131,10 @@ class ParentLink:
                 payload = reply.payload
                 if self._apply_directive(payload):
                     return None
-                # A parent that has not registered the launch of this job process yet answers without participants.
-                if isinstance(payload, dict) and payload.get(ServerCommandKey.CLIENTS) is not None:
-                    self._logger.info(f"the parent answered the hello of job {self._job_id} at attempt {attempts}")
-                    return payload
+                if not isinstance(payload, dict) or payload.get(ServerCommandKey.CLIENTS) is None:
+                    raise RuntimeError(f"the parent answered the hello of job {self._job_id} without participants")
+                self._logger.info(f"the parent answered the hello of job {self._job_id} at attempt {attempts}")
+                return payload
 
             remaining = deadline - time.monotonic()
             if remaining > 0:
@@ -192,19 +196,19 @@ class ParentLink:
             and not self.owner_gone.is_set()
         )
 
-    def report_once(self) -> None:
+    def report_once(self, timeout: float = REPORT_TIMEOUT) -> None:
         """Sends the terminal report, unless none is owed or the last unanswered attempt is too recent.
 
         An answer acknowledges the report, and a stop in it is applied: the run may still be in its end sequence.
+
+        Args:
+            timeout: seconds that the parent gets to answer
         """
         if not self.report_owed() or time.monotonic() < self._next_report_attempt:
             return
 
         cause = self._end_cause
-        report = cause.to_dict()
-        # The parent also reads the outcome as this flag.
-        report["execution_error"] = cause.outcome == EndOutcome.EXECUTION_EXCEPTION
-        reply = self._request(ServerCommandNames.UPDATE_RUN_STATUS, self.REPORT_TIMEOUT, payload=report)
+        reply = self._request(ServerCommandNames.UPDATE_RUN_STATUS, timeout, payload=cause.to_dict())
         if not self._answered(reply):
             self._next_report_attempt = time.monotonic() + self.REPORT_RETRY_INTERVAL
             return
@@ -216,21 +220,29 @@ class ParentLink:
     def report_until_done(self, budget: float = REPORT_BUDGET) -> bool:
         """Repeats the terminal report until the parent acknowledges it or the budget is spent.
 
-        It is called before the process stops its cell. The wait between two attempts ends at once when the
-        parent is lost. A parent that has never answered a request of this process gets one attempt.
+        It is called before the process stops its cell. Every wait ends at once when the parent is lost. A
+        parent that has never answered a request of this process gets one attempt, once the cell is connected
+        to it: a process that fails while it boots reports before it has said hello.
 
         Args:
-            budget: seconds after which no further attempt is made
+            budget: seconds that all waits and attempts get together
 
         Returns: whether no report is owed any more
         """
         deadline = time.monotonic() + budget
-        while self.report_owed():
-            self.report_once()
+        if self.report_owed() and not self._parent_answered:
+            wait_for_cell_connection(
+                self._cell, FQCN.ROOT_SERVER, min(self.REPORT_TIMEOUT, budget), self._connection_wake
+            )
+
+        remaining = deadline - time.monotonic()
+        while self.report_owed() and remaining > 0:
+            self.report_once(min(self.REPORT_TIMEOUT, remaining))
             remaining = deadline - time.monotonic()
             if not self.report_owed() or remaining <= 0 or not self._parent_answered:
                 break
             self.owner_gone.wait(min(max(0.0, self._next_report_attempt - time.monotonic()), remaining))
+            remaining = deadline - time.monotonic()
 
         owed = self.report_owed()
         if owed:
@@ -240,6 +252,7 @@ class ParentLink:
     def parent_lost(self) -> None:
         """Stops the run because the parent process is gone."""
         self.owner_gone.set()
+        self._connection_wake.set()
         self._stop_run(EndOutcome.ABORTED, EndReason.PARENT_LOST, "parent process is gone")
 
     def _apply_directive(self, payload) -> Optional[str]:
