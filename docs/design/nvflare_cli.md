@@ -238,7 +238,7 @@ Only commands that serve common end-user or admin tasks are exposed. Diagnostic,
 | `shutdown` | Admin | Yes -> `nvflare system shutdown` |
 | `restart` | Admin | Yes -> `nvflare system restart` |
 | `remove_client` | Admin | No — legacy hidden interactive-console token cleanup only; client may register again |
-| `disable_client` | Admin | Yes -> `nvflare system disable-client`; persists a server-side disabled flag and rejects reconnect/heartbeat |
+| `disable_client` | Admin | Yes -> `nvflare system disable-client`; persists a server-side disabled flag, rejects reconnect/heartbeat, removes the client from running jobs and stops its client jobs |
 | `enable_client` | Admin | Yes -> `nvflare system enable-client`; clears the server-side disabled flag |
 | `sys_info` | Both | Yes -> `nvflare system version` |
 | `report_env` | — | No — workspace paths; internal/debug |
@@ -655,7 +655,6 @@ These do not appear in help and should not be exposed in the CLI.
 | Command | Module | Purpose | CLI? |
 | --- | --- | --- | --- |
 | `admin_check_status` | `training_cmds.py` | Internal admin-level status | No |
-| `dead` | `sys_cmd.py` | Internal recovery logic | No |
 | `_cert_login` | `login.py` | Certificate-based login handshake | No |
 | `_logout` | `login.py` | Session logout | No |
 | `list_sessions` | `sess.py` | List active admin sessions | No |
@@ -1332,6 +1331,14 @@ By default, both paths wait for the selected server and client services to stop 
 with `--no-wait`, either path returns after requesting shutdown with
 `status: shutdown_initiated`.
 
+The coordinated shutdown aborts the jobs that the server is starting or running before it asks
+the server to shut down. The server refuses the shutdown while it has an unfinished job that was
+not aborted, for example one that it took from the queue after the jobs were listed; the jobs are
+then listed again and the new ones aborted, up to three times. When the server still refuses,
+`nvflare poc stop` returns `JOBS_RUNNING` with exit code 1 and the job ids in the message, and
+the POC workspace is kept. `nvflare poc prepare --force` and `nvflare poc clean --force` stop a
+running POC system in the same way and report the same error.
+
 #### `nvflare poc clean`
 
 | Argument | Type | Required | Default | Description |
@@ -1721,6 +1728,14 @@ nvflare job logs      <job_id> [--study name] [--site server|<name>|all] [--tail
 nvflare job log-config <job_id> [--study name] [--site server|<name>|all] <level>
 ```
 
+`nvflare job abort <job_id> --format json` returns `job_id`, `result`, `status` (the stored
+job status when the server replied) and `verdict` (the status that the job has or will get).
+`result` is `aborted` for a job that had not been started, `abort_requested` for a job that
+is being deployed, started or run, and `job_finishing` for a job that is already ending and
+keeps its outcome. A job that had already finished gives `JOB_NOT_RUNNING` with exit code 1.
+`nvflare job log-config` gives `JOB_NOT_RUNNING` with exit code 1 for a job that has finished
+or whose server job process no longer runs.
+
 #### `nvflare job download` JSON contract
 
 `nvflare job download <job_id> [--study name] [--force] --format json` keeps the
@@ -1789,6 +1804,10 @@ Site enrollment is role-sensitive:
 - `project_admin` uses `--site-org <org>:<site>[,<site>...]`.
 - `org_admin` uses `--sites <site> [<site> ...]`.
 - `--sites` accepts either space-delimited or comma-delimited input.
+
+`nvflare study remove` is rejected with `STUDY_HAS_JOBS` (exit code 1) while a stored job
+belongs to the study, and with `STUDY_JOBS_UNREADABLE` (exit code 1) while a stored job cannot
+be read, because it is then not known whether the study has jobs.
 
 `nvflare study list --format json` is the production submit preflight for the current
 phase. The server returns the authenticated identity plus visible studies and per-study
@@ -1887,7 +1906,15 @@ the current active token entry so the client may register again. It does not sto
 client process, revoke credentials, or prevent reconnect.
 `disable-client` is the durable operational control: it persists a disabled flag, removes
 any active registry entry, and rejects subsequent registration or heartbeat from the same
-client name until `enable-client` clears the flag. This is not certificate revocation.
+client name until `enable-client` clears the flag. It also removes the client from the jobs
+that are running: each of these jobs loses the client without a grace period and goes on or
+ends according to its `min_clients` and `mandatory_clients`, and the client is told to stop
+its client jobs with the reply to its next heartbeat. `enable-client` does not bring the
+client back into these jobs. This is not certificate revocation.
+
+The server refuses `shutdown` and `restart`, whatever the target, while it has unfinished jobs
+that were not aborted. The CLI then returns `JOBS_RUNNING` with exit code 1 and the job ids in
+the message.
 
 Disabled client state is stored in the server workspace as `disabled_clients.json`.
 In-memory updates and persistence writes must be made under the client manager lock.
@@ -1999,7 +2026,7 @@ Already exposed:
 - `shutdown(target_type, client_names=None)` — `target_type` in `server|client|all`; closes session when server/all
 - `restart(target_type, client_names=None)` — `target_type` in `server|client|all`
 - `remove_client(client_name)` — legacy helper that releases a connected client's active token
-- `disable_client(client_name)` — disables a client from reconnecting until enabled
+- `disable_client(client_name)` — disables a client from reconnecting until enabled, removes it from running jobs and stops its client jobs
 - `enable_client(client_name)` — enables a disabled client to reconnect
 - `check_status`
 - `report_resources`

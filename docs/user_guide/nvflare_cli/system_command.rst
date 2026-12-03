@@ -22,7 +22,7 @@ Command Usage
      resources      show server and client resource usage
      shutdown       shut down server, clients, or all
      restart        restart server, clients, or all
-     disable-client disable a client from reconnecting
+     disable-client disable a client from reconnecting, remove it from running jobs and stop its client jobs
      enable-client  enable a disabled client to reconnect
      version        show NVFlare version on each remote site
      log-config     change logging level on server or client sites
@@ -73,7 +73,7 @@ Shut down specific clients:
 
    nvflare system shutdown client site-1 site-2 --force
 
-Disable a client from reconnecting:
+Disable a client from reconnecting and remove it from running jobs:
 
 .. code-block:: shell
 
@@ -213,6 +213,14 @@ request is sent.
 If the wait exceeds ``--timeout``, the command returns ``TIMEOUT`` with exit
 code ``3`` instead of reporting a connection failure.
 
+The server refuses a shutdown or restart, whatever the target, while it has
+unfinished jobs that were not aborted: jobs that it is deploying, starting or
+running, and jobs whose final status is not stored yet. The command then
+returns ``JOBS_RUNNING`` with exit code ``1`` and the job IDs in the message,
+and nothing is shut down or restarted. Wait for the jobs to finish or abort them
+with ``nvflare job abort <job_id>``, then try again. A job that was aborted does
+not block the command, also while it is still ending.
+
 ****************
 Client Access Control
 ****************
@@ -224,8 +232,15 @@ This does not revoke the client's certificate or delete its startup kit. JSON
 output includes ``already_disabled`` so callers can distinguish a state change
 from an idempotent no-op.
 
+Disabling a client also removes it from the jobs that are running. Each of
+these jobs loses the client within a few seconds, without the grace period that
+a client gets when the server only suspects that it is lost, and goes on or
+ends according to its ``min_clients`` and ``mandatory_clients``. The client is
+told to stop its client jobs when it next sends a heartbeat.
+
 Use ``enable-client`` to remove the disabled flag. The client can rejoin on its
-next registration or heartbeat.
+next registration or heartbeat. Enabling the client does not bring it back into
+the jobs that were running when it was disabled.
 
 The disabled-client policy is stored on the server in
 ``<server_workspace>/disabled_clients.json`` and is loaded at server startup.

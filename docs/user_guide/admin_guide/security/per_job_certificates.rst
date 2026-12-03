@@ -69,7 +69,13 @@ Each running job has its credential at::
    <workspace>/<job id>/job_cert/job.key    private key, mode 0600
 
 Both files are deleted when the job process exits. The job workspace archived
-on the server (``download_job``) never contains them.
+on the server (``download_job``) never contains them. A job that was running
+when the server stopped gets its final status when the server starts again. If
+the exit of the server job process had been recorded, the server then finishes
+the archive of the job workspace, or removes the credential from the run folder
+that is left. Otherwise the run folder is kept as it is, and the credential in
+it stays until it expires: a server job process that still runs needs it to
+reach the server, which tells it to stop.
 
 Enabling and disabling
 ======================
@@ -234,7 +240,9 @@ Troubleshooting
 ===============
 
 Failures are recorded in the job's ``job_deploy_detail`` (shown by
-``list_jobs`` and in the job metadata) and in the server or client log.
+``list_jobs`` and in the job metadata) and in the server or client log. Why a
+job could not run without the sites that failed is in the ``end_cause`` of the
+job metadata.
 
 .. list-table::
    :header-rows: 1

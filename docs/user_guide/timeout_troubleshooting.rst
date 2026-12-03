@@ -292,14 +292,9 @@ Via Configuration Files
      "submit_task_result_timeout": 300.0
    }
 
-Set the server-parent (SP) safety flags through SP's environment or Python startup
-``--set`` arguments (see :ref:`server_startup_dead_job_safety_flags`):
-
-- ``strict_start_job_reply_check`` (default ``false``): in non-strict mode, start-job timeouts are silently
-  excluded from the active set with no ``min_sites``/``required_sites`` enforcement; set to ``true`` to make
-  timeouts visible and have ``min_sites``/``required_sites`` constraints enforced at startup.
-- ``sync_client_jobs_require_previous_report`` (default ``true``): keep enabled to avoid false dead-job reports
-  caused by transient startup or sync races.
+The server settings that bound the end and the stop of a job (``client_end_grace``,
+``server_job_stop_timeout`` and ``server_job_end_timeout``) and the client setting
+``client_job_end_timeout`` are described in :ref:`server_job_end_and_stop_settings`.
 
 **comm_config.json** (system-level, in startup kit):
 

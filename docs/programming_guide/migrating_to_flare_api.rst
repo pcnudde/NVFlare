@@ -396,7 +396,7 @@ With the FLARE API, ``clone_job()``:
 Abort Job
 ^^^^^^^^^
 The ``abort_job()`` command is the same for FLAdminAPI and the FLARE API with just the job_id as a string as the required argument.
-The behavior of the command remains the same, with the output being simplified to None. With FLAdminAPI:
+The output is simplified to a dict that says what the server did. With FLAdminAPI:
 
 .. code-block:: python
 
@@ -405,12 +405,17 @@ The behavior of the command remains the same, with the output being simplified t
 .. code-block:: bash
 
     {'status': <APIStatus.SUCCESS: 'SUCCESS'>,
-    'details': {'message': 'Abort signal has been sent to the server app.'},
+    'details': {'message': 'Abort of job 5d0eaa30-6936-4044-918e-cd9c3f5edf9b has been requested.'},
     'raw': {'time': '2023-01-26 16:59:32.980711',
     'data': [{'type': 'string',
-        'data': 'Abort signal has been sent to the server app.'},
+        'data': 'Abort of job 5d0eaa30-6936-4044-918e-cd9c3f5edf9b has been requested.'},
     {'type': 'success', 'data': ''}],
-    'meta': {'status': 'ok', 'info': ''},
+    'meta': {'status': 'ok',
+    'info': 'Abort of job 5d0eaa30-6936-4044-918e-cd9c3f5edf9b has been requested.',
+    'job_id': '5d0eaa30-6936-4044-918e-cd9c3f5edf9b',
+    'abort_result': 'abort_requested',
+    'job_status': 'RUNNING',
+    'job_verdict': 'FINISHED:ABORTED'},
     'status': <APIStatus.SUCCESS: 'SUCCESS'>}}
 
 With the FLARE API, ``abort_job()``:
@@ -421,7 +426,19 @@ With the FLARE API, ``abort_job()``:
 
 .. code-block:: bash
 
-    None
+    {'job_id': '5d0eaa30-6936-4044-918e-cd9c3f5edf9b',
+    'result': 'abort_requested',
+    'job_status': 'RUNNING',
+    'verdict': 'FINISHED:ABORTED',
+    'message': 'Abort of job 5d0eaa30-6936-4044-918e-cd9c3f5edf9b has been requested.',
+    'resent': False}
+
+``result`` is a value of :class:`AbortJobResult<nvflare.fuel.hci.proto.AbortJobResult>`:
+``aborted`` for a job that had not been started, ``abort_requested`` for a job that is being deployed,
+started or run, ``job_finishing`` for a job that is already ending and keeps its outcome, and
+``already_finished`` for a job that had finished. ``job_status`` is the stored status of the job when
+the server replied and ``verdict`` the status that the job has or will get. ``resent`` is ``True`` when
+the request was sent again because the server did not answer it.
 
 
 Delete Job

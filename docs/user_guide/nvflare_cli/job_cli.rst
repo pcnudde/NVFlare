@@ -459,7 +459,7 @@ submit that folder with current credentials. Downloading currently requires the
 job to have finished, so this recovery path does not cover every case supported
 by cloning.
 
-Abort a running job:
+Abort a job that is queued, starting or running:
 
 .. code-block:: shell
 
@@ -480,6 +480,17 @@ Notes:
 - ``abort`` and ``delete`` support ``--force`` to skip the confirmation prompt.
 - ``abort`` and ``delete`` search the selected study. If omitted, ``default``
   is used.
+- ``abort`` is answered in every phase of a job. ``abort --format json``
+  returns ``job_id``, ``result``, ``status`` (the stored job status when the
+  server replied) and ``verdict`` (the status that the job has or will get).
+  ``result`` is ``aborted`` for a job that had not been started,
+  ``abort_requested`` for a job that is being deployed, started or run, and
+  ``job_finishing`` for a job that is already ending: such a job keeps its
+  outcome, and a server job process that is still running is stopped. For a
+  job that had already finished, ``abort`` returns ``JOB_NOT_RUNNING`` with
+  exit code ``1`` and the job status in the message. When the request had to
+  be sent again because the server did not answer it and the job is then
+  ``FINISHED:ABORTED``, the command exits ``0``.
 - ``delete --format json`` returns ``job_id`` and
   ``submit_records_marked_deleted``. When this count is nonzero, future use of
   the same submit token returns ``SUBMIT_TOKEN_JOB_DELETED``.
@@ -593,6 +604,10 @@ Change logging configuration for a running job:
   ``--site all`` explicitly is equivalent to omitting it.
 - ``--study``: study containing the job. If omitted, ``default`` is used.
 - ``--schema``: print the command schema as JSON and exit
+
+``job log-config`` returns ``JOB_NOT_RUNNING`` with exit code ``1`` for a job
+that has finished and for a job that is ending: once its server job process no
+longer runs, the logging configuration of the job cannot be changed.
 
 Show running job statistics:
 

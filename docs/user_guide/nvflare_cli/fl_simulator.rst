@@ -60,6 +60,12 @@ These worker failures include exceptions that do not explicitly raise
 when the server workflow could not finish; a completed server workflow retains
 its existing success policy.
 
+The simulator tells the server run that a failed site is lost. The server run
+ends when every client is lost or when a client rejected the job as unsafe. In
+any other case the tasks that wait for that site alone end and the workflow
+decides how to go on: the simulator does not apply ``min_clients`` or mandatory
+clients to a client that is lost during the run.
+
 With ``--end_run_for_all``, a nonfatal worker reply confirming END_RUN starts
 finalization. A fatal reply confirming END_RUN completes shutdown for that site
 only. Each remaining site gets one END_RUN attempt, including failed sites whose

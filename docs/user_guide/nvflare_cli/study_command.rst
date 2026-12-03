@@ -160,8 +160,9 @@ validation or policy reasons.
 Remove a Study
 *********************
 
-Remove a study and all its configuration. This operation is rejected if any job is currently
-running under the study.
+Remove a study and all its configuration. This operation is rejected with ``STUDY_HAS_JOBS`` if
+any stored job belongs to the study, and with ``STUDY_JOBS_UNREADABLE`` if a stored job cannot be
+read: the server then cannot tell whether the study has jobs.
 
 .. code-block:: shell
 
@@ -265,6 +266,9 @@ Common error codes:
      - Study name fails naming rules (exit 4).
    * - ``STUDY_HAS_JOBS``
      - Cannot remove a study with associated jobs (exit 1).
+   * - ``STUDY_JOBS_UNREADABLE``
+     - ``remove`` rejected because stored jobs cannot be read, so it is not known whether the study has associated
+       jobs. The hint names the jobs to repair or delete in the job store (exit 1).
    * - ``USER_ALREADY_IN_STUDY``
      - ``add-user`` rejected because the user is already in this study's membership list (exit 1).
    * - ``USER_NOT_IN_STUDY``

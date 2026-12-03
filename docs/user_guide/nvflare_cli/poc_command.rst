@@ -267,6 +267,16 @@ the local service shutdown path. By default, both paths wait for the selected
 server and client services to stop before returning ``status: stopped``. With
 ``--no-wait``, either path returns immediately with ``status: shutdown_initiated``.
 
+The coordinated shutdown first aborts the jobs that the server is starting or
+running. The server refuses a shutdown while it has an unfinished job that was
+not aborted, for example a job that it took from the queue in the meantime; the
+command then lists the jobs again and aborts the new ones, up to three times.
+If the server still refuses, ``nvflare poc stop`` returns ``JOBS_RUNNING`` with
+exit code ``1`` and the job IDs in the message, and the POC system keeps
+running. ``nvflare poc prepare --force`` and ``nvflare poc clean --force`` stop
+a running POC system in the same way: on ``JOBS_RUNNING`` they leave the POC
+workspace as it is.
+
 ****************
 Clean Workspace
 ****************

@@ -114,7 +114,7 @@ certs that expire mid-run), the deploy fails with the reason recorded in the
 job's deploy detail. Secure jobs never fall back to site certificates — a
 downgrade would only be visible in a log line nobody reads.
 
-During job deployment (`JobRunner._deploy_job`), for each participant the
+During job deployment (`job_admission.deploy_job`), for each participant the
 issuer generates an RSA keypair and a leaf certificate:
 
 - the subject CN matches the CN the site's own certificate presents: for the

@@ -50,7 +50,7 @@ A command-handling function returning does not establish business completion.
 | Permission checks | Policy denial, policy-evaluation error, explicit role denial, and preprocessing rejection. Record failures before the ordinary command-audit filter without changing filter order. Emit one rejection per decision. |
 | Command handling | Sensitive-command dispatch, handler return, and processing error. Distinguish failures before, during, and after handler execution. |
 | Client administration | Rejected origins, client-side permission denials/errors, sensitive-request receipt, and immediate handling results. Legitimate child-status notifications gain no additional administrative records. |
-| Job deletion and abort | Record completed manager deletion even if later bookkeeping fails. Distinguish abort before execution, already finished, starting/retry required, abort requested, and error. |
+| Job deletion and abort | Record completed manager deletion even if later bookkeeping fails. Distinguish abort before execution, abort requested, already ending, already finished, unknown job, and error. |
 | Study and client access | Study creation/removal and user/site membership changes; client enable/disable/remove. Record per-target results and unchanged state; preserve an applied change separately from later cleanup failure. |
 | Logging configuration | Local application or error and remote reported results for site/job logging changes, excluding configuration contents and paths. |
 | Shutdown and restart | Rejection, scheduling, and remote acknowledgement where observed; never report that a program stopped or restarted without that evidence. |
@@ -136,7 +136,7 @@ These details do not add JSON object fields.
 | `client.command.{received,rejected,handler_returned,error}` | Sensitive receipt, unknown topic, and immediate handling; `private/fed/client/admin.py`. Error stages distinguish `pre_handler`, `handler`, and `post_handler`. |
 | `client.permission.{denied,rejected,error}` | Site policy or authorization-service decision/error; `private/fed/client/admin.py`. A policy event error records the observed error without changing the existing permission decision. |
 | `job.delete.{applied,rejected,error,cleanup_error}` | Configured manager deletion completed, precondition rejected, or later bookkeeping failed; `private/fed/server/job_cmds.py`. Applied deletion is recorded before later bookkeeping. |
-| `job.abort.{before_execution,unchanged,retry_required,requested,error}` | Status update before execution, already finished, starting/retry, a handled abort request, or error; `private/fed/server/job_cmds.py`. A handled abort request does not establish that a signal was dispatched or execution stopped. |
+| `job.abort.{before_execution,requested,finishing,unchanged,rejected,error}` | A queued job finished as aborted, a stop recorded for a job that is being deployed, started or run, a job that is already ending and keeps its outcome, a job that had already finished, an unknown job (reason `missing_job`), or error; `private/fed/server/job_cmds.py`. A recorded stop does not establish that a stop message was delivered or execution stopped. |
 | `study.{register,remove,site_add,site_remove,user_add,user_remove}.{applied,unchanged,rejected,error,persisted,reload_error}` | Registry mutation and each requested membership target. Records omit unverified target names. See `private/fed/server/study_cmds.py`. `persisted` followed by `reload_error` distinguishes saved file state from failed live reload. Records are emitted outside the registry lock. |
 | `client.{enable,disable,remove}.{applied,unchanged,error,cleanup_error}` | Actual policy persistence/removal and later cleanup, where applicable; `private/fed/server/client_manager.py` and `server_engine.py`. Per-target mixed results remain separate. |
 | `client.policy.rejected` | Invalid client-policy request; `private/fed/server/training_cmds.py`. |
@@ -202,10 +202,13 @@ job-logging observations therefore use `unknown_outcome` for falsy results;
 truthy errors remain remote errors. The original command responses are unchanged.
 An owner-side `logging.job.applied` record is a separate local fact.
 
-For a running job, `job.abort.requested` means the existing stop request returned
-without an error. A job can remain tracked while its server process is already
-absent, so this does not establish signal dispatch. The existing administrator
-reply is preserved; new audit records do not infer evidence from that reply.
+For a job that is being deployed, started or run, `job.abort.requested` means the
+server recorded the stop as the end cause of the job and wrote it to the job store
+before it sent a stop message; a write that failed is logged and tried again later.
+The record does not establish that a stop message reached a job process or that
+execution stopped. For a job that is already ending, `job.abort.finishing` means the
+outcome of the job is unchanged and a server job process that still runs is stopped.
+Audit records do not infer evidence from the administrator reply.
 
 ## Administrative recording failures
 

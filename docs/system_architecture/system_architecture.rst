@@ -195,16 +195,19 @@ for a server-controlled workflow. For detailed job metadata and resource configu
 
 1. **Submit and validate the job**: A user submits a job with ``nvflare job submit``. The server validates its
    ``meta.json`` and application configuration, stores it in the job store, and marks it ``SUBMITTED``.
-2. **Schedule the job**: ``JobRunner`` periodically retrieves candidate jobs. The Job Scheduler uses ``deploy_map``,
+2. **Schedule the job**: ``JobRunner`` looks for a job to run when a job is stored, a client connects or a job ends,
+   and asks again after one second while a queued job could not be scheduled. The Job Scheduler uses ``deploy_map``,
    ``min_clients``, ``mandatory_clients``, and ``resource_spec`` from the job metadata to identify eligible online
    clients. It asks each applicable client whether its resource requirements can be satisfied. The default scheduler
    assumes that server resources are sufficient. If the requirements cannot be met, temporary client reservations are
    canceled and the job is retried according to the scheduling policy.
 3. **Deploy the applications**: If enough clients are available and all mandatory clients can participate,
-   ``JobRunner`` deploys the server application and the applications for the selected clients. The job is then marked
-   ``DISPATCHED``.
-4. **Start the job processes**: ``JobRunner`` starts the SJ and then asks each selected CP to allocate the required
-   resources and start a CJ. Once startup succeeds, the job is marked ``RUNNING``.
+   ``JobRunner`` takes the job from the queue and marks it ``DISPATCHED``. It then deploys the server application
+   and the applications for the selected clients.
+4. **Start the job processes**: ``JobRunner`` starts the server job process and then asks each selected client to
+   allocate the required resources and start a client job process. After the clients were started, the job is
+   marked ``RUNNING``. A job that cannot run without the clients that failed to deploy or to start, according to
+   its ``min_clients`` and ``mandatory_clients``, ends ``FINISHED:FAILED_TO_RUN``.
 5. **Run the workflow**: ``ServerRunner`` initializes the workflow :ref:`Controller <controllers>`. The Controller
    schedules :ref:`tasks <tasks>`, client runners pull assigned tasks, :ref:`Executors <executor>` perform the work,
    and results are returned to the Controller for processing. See :ref:`task_pull_pattern` for the request and result
@@ -333,17 +336,28 @@ Job Lifecycle States
    * - ``SUBMITTED``
      - Job submitted, awaiting scheduling
    * - ``DISPATCHED``
-     - Job assigned to clients, processes starting
+     - Job taken from the queue; its applications are being deployed and its job processes started
    * - ``RUNNING``
-     - Job actively executing
-   * - ``FINISHED_COMPLETED``
-     - Job completed successfully
-   * - ``FINISHED_ABORTED``
-     - Job aborted by admin request or by a failure classified as an abort
-   * - ``FINISHED_EXECUTION_EXCEPTION``
+     - Client jobs were started; the job keeps this status until its final status is stored
+   * - ``FINISHED:COMPLETED``
+     - The server job reported that the run completed
+   * - ``FINISHED:ABORTED``
+     - Job aborted by admin request or stopped by a server shutdown, or the server job reported that the run was
+       aborted
+   * - ``FINISHED:EXECUTION_EXCEPTION``
      - Job failed due to an execution exception, such as a launcher startup
        failure or a Kubernetes job pod stuck in ``Pending``/``Unknown`` beyond
        ``pending_timeout``
+   * - ``FINISHED:ABNORMAL``
+     - The server job process or its infrastructure was lost, or the process exited with code 0 without reporting
+       how the run ended
+   * - ``FINISHED:FAILED_TO_RUN``
+     - Job could not be started, for example because too few clients deployed or started it
+   * - ``FINISHED:CAN_NOT_SCHEDULE``
+     - The scheduler gave up on the job
+   * - ``FINISHED:ABANDONED``
+     - The server was restarted while the job was ``DISPATCHED`` or ``RUNNING`` and no outcome of the job had been
+       stored
 
 
 JobRunner Architecture
@@ -356,10 +370,13 @@ JobRunner Architecture
 
 The ``JobRunner`` is responsible for:
 
-- Monitoring submitted jobs in the job store
+- Taking submitted jobs from the job store when a job is stored, a client connects or a job ends
 - Scheduling jobs based on policy and resource availability
 - Deploying jobs to server and client processes
-- Tracking job status and handling completion/failure
+- Keeping one record of each job from the moment it is taken from the queue until its final status is stored,
+  and handling completion, failure and stop requests on that record
+- Publishing, when the server starts, every job that an earlier server process left ``DISPATCHED`` or ``RUNNING``:
+  with its stored outcome, or as ``FINISHED:ABANDONED`` when none was stored
 
 
 Deployment Modes

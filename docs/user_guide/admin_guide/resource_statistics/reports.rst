@@ -23,17 +23,18 @@ handoff and checks its launch-generation token. It never substitutes a surviving
 report from an earlier launch. Missing earlier observations mark the available
 subtotal partial. Scheduling retries without execution do not create a gap.
 
-If a job is aborted or the server job fails, cancellation starts immediately.
-After the server job exits, the server allows up to 20 seconds for outstanding
-client resource reports. A shorter ``client_outcome_wait_timeout`` or an earlier
-outcome deadline caps the wait. The server proceeds as soon as it has accepted
-reports from all expected clients other than those marked disabled.
+If a job is aborted or the server job fails, the client jobs are stopped
+immediately and the server closes the job without waiting for client resource
+reports. When the server job reports that the run completed, the server waits
+for the final report of each site whose client job can still send one, for at
+most ``client_end_grace`` seconds (default 60) after the report of the server
+job. See :ref:`server_job_end_and_stop_settings`. The server proceeds as soon as
+these reports have arrived.
 
 Other jobs continue processing during the wait. When collection closes, the
 server archives the available reports, publishes the job's final status and
 releases its scheduler slot. A client without an accepted report has a gap,
-including for its startup capacity. Successful jobs use the usual client
-outcome timeout.
+including for its startup capacity.
 
 Stored reports
 ==============

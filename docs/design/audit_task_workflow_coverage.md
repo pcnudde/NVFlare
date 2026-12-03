@@ -87,7 +87,7 @@ alternatives in this table, not literal characters in an action.
 
 | Owner | Captured facts |
 | --- | --- |
-| `private/fed/client/client_runner.py` | Validated task receipt/rejection; input/output filter outcomes; executor invocation, return, error, abort and interruption; result preparation; one terminal publication observation across retries, distinguishing explicit receipt from a legacy transport acknowledgement. |
+| `private/fed/client/client_runner.py` | Validated task receipt/rejection; input/output filter outcomes; executor invocation, return, error, abort and interruption; result preparation; one terminal publication observation across retries for each result that is sent, distinguishing explicit receipt from a legacy transport acknowledgement. A result that cannot be sent is replaced by an `EXECUTION_EXCEPTION` result for the task, which is prepared and published in its turn. |
 | `private/fed/server/server_runner.py` | Assignment preparation; result rejection/retry and filter/handling boundaries; workflow initialization, control return/error/abort observation, and finalization. |
 | `apis/impl/wf_comm_server.py` | Matched assignment receipt, duplicate/rejected/late decisions, actual result-manager/callback/hook outcomes, task retirement and later done-callback errors. Finalization's standing-task clearing is covered as well as monitor retirement. |
 | `apis/impl/task_controller.py` | Direct auxiliary-task preparation and send attempts, validated target reply/no-reply, filters and callback outcomes, rejection and handling errors. |
@@ -100,8 +100,8 @@ The implemented action catalog is:
 | `task.execution.{started,returned,error,aborted,interrupted}` | The actual executor boundary; interruption retains the existing worker-recovery exception. A returned executor need not report a successful application code. |
 | `task.filter.{error,aborted}` | Client data resolution/input/output filtering failed or observed abort. The stage identifies which boundary. |
 | `task.processing.error` | An existing outer client-processing error path. |
-| `task.result.prepared` | The outgoing result, including an error result, is ready for publication. |
-| `task.publication.{received,acknowledged,closed,aborted,error}` | One final publication observation across retries. `received` requires explicit receipt; `acknowledged` is the weaker legacy transport observation. The send decision distinguishes task closure from stopping locally. Abort/error do not establish that the parent lacks a copy. |
+| `task.result.prepared` | The outgoing result, including an error result, is ready for publication. Recorded a second time for the `EXECUTION_EXCEPTION` result that replaces a result that could not be sent. |
+| `task.publication.{received,acknowledged,closed,aborted,error}` | One final publication observation across retries for each result that is sent: a result that could not be sent ends with `error`, and the result that replaces it gets an observation of its own. `received` requires explicit receipt; `acknowledged` is the weaker legacy transport observation. The send decision distinguishes task closure from stopping locally. Abort/error do not establish that the parent lacks a copy. |
 | `task.result.{rejected,retry_required,duplicate,received,abort_requested}` | Actual result-admission decision, complete receipt, or fatal-code panic request. Duplicate receipt does not repeat application work; abort requested does not prove the job stopped. |
 | `task.result.{filter_error,handling_returned,handling_error}` | Server filter or immediate communicator-handling boundary. The communicator returning does not prove a swallowed callback succeeded. |
 | `task.result_manager.{returned,error}` | The matched assignment's result manager returned or raised. |

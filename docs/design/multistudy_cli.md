@@ -65,7 +65,7 @@ The persisted registry lives at the server workspace root (`<workspace>/study_re
 2. **Authoritative in-memory registry** — after a successful mutation the server hot-reloads the in-memory `StudyRegistry`; a server restart is not required.
 3. **Role-based lifecycle** — `remove` requires `project_admin`; `register`, `add-site`, `remove-site`, and study-user membership management are accessible to `project_admin` and `org_admin`, with `org_admin` visibility and authority scoped to studies where their org appears in `site_orgs`. `register` is a create-or-merge operation executed atomically under the mutation lock — see Validation Rules for the precise per-role behavior.
 4. **Cert role for lifecycle operations** — study lifecycle commands check the certificate-baked role (from distributed provisioning), consistent with the existing `must_be_project_admin` pattern for server-global operations.
-5. **Best-effort job-association guard** — `remove` queries the job store before applying the deletion and rejects with `STUDY_HAS_JOBS` if any associated jobs exist at that moment. This is a best-effort guard: the mutation lock prevents two concurrent `remove` calls from racing, but it does not gate job submission. A job submitted concurrently may arrive after the guard passes and before the registry is updated. Jobs are the permanent audit trail regardless of whether the study entry still exists.
+5. **Best-effort job-association guard** — `remove` queries the job store before applying the deletion and rejects with `STUDY_HAS_JOBS` if any associated jobs exist at that moment, and with `STUDY_JOBS_UNREADABLE` if a stored job cannot be read, because it is then not known whether the study has associated jobs. This is a best-effort guard: the mutation lock prevents two concurrent `remove` calls from racing, but it does not gate job submission. A job submitted concurrently may arrive after the guard passes and before the registry is updated. Jobs are the permanent audit trail regardless of whether the study entry still exists.
 6. **Agent-usable by design** — all commands follow the same output, error, exit-code, and flag conventions as the rest of the NVFlare CLI.
 
 ---
@@ -580,6 +580,7 @@ The response returns per-site outcome lists. `site_orgs` is the authoritative gr
 | `STUDY_NOT_FOUND` | 1 | Study name does not exist in the registry, or exists but is not visible to the caller (`org_admin`'s org not enrolled in the study's `site_orgs` mapping) — the same code is used for both cases intentionally to avoid leaking existence. Exception: `register` does NOT use this code (see `STUDY_ALREADY_EXISTS`). |
 | `STUDY_ALREADY_EXISTS` | 1 | Study name already registered. Returned by `register` when the study exists but the caller's org is not enrolled. `register` is not a join path — returning `STUDY_NOT_FOUND` on a create would be semantically backwards and confusing. The caller already knows the name; learning "it is taken" reveals nothing actionable. |
 | `STUDY_HAS_JOBS` | 1 | Study has associated jobs; `remove` rejected |
+| `STUDY_JOBS_UNREADABLE` | 1 | No associated job was found, but stored jobs cannot be read, so it is not known whether the study has associated jobs; `remove` rejected. The hint names up to five of these jobs to repair or delete in the job store |
 | `INVALID_STUDY_NAME` | 4 | Study name fails the name-validation regex or is `"default"` |
 | `INVALID_SITE` | 4 | A site name in `--sites` is malformed (fails the site-name validator), or `--sites` is an empty list when it is required |
 | `INVALID_ARGS` | 4 | Mixed `--sites` + `--site-org` input, or a caller role using the wrong lifecycle input shape (`org_admin` with `--site-org`, `project_admin` with `--sites`) |
@@ -689,7 +690,7 @@ All mutating commands follow the same serialized pattern:
 2. **Validate** — check that the study name, user, and sites are syntactically valid before modifying state.
 3. **Acquire mutation lock** — a process-local lock serializes all registry mutations so concurrent admin commands cannot lose updates. The acquire call has a 30-second timeout; if the lock is not acquired within that window, the command returns immediately with `LOCK_TIMEOUT` (exit 3). The lock is always released in a `finally` block — a failure during steps 4–9 cannot leave the lock permanently held.
 4. **Load current state** — read `study_registry.json` from disk into a working copy while holding the lock.
-5. **Guard** — for `remove_study`, query the job store (while holding the lock) for any job tagged with the study name; reject with `STUDY_HAS_JOBS` if any exist. Running inside the lock eliminates the TOCTOU window between two concurrent `remove` calls, but does not prevent a job submission that races in after this check — see the design limitation note below.
+5. **Guard** — for `remove_study`, query the job store (while holding the lock) for any job tagged with the study name; reject with `STUDY_HAS_JOBS` if any exist, and with `STUDY_JOBS_UNREADABLE` if none is found and a stored job cannot be read. Running inside the lock eliminates the TOCTOU window between two concurrent `remove` calls, but does not prevent a job submission that races in after this check — see the design limitation note below.
 6. **Apply mutation** — modify the working copy in memory. `register_study` auto-inserts the caller into `admins` if not already present; `add-user` and `remove-user` mutate `admins` explicitly. Study membership is stored in `site_orgs`: `org_admin` mutations affect only `site_orgs[caller_org]`; `project_admin` mutations may affect multiple org groups in one call.
 7. **Validate resulting config** — construct a new `StudyRegistry` from the updated working copy before touching the live registry pointer.
 8. **Write atomically** — write the validated config to a temp file in the same directory, then `os.replace()` to the final path.
@@ -771,7 +772,7 @@ Mutations only add, modify, or remove entries under `"studies"`. The format is i
 
 ### Remove
 
-- **Best-effort job-association guard** — `remove` queries the job store at guard time and returns `STUDY_HAS_JOBS` (exit 1) if any job tagged with the study name exists. This check is not atomic with job submission: a job submitted concurrently may arrive after the guard passes. See Core Principles for the full limitation.
+- **Best-effort job-association guard** — `remove` queries the job store at guard time and returns `STUDY_HAS_JOBS` (exit 1) if any job tagged with the study name exists, and `STUDY_JOBS_UNREADABLE` (exit 1) if none is found and a stored job cannot be read. This check is not atomic with job submission: a job submitted concurrently may arrive after the guard passes. See Core Principles for the full limitation.
 - Existing authenticated sessions continue to run with their session snapshot. New logins to the removed study are rejected immediately after the reload.
 - Session eviction is deferred unless a clean `SessionManager` integration is added; `remove` does not disconnect existing sessions.
 
@@ -894,7 +895,7 @@ All handlers (`register`, `add-site`, `remove-site`, `remove`, `list`, `show`, `
 | Dataset mapping | Out of scope for this design; deferred to a future iteration |
 | Persistence | Serialized mutation flow with lock, temp file, `os.replace()`, then registry publish |
 | In-memory reload | Hot-reload after each mutation; no server restart required |
-| Job-association guard | Best-effort: `remove` queries the job store at guard time and rejects with `STUDY_HAS_JOBS` if any tagged job exists; not atomic with concurrent job submission |
+| Job-association guard | Best-effort: `remove` queries the job store at guard time and rejects with `STUDY_HAS_JOBS` if any tagged job exists and with `STUDY_JOBS_UNREADABLE` if a stored job cannot be read; not atomic with concurrent job submission |
 | Active-session behavior | Existing authenticated sessions unaffected; forced session eviction deferred until a clean session-manager integration is designed |
 | Output format | JSON envelope (`schema_version`, `status`, `data`) via `--format json`; human text by default |
 | Exit codes | 0 success, 1 server error, 2 connection failure, 3 timeout, 4 invalid args, 5 internal |

@@ -39,7 +39,7 @@ commands shown as examples of how they may be run with a description.
     list_jobs,``list_jobs``,Lists the jobs on the server. (Options: [-n name_prefix] [-d] [job_id_prefix])
     configure_job_log,``configure_job_log job_id server config``,"Configure the job log on the server. (*config* can be a path to a json config file, a levelname/levelnumber, or 'reload')"
     ,``configure_job_log job_id client <client-name>... config``,Configure the job log on the target client(s).
-    abort_job,``abort_job job_id``,Aborts the job of the specified job_id if it is running or dispatched
+    abort_job,``abort_job job_id``,"Aborts the job of the specified job_id. A queued job is finished as aborted; a job that is being deployed, started or run is stopped; a job that is already ending or has finished keeps its outcome."
     clone_job,``clone_job job_id``,Deprecated; use ``nvflare job submit -j JOB_FOLDER`` with the original local job folder
     abort,``abort job_id client``,Aborts the job for the specified job_id for all clients. Individual client jobs can be aborted by specifying *clientname*.
     ,``abort job_id server``,Aborts the server job for the specified job_id.

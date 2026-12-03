@@ -391,9 +391,6 @@ Simulator-specific timeouts (simulator_runner.py, simulator_worker.py):
    * - simulator_worker_timeout
      - 60.0
      - Timeout for simulator worker
-   * - app_runner_timeout
-     - 60.0
-     - Timeout for app runner
    * - CELL_CONNECT_CHECK_TIMEOUT
      - 10.0
      - Timeout for cell connection check
@@ -2393,44 +2390,59 @@ Set these as top-level entries in the job's ``config_fed_client.json``:
    }
 
 
-.. _server_startup_dead_job_safety_flags:
+.. _server_job_end_and_stop_settings:
 
-Server Startup and Dead-Job Safety Flags
-----------------------------------------
+Server Job End and Stop Settings
+--------------------------------
 
-These flags are read by the server parent (SP). Set them before SP startup using
-``NVFLARE_STRICT_START_JOB_REPLY_CHECK`` and
-``NVFLARE_SYNC_CLIENT_JOBS_REQUIRE_PREVIOUS_REPORT``, or the corresponding
-``--set`` arguments on SP's Python launch command:
+The server reads these settings when it starts. Set them in ``fed_server.json`` or in
+``local/resources.json`` of the server, or as ``NVFLARE_CLIENT_END_GRACE``,
+``NVFLARE_SERVER_JOB_STOP_TIMEOUT`` and ``NVFLARE_SERVER_JOB_END_TIMEOUT`` in the
+environment of the server. All values are in seconds. A negative value stops the
+server start.
 
 .. list-table::
    :header-rows: 1
-   :widths: 36 12 52
+   :widths: 30 10 60
 
    * - Parameter
      - Default
      - Purpose
-   * - strict_start_job_reply_check
-     - false
-     - Enables strict START_JOB reply validation (detects missing/timeout replies and non-OK return codes).
-   * - sync_client_jobs_require_previous_report
-     - true
-     - Requires a prior positive heartbeat report before treating "missing job on client" as a dead-job signal.
+   * - client_end_grace
+     - 60
+     - After the server job of a job reported that the run completed: how long the client jobs get to end
+       by themselves and to send their last report. After that time the server tells each site, with its
+       next heartbeat, to stop what it still runs of the job, and closes the job without the reports
+       that are missing. A job that failed or was aborted does not get this time: its client jobs
+       are stopped at once.
+   * - server_job_stop_timeout
+     - 30
+     - How long a server job process that was told to stop has to exit before the server kills it.
+   * - server_job_end_timeout
+     - 300
+     - How long a server job process that reported the end of its run has to exit, for its ``END_RUN``
+       handlers and its log and result upload, before the server kills it. ``abort_job`` ends this wait:
+       the process is killed at once.
+
+A client site has one setting of this kind, ``client_job_end_timeout`` (default 300 seconds). When the
+server stops a client job that has already reported the end of its run, the client kills it no earlier
+than this long after that report, so that its ``END_RUN`` handlers and its log and result upload can
+finish. A client job that has checked in with its client and has not reported the end of its run is
+killed 10 seconds after the stop request. Set ``client_job_end_timeout`` in ``fed_client.json`` or in
+``local/resources.json`` of the site, or as ``NVFLARE_CLIENT_JOB_END_TIMEOUT`` in the environment of
+the client. The value must be finite and not negative; the client does not start otherwise.
 
 Recommended usage:
 
-- ``strict_start_job_reply_check`` defaults to ``false`` for backward compatibility.
-  In non-strict mode, timed-out clients are silently excluded from the active set and the
-  job continues — but ``min_sites`` / ``required_sites`` constraints are **not enforced**
-  for those timeouts, so startup problems can go undetected.
-  In strict mode, timeouts are detected and surfaced: ``required_sites`` and ``min_sites``
-  are then checked, and the job only continues (with a warning) if constraints are still
-  satisfied. Enable strict mode when you want timeouts to be visible and constraints to be
-  enforced at startup.
-- Keep ``sync_client_jobs_require_previous_report=true`` (default) to prevent false
-  dead-job reports during startup races and transient heartbeat delays.
-- Set ``sync_client_jobs_require_previous_report=false`` only to restore legacy behavior
-  where the first missing-job heartbeat immediately triggers dead-job detection.
+- Raise ``client_end_grace`` when the client jobs of a completed job need more than a minute to end,
+  for example to upload results.
+- Raise ``server_job_end_timeout`` when a server job needs more than five minutes after its run, for
+  example when it runs in a container and uploads a large workspace.
+- The settings ``strict_start_job_reply_check``, ``client_outcome_wait_timeout`` and
+  ``sync_client_jobs_require_previous_report`` are ignored. For each one that is still set, the server
+  logs ``'<name>' is obsolete and ignored: <reason>`` when it starts. Remove them. The ``min_clients``
+  and ``mandatory_clients`` of a job are always applied when the job is started: a site that does not
+  answer the start request, or answers it with an error, counts as not started.
 
 
 Admin Client Session (Python API)

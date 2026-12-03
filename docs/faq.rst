@@ -422,6 +422,6 @@ Known issues
    will resolve to the updated IP for binding when restarting.
 #. Running out of memory can happen at any time, especially if the server and clients are running on same machine.
    This can cause the server to die unexpectedly.
-#. If a snapshot is in a corrupted state, the server may try to restore the job and get stuck. To resolve this, delete
-   the snapshot from the location configured in project.yml for the snapshot_persistor storage (by default
-   ``/tmp/nvflare/jobs-storage``), and ``abort_job`` should be able to stop the job on the server.
+#. A server does not resume a job that was running when the server stopped. When the server starts again, a job that
+   is stored as ``DISPATCHED`` or ``RUNNING`` gets the outcome that was stored for it, or ``FINISHED:ABANDONED`` when
+   none was stored. Submit the job again to run it.

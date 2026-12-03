@@ -18,6 +18,7 @@ Server
     /some_path_on_fl_server/fl_server_workspace_root/
         audit.jsonl
         log.txt
+        server.lock
         startup/
             authorization.json
             fed_server.json
@@ -54,6 +55,20 @@ The ``log.txt`` file inside each ``job_id`` folder contains the log entries for 
 In contrast, the ``log.txt`` file under the server folder logs the server control process.
 
 The ``startup`` folder contains the config and the scripts to start the FL server program.
+
+The ``server.lock`` file makes a server process the only one that uses the workspace. The server locks the file when
+it starts and holds the lock until its process ends. A second server process on the same workspace does not start;
+its error is ``another server process is using workspace <path>``.
+
+The server takes its job store in the same way. With the default file system storage the lock is a file named after
+the job store folder with the suffix ``.lock``, next to that folder: ``/tmp/nvflare/jobs-storage.lock`` for the default
+job store ``/tmp/nvflare/jobs-storage``. When the job store folder is the root folder of the storage, the lock
+file is ``.lock`` inside that folder. A second server process that uses the same job store does not start; its
+error is ``another server process is using job store <path>``. Two servers on one host therefore need different job
+stores: set ``NVFL_JOB_STORE_ROOT`` in the environment of a server, or the ``uri_root`` of its job manager. Server
+processes that share the job store as a volume mounted at the job store folder itself, in two containers or on two
+hosts, are not kept apart: mount the parent folder instead. On a file system that cannot lock, the server logs a
+warning and starts.
 
 .. _access_server_workspace:
 

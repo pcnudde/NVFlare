@@ -165,7 +165,7 @@ Server Kubernetes Environment
    * ``Region``: choose a region reachable by the client cluster and by your
      admin operator.
    * ``Disk Storage``: choose enough space for the container image cache, the
-     provisioned workspace PVC, server job storage, snapshots, and logs.
+     provisioned workspace PVC, server job storage, and logs.
 
    .. figure:: ../../../resources/brev_config_instance.png
       :alt: Brev hardware, storage, region, and software configuration page.
@@ -476,8 +476,9 @@ chart instead), and generates ``helm_chart/``. For server kits, it also
 relocates the default ``job_manager`` and ``snapshot_persistor`` storage paths
 under ``parent.workspace_mount_path``
 (``/var/tmp/nvflare/workspace/jobs-storage`` and
-``/var/tmp/nvflare/workspace/snapshot-storage``) so server job history and
-snapshots persist on the workspace PVC. Do not edit the launcher in
+``/var/tmp/nvflare/workspace/snapshot-storage``) so server job history
+persists on the workspace PVC. The server keeps no snapshots: it accepts the
+``snapshot_persistor`` entry and does not use it. Do not edit the launcher in
 ``resources.json.default`` by hand after this step; change
 ``/tmp/nvflare-k8s.yaml`` and rerun ``nvflare deploy prepare`` instead.
 

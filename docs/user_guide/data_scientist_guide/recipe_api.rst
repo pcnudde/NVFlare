@@ -267,7 +267,9 @@ For NVFlare 2.9, the public Recipe configuration surface also includes:
    admin session at submission. Set constructor fields through a concrete
    recipe constructor that exposes them, and select the study through ``PocEnv``
    or ``ProdEnv``. Metadata is stored in clear text and must not contain secret
-   values. Raw strings and other ``JobMetaKey`` values are rejected.
+   values. Raw strings and other ``JobMetaKey`` values are rejected. The server
+   does not accept server-owned job meta keys from a submitted job either: it
+   ignores them in the submitted ``meta.json`` and keeps the other keys.
 
    Accepted key and value shapes are:
 

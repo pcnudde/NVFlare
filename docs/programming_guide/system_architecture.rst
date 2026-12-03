@@ -79,7 +79,7 @@ NVIDIA FLARE provides a default implementation of the Job Scheduler that does re
 
 Storage
 -------
-Storage is used in Job Storage and Job Execution State Storage. See the specific sections for more details.
+Storage is used in Job Storage. See the specific section for more details.
 
 :class:`Storage Spec<nvflare.apis.storage.StorageSpec>`
 
@@ -123,11 +123,6 @@ NVIDIA FLARE provides a GPU resource consumer:
 
 Snapshot Persisting
 -------------------
-The Job Execution State is persisted in snapshots with the Job Execution State Storage.
-
-Job Execution State Storage
-^^^^^^^^^^^^^^^^^^^^^^^^^^^
-The Job Execution State is stored in a persistent store. The Job Execution State Storage config specifies the Python
-object that manages the access to the store.
-
-This configuration is included in the fed_server.json of the Server's Startup Kit.
+The server does not save or restore the execution state of a job, and a job that was running when the server stopped
+is not resumed. The ``snapshot_persistor`` entry that provisioned server kits carry in the server configuration is
+accepted and not used: the server does not build the component.

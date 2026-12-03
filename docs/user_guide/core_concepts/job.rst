@@ -285,7 +285,8 @@ After checking all the clients and if the Job Scheduler decides the job is not r
 Manager will be called to cancel the resources it might have reserved for the job (using the cancel_resources method in
 Resource Manager).
 
-The Job Scheduler is invoked periodically to try to run as many jobs as possible.
+The Job Scheduler is invoked when a job is stored, a client connects or a job ends, and again after one second while a
+queued job could not be scheduled, to try to run as many jobs as possible.
 
 Once a job is dispatched to a client, the Resource Manager is called to allocate the required resources
 (using the allocate_resources method). Once the job is started on the client, it will call the Resource Consumer to consume the
@@ -327,15 +328,22 @@ The Job Runner is responsible for managing jobs at runtime. It is responsible fo
     - Monitoring the progress of running jobs
     - Managing job execution state and ensuring the server and clients are in sync
 
-The Job Runner periodically checks if there are new submitted / approved jobs from the job
-manager. If there are jobs have not been run, Job runner sends the job candidates to the job scheduler to check for
-the job readiness. Once the job scheduler returns the job which satisfies the running condition and resource
-requirements for the clients, the job runner will dispatch the FL application for the server and each client to the
-corresponding destination. Then the job runner will start the FL server application and client applications to run
-the job.
+The Job Runner looks for submitted jobs in the job manager when a job is stored, a client connects or a job ends, and
+again after one second while a queued job could not be scheduled. It sends the job candidates to the job scheduler to
+check for the job readiness. Once the job scheduler returns a job which satisfies the running condition and resource
+requirements for the clients, the job runner takes the job from the queue, stores its status as ``DISPATCHED`` and
+dispatches the FL application for the server and each client to the corresponding destination. Then the job runner
+starts the FL server application and client applications to run the job, and stores the status ``RUNNING``.
 
-The job runner keeps track of the running jobs and the corresponding job ids. Once a job finishes running, or the
-job execution got aborted, the job runner will remove the job id from the running_jobs table.
+The job runner keeps one record for each job, from the moment it takes the job from the queue until the final status
+of the job is stored. Every way a job can end goes through that record: the server job reporting how its run ended,
+an abort or shutdown request, a failed start, or a lost server job process. The first of them decides the final
+status, and nothing changes it afterward. It is stored in the job metadata as ``end_cause``, with the ``status``, the
+``reason``, the ``source`` and the ``time``.
+
+When the server starts, the job runner gives a final status to each job that an earlier server process left
+``DISPATCHED`` or ``RUNNING``: the outcome that was stored for the job, or ``FINISHED:ABANDONED`` when none was
+stored. Such a job is not resumed.
 
 One-Shot Execution
 ------------------
@@ -361,7 +369,7 @@ abort it.
 
 Job Scheduler Configuration
 ===========================
-NVFLARE comes with a default job scheduler that periodically retrieves jobs waiting to be run from the job store.
+NVFLARE comes with a default job scheduler that picks the next job to run from the jobs waiting in the job store.
 Since job scheduling is subject to resource availability on all clients, a job may fail to be scheduled if required resources
 are unavailable. The scheduler will have to try it again at a later time.
 
