@@ -78,6 +78,10 @@ _ERROR_REGISTRY: Dict[str, Dict[str, str]] = {
         "message": "Study '{study}' has associated jobs and cannot be removed.",
         "hint": "Archive or delete the associated jobs before retrying.",
     },
+    "STUDY_JOBS_UNREADABLE": {
+        "message": "Study '{study}' cannot be removed because stored jobs cannot be read.",
+        "hint": "Repair or delete the unreadable jobs in the job store, then retry.",
+    },
     "INVALID_STUDY_NAME": {
         "message": "Invalid study name '{study}'.",
         "hint": "Use only lowercase letters, numbers, underscores, and hyphens.",

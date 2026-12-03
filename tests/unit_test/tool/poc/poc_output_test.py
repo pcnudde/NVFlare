@@ -499,6 +499,64 @@ class TestPocOutput:
         assert data["error_code"] == "CONNECTION_FAILED"
         assert "--no-wait" in data["hint"]
 
+    @pytest.mark.parametrize("command", ["stop", "prepare", "clean"])
+    def test_refused_shutdown_is_jobs_running_and_keeps_the_workspace(self, capsys, tmp_path, command):
+        """The server refuses the shutdown for unfinished jobs: the handler names them and deletes nothing."""
+        from nvflare.fuel.flare_api.api_spec import JobNotDone
+        from nvflare.tool.poc import poc_commands
+        from nvflare.tool.poc.service_constants import FlareServiceConstants as SC
+
+        workspace = tmp_path / "poc"
+        workspace.mkdir()
+        sentinel = workspace / "keep.txt"
+        sentinel.write_text("kept")
+        project_config = {
+            "name": "example_project",
+            "participants": [
+                {"name": "server", "type": "server"},
+                {"name": "admin@nvidia.com", "type": "admin", "role": "project_admin"},
+                {"name": "site-1", "type": "client"},
+            ],
+        }
+        service_config = {
+            SC.FLARE_SERVER: "server",
+            SC.FLARE_PROJ_ADMIN: "admin@nvidia.com",
+            SC.FLARE_OTHER_ADMINS: [],
+            SC.FLARE_CLIENTS: ["site-1"],
+        }
+        handler, args = {
+            "stop": (poc_commands.stop_poc, MagicMock(service="all", exclude="", no_wait=False)),
+            "prepare": (poc_commands.prepare_poc, self._make_prepare_args(force=True)),
+            "clean": (poc_commands.clean_poc, MagicMock(force=True)),
+        }[command]
+
+        # Only the shutdown helper and the workspace probes are replaced; the stop, prepare and clean code is real.
+        with (
+            patch("nvflare.tool.poc.poc_commands.get_poc_workspace", return_value=str(workspace)),
+            patch("nvflare.tool.poc.poc_commands.setup_service_config", return_value=(project_config, service_config)),
+            patch("nvflare.tool.poc.poc_commands.is_poc_ready", return_value=True),
+            patch("nvflare.tool.poc.poc_commands.is_poc_running", return_value=True),
+            patch(
+                "nvflare.tool.poc.poc_commands.shutdown_system",
+                side_effect=JobNotDone("jobs still running: job-a, job-b"),
+            ) as shutdown,
+            patch("nvflare.tool.poc.poc_commands.prepare_poc_provision") as provision,
+            patch("nvflare.tool.poc.poc_commands._clean_poc_config") as clean_config,
+        ):
+            with pytest.raises(SystemExit) as exc_info:
+                handler(args)
+
+        assert exc_info.value.code == 1
+        data = json.loads(capsys.readouterr().out)
+        assert data["exit_code"] == 1
+        assert data["error_code"] == "JOBS_RUNNING"
+        assert "jobs still running: job-a, job-b" in data["message"]
+        assert "nvflare job abort" in data["hint"]
+        shutdown.assert_called_once()
+        provision.assert_not_called()
+        clean_config.assert_not_called()
+        assert sentinel.read_text() == "kept"
+
     def test_stop_poc_human_output_suppresses_api_shutdown_chatter(self, capsys, monkeypatch, tmp_path):
         from nvflare.tool.cli_output import print_human
         from nvflare.tool.poc.poc_commands import stop_poc

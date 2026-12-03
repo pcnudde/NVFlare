@@ -39,6 +39,9 @@ EXPECTED_CODES = [
     "JOB_ABORTED",
     "JOB_FINISHED_EXCEPTION",
     "JOB_ABANDONED",
+    "JOBS_RUNNING",
+    "STUDY_HAS_JOBS",
+    "STUDY_JOBS_UNREADABLE",
 ]
 
 
@@ -71,6 +74,14 @@ def test_site_not_found_format_substitution():
     entry = ERROR_REGISTRY["SITE_NOT_FOUND"]
     result = entry["message"].format_map({"site": "site-1"})
     assert "site-1" in result
+
+
+@pytest.mark.parametrize("code", ["STUDY_HAS_JOBS", "STUDY_JOBS_UNREADABLE"])
+def test_study_removal_refusals_name_the_study(code):
+    message, hint = get_error(code, study="cancer_research")
+    assert "Study 'cancer_research'" in message
+    assert "cannot be removed" in message
+    assert "retry" in hint
 
 
 def test_internal_error_hint_does_not_reference_verbose():

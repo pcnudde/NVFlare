@@ -34,6 +34,7 @@ import nvflare.lighter
 from nvflare.apis.utils.format_check import name_check
 from nvflare.cli_exception import CLIException
 from nvflare.cli_unknown_cmd_exception import CLIUnknownCmdException
+from nvflare.fuel.flare_api.api_spec import JobNotDone
 from nvflare.fuel.utils.gpu_utils import get_host_gpu_ids
 from nvflare.lighter.constants import CtxKey, PropKey, ProvisionMode
 from nvflare.lighter.prov_utils import prepare_builders, prepare_packager
@@ -1361,6 +1362,9 @@ def prepare_poc(cmd_args):
     except CLIException as e:
         output_error("INVALID_ARGS", exit_code=4, detail=str(e))
         raise SystemExit(4)
+    except JobNotDone as e:
+        output_error("JOBS_RUNNING", exit_code=1, detail=str(e))
+        raise SystemExit(1)
     except Exception as e:
         output_error("INTERNAL_ERROR", exit_code=5, detail=str(e))
         raise SystemExit(5)
@@ -2006,6 +2010,9 @@ def stop_poc(cmd_args):
     except CLIException as e:
         output_error("INVALID_ARGS", exit_code=4, detail=str(e))
         raise SystemExit(4)
+    except JobNotDone as e:
+        output_error("JOBS_RUNNING", exit_code=1, detail=str(e))
+        raise SystemExit(1)
     except TimeoutError as e:
         output_error_message(
             "CONNECTION_FAILED",
@@ -2475,6 +2482,9 @@ def clean_poc(cmd_args):
     except CLIException as e:
         output_error("INVALID_ARGS", exit_code=4, detail=str(e))
         raise SystemExit(4)
+    except JobNotDone as e:
+        output_error("JOBS_RUNNING", exit_code=1, detail=str(e))
+        raise SystemExit(1)
     except Exception as e:
         output_error("INTERNAL_ERROR", exit_code=5, detail=str(e))
         raise SystemExit(5)
