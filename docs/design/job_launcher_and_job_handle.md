@@ -405,6 +405,13 @@ from before its run starts until it has ended. When that process is gone, the jo
 watches nothing when that pid is 0: the parent is outside its pid namespace, as for the first process of a
 container. Such a job process learns that its parent is gone only from the answers to its own requests.
 
+The job process reads its parent pid when its main function starts, after the interpreter and its imports have
+loaded. A parent that ends before that moment is not seen: the job process then watches the process that adopted
+it. A client job in that state runs until the server job ends the run, or until a restarted client parent that
+it reaches answers that it does not track it; a server job is told to stop when it reaches a restarted server.
+
+Evidence: `app/utils.py::monitor_parent_process`, `worker_process.py::main`, `runner_process.py::main`.
+
 No parent adopts a job process after a restart. Handles are held in memory, so a restarted parent calls no method
 on the handle of a job that the earlier process launched:
 

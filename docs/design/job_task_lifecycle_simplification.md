@@ -98,6 +98,11 @@ Server parent:
   outcome wait and the 20 s failed-job grace, the 2 s wait for the report after the exit, the 2 s
   blocking `train.abort`, the 1 s poll of the finalizer. Admission repeats after 1 s only while a
   job waits that the scheduler did not hand out; otherwise it sleeps until it is woken, at most 30 s.
+- The sites of a job that have no client job at its commit are marked `disabled` in its resource
+  statistics, also when the server job completed during its launch.
+- The texts of job process reports, the versions that job processes state and the refusals of a site to
+  a deploy, start or resource check request are cut and kept on one line before they are logged or
+  stored.
 
 Server job:
 
@@ -165,6 +170,13 @@ public snapshot API with its provisioning template entry and preflight check.
 - **A failing `stop_controller` stays logged only.** It does not change the outcome of a job.
 
 Behavior and limits that remain (listed so that nobody mistakes them for defects of this design):
+
+- A job process reads the pid of its parent when its main function starts. A parent that ends in the
+  one to three seconds before that is not seen; the job process then ends with its run, or when a
+  restarted parent that it reaches answers that it does not track it. The launcher does not pass its
+  pid in the environment instead: a launch command that is wrapped so that the job runs on another
+  host or in another pid namespace would hand the job a pid that means nothing there, and the job
+  would stop at once.
 
 - The state of a site reaches the server job with its next probe: up to one client sweep (5 s) plus
   one probe (3 s) after the site changed.

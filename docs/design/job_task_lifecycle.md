@@ -296,7 +296,10 @@ The steps, each of which ends with one event to the record whose reply is the ne
    counts as lost for the start policy, its reservation is canceled at the commit and it gets
    `train.delete_run` at the close.
 5. **Commit.** The reservations of the sites that did not start are canceled, `RUNNING` is written
-   and `JOB_STARTED` is fired. The scheduler takes its slot on that event.
+   and `JOB_STARTED` is fired. The scheduler takes its slot on that event. A server job that reports
+   `COMPLETED` while it is launched leads to the commit without step 4. Either way, each participant
+   that is still deployed, without a client job, is marked `disabled` in the resource statistics of
+   the job.
 
 A step that raises, a site policy that is violated and a stop request that reached the record all
 turn the next step into the **unwind**: the open reservations are canceled, and the run folder with
@@ -567,13 +570,19 @@ Rules that follow:
   `sj_exit.post_run_error` (`exit code <n> after reporting completed`, or `terminated by the server
   after reporting completed` when the server parent killed the process) and the job stays completed.
 - A report whose outcome is not one of `completed`, `aborted`, `execution_exception` is taken as
-  `FINISHED:EXECUTION_EXCEPTION` with the reason `invalid outcome '<x>' reported`.
+  `FINISHED:EXECUTION_EXCEPTION` with the reason `invalid outcome '<x>' reported`, where `<x>` is the
+  outcome as one line of at most 64 characters, or `invalid outcome reported` when that outcome is no text
+  (`job_record.py::invalid_outcome_reason`).
 - A stop request for a job that already has a cause does not change the outcome. It marks the job
   as stopped by request, and a server job that already reported is terminated now. The caller is
   told that the job is ending and with which outcome (section 10.1).
 - The texts of other processes are bounded before they are logged or kept: the reason of a cause to
-  512 characters, the refusal text of a site to a deploy or start request and the detail of a client outcome message to one line
-  of 1024 characters.
+  512 characters; the reason and the detail of a server job report, the refusal text of a site to a
+  deploy, start or resource check request, the detail of a client outcome message and, in the client
+  parent, the reason and the detail of the `STOPPED` report of a client job to one line of 1024
+  characters; the version that a job process states to one line of 64 characters
+  (`reported_text.py::reported_text`: a value that is no text reads as empty, characters that are not
+  printable become spaces). A stated version that is no text counts as no version.
 
 What the server job reports is its own end cause, which is also set once and exists before the
 runner does (`end_cause.py::ProcessEndCause`):
@@ -1162,7 +1171,7 @@ not `COMPLETED` is set, before that cause is stored.
 | client heartbeat | client parent to server parent, request and reply | 10 s (at least 1 s) | 600 s (`heart_beat_timeout`), checked by the client sweep every 5 s | the sweep ends the session of the site and makes the site suspected in every job it takes part in |
 | job heartbeat | client job to server job, no reply | 10 s | none | none. Like every request of a client job, it postpones the loss of a suspected site |
 | probe | server job to server parent, request and reply | 3 s (`check_engine_frequency`), 2 s for the reply | none: no answer changes nothing | the reply carries a stop, or a newer roster |
-| parent pid poll | each job process, local, on the pid of the process that started it | 1 s | n/a | server job: end cause `parent_lost`, at most 10 s for the end sequence. Client job: end cause `parent_lost`, forced exit after 10 s. Nothing is watched when that pid is 0 (the first process of a container) |
+| parent pid poll | each job process, local, on the pid of the process that started it, read when its main function starts | 1 s | n/a | server job: end cause `parent_lost`, at most 10 s for the end sequence. Client job: end cause `parent_lost`, forced exit after 10 s. Nothing is watched when that pid is 0 (the first process of a container) |
 | exit of a job process | the parent, in `handle.wait()` | n/a | n/a | sections 5 and 8.3 |
 
 Evidence: `communicator.py::Communicator.send_heartbeat`, `fed_server.py::BaseServer.remove_dead_clients`,

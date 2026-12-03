@@ -610,7 +610,9 @@ Operators and site configuration
   ``major.minor`` lead must be equal. The server rejects a server job of
   another version, or one that does not state its version, and the job ends
   ``FINISHED:FAILED_TO_RUN``. Rebuild the job images of a server that runs
-  server jobs in containers when the server is upgraded.
+  server jobs in containers when the server is upgraded. A stated version
+  that is not a string counts as no version; the rejection names at most
+  64 characters of a stated version, on one line.
 - The server no longer ends a job because a client site reports that its
   client job failed, crashed or could not be started. It marks the site as
   lost for the job and tells the server job, which applies the site policy
@@ -647,6 +649,9 @@ Operators and site configuration
   breaks and other control characters become spaces. This holds for the
   server log, for ``job_deploy_detail`` in the job meta and for the detail
   of a lost site in the log of the server job (was: the reply body as sent).
+  The same holds for the error that a site returns to a resource check and
+  for the text that it gives when it does not have enough resources, in the
+  server log and in what the job scheduler receives (was: as sent).
 - The settings ``strict_start_job_reply_check``,
   ``client_outcome_wait_timeout`` and
   ``sync_client_jobs_require_previous_report`` are ignored. The server logs
@@ -813,7 +818,9 @@ Operators and site configuration
   of another version, or one that does not state its version, is rejected,
   killed and reported to the server as failed (``version_mismatch``).
   Rebuild the job images of sites that run client jobs in containers when
-  the client is upgraded.
+  the client is upgraded. A stated version that is not a string counts as
+  no version; the rejection names at most 64 characters of a stated
+  version, on one line.
 - A client job ends its run when its client parent answers that it does not
   track it: the client was restarted, or it has started a newer client job
   for the job. A client job tells its parent its status again after every
@@ -1590,7 +1597,14 @@ read these messages.
   repeated until the parent answers it (was: once, without a reply). The
   payload is the cause that ended the run (``outcome``, ``reason``,
   ``detail``, ``time``) (was: ``execution_error`` only). It is not sent for
-  an end that the parent caused itself. The parent answers OK when the
+  an end that the parent caused itself. The parent reads ``reason`` and
+  ``detail`` as one line of at most 1024 characters each (characters that
+  are not printable become spaces, a value that is not a string is read as
+  empty), so the ``reason`` of ``end_cause`` in the job meta has no line
+  break. An ``outcome`` that is not one of the known outcomes gives the
+  reason ``invalid outcome '<outcome>' reported`` with at most 64
+  characters of the outcome on one line, or ``invalid outcome reported``
+  when it is not a string. The parent answers OK when the
   cause is stored with the job, or when it does not track the job, and
   ``SERVICE_UNAVAILABLE`` when it could not store the cause; the reply
   payload can carry ``stop`` and ``detail`` as for ``heartbeat``.
