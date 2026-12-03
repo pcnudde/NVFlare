@@ -725,6 +725,18 @@ def test_async_plan_allows_explicit_site_job_with_smaller_physical_pool(tmp_path
     assert json.loads(meta_path.read_text())[JobMetaKey.MIN_CLIENTS] == 2
 
 
+@pytest.mark.parametrize(
+    "run_status, exit_code, return_code",
+    [(2, 0, 2), (None, 101, 101), (0, 101, 101), (None, 0, 0)],
+    ids=["failed_run", "process_failed_without_status", "process_failed_after_status", "completed"],
+)
+def test_simulator_return_code_is_the_run_status_else_the_exit_code_of_its_process(run_status, exit_code, return_code):
+    runner = SimulatorRunner(job_folder="", workspace="")
+    reported = {} if run_status is None else {"run_status": run_status}
+
+    assert runner._get_return_code(reported, SimpleNamespace(exitcode=exit_code)) == return_code
+
+
 @pytest.fixture
 def simulator_gpu_setup(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)

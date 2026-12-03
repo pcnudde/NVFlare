@@ -22,7 +22,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from nvflare.apis.event_type import EventType
-from nvflare.apis.fl_constant import AdminCommandNames, FLMetaKey
+from nvflare.apis.fl_constant import AdminCommandNames
 from nvflare.apis.fl_exception import UnsafeComponentError
 from nvflare.apis.job_def import JobMetaKey, RunStatus
 from nvflare.apis.job_launcher_spec import JobReturnCode
@@ -563,7 +563,7 @@ def test_handle_monitors_only_its_returned_id_when_job_name_is_shared(tmp_path):
     assert any(f"--name={job_name}" in argv for argv in calls)
 
 
-def test_terminal_accounting_cleans_job_artifacts_and_leaves_generic_rc_file(tmp_path):
+def test_terminal_accounting_cleans_job_artifacts_and_leaves_the_run_folder(tmp_path):
     adapter = Adapter()
     adapter.live = _query(LookupStatus.NOT_FOUND)
     adapter.accounting_id = _query(
@@ -572,14 +572,14 @@ def test_terminal_accounting_cleans_job_artifacts_and_leaves_generic_rc_file(tmp
     )
     manager = _manager(tmp_path, adapter)
     plan = _plan(tmp_path)
-    rc_file = Path(plan.run_dir, FLMetaKey.PROCESS_RC_FILE)
-    rc_file.write_text("0\n", encoding="utf-8")
+    job_output = Path(plan.run_dir, "result.txt")
+    job_output.write_text("kept\n", encoding="utf-8")
     handle = manager.launch(plan)
 
     assert handle.poll() == JobReturnCode.SUCCESS
     assert not os.path.exists(handle.job_dir)
     assert not manager._handles
-    assert rc_file.read_text(encoding="utf-8") == "0\n"
+    assert job_output.read_text(encoding="utf-8") == "kept\n"
 
 
 def test_infrastructure_terminal_state_is_an_infrastructure_error(tmp_path):

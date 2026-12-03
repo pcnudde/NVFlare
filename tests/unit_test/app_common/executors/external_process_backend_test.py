@@ -57,7 +57,6 @@ from nvflare.client.cell.bootstrap import (
 )
 from nvflare.client.cell.defs import CHANNEL, PROTOCOL_VERSION, MsgKey, Topic
 from nvflare.client.config import ConfigKey, ExchangeFormat, TransferType
-from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.data_event.utils import set_scope_property
 from nvflare.fuel.f3.cellnet.defs import CellChannel, MessageHeaderKey
 from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellReturnCode
@@ -3333,6 +3332,7 @@ class TestAcceptedResultSourceFailure:
         backend, _ = _initialized_backend(env, launch_once=True)
         try:
             task, trainer = self._accept_lazy_result(backend, env)
+            run_files = set(os.listdir(env.app_dir))
 
             trainer.process.exit(-signal.SIGKILL)
             failures = self._wait_for_source_failure(env.cell)
@@ -3351,8 +3351,8 @@ class TestAcceptedResultSourceFailure:
             executor = self._wait_for_job_failure(backend)
             executor.system_panic.assert_called_once()
             client_job_exit.assert_not_called()
-            with open(os.path.join(env.app_dir, FLMetaKey.PROCESS_RC_FILE), encoding="utf-8") as f:
-                assert int(f.read()) == ProcessExitCode.EXCEPTION
+            # The panic is the whole failure report: nothing is left in the run folder for a parent to read.
+            assert set(os.listdir(env.app_dir)) <= run_files
 
             backend._fail_accepted_result_source(trainer, task.task_id, "duplicate")
             backend._fail_job_for_lost_result_source("duplicate")
@@ -3421,7 +3421,6 @@ class TestAcceptedResultSourceFailure:
             assert not trainer.source_monitor_thread.is_alive()
             backend._context.executor.system_panic.assert_not_called()
             client_job_exit.assert_not_called()
-            assert not os.path.exists(os.path.join(env.app_dir, FLMetaKey.PROCESS_RC_FILE))
         finally:
             backend.finalize(FLContext())
 
@@ -3439,6 +3438,7 @@ class TestAcceptedResultSourceFailure:
         monkeypatch.setattr(ebp.DownloadService, "notify_source_failure", blocked_source_failure)
         try:
             _, trainer = self._accept_lazy_result(backend, env)
+            run_files = set(os.listdir(env.app_dir))
 
             trainer.process.exit(-signal.SIGKILL)
             assert delivery_started.wait(timeout=1.0)
@@ -3448,8 +3448,8 @@ class TestAcceptedResultSourceFailure:
             executor = self._wait_for_job_failure(backend)
             executor.system_panic.assert_called_once()
             client_job_exit.assert_not_called()
-            with open(os.path.join(env.app_dir, FLMetaKey.PROCESS_RC_FILE), encoding="utf-8") as f:
-                assert int(f.read()) == ProcessExitCode.EXCEPTION
+            # The panic is the whole failure report: nothing is left in the run folder for a parent to read.
+            assert set(os.listdir(env.app_dir)) <= run_files
         finally:
             release_delivery.set()
             backend.finalize(FLContext())

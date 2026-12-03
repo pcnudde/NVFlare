@@ -29,7 +29,7 @@ import numpy as np
 import pytest
 
 from nvflare.apis.dxo import DXO, DataKind
-from nvflare.apis.fl_constant import FLContextKey, FLMetaKey, ReservedKey
+from nvflare.apis.fl_constant import FLContextKey, ReservedKey
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.signal import Signal
 from nvflare.apis.utils.decomposers import flare_decomposers
@@ -39,7 +39,6 @@ from nvflare.app_common.executors.client_api.backend_spec import ClientAPIBacken
 from nvflare.app_common.executors.client_api.external_process_backend import ExternalProcessBackend
 from nvflare.app_common.np.constants import NPConstants
 from nvflare.client.config import ExchangeFormat
-from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.cell import Cell
 from nvflare.fuel.f3.cellnet.core_cell import CoreCell
 from nvflare.fuel.f3.streaming.download_service import OBJ_DOWNLOADER_CHANNEL, OBJ_DOWNLOADER_TOPIC, DownloadService
@@ -315,6 +314,6 @@ def test_real_trainer_death_interrupts_exact_accepted_result_download(external_p
     assert not env.backend._process_group_alive(trainer)
     assert not trainer.result_source_live.is_set()
     assert "DOWNLOAD_RETRY" not in caplog.text
-    assert (env.run_dir / FLMetaKey.PROCESS_RC_FILE).read_text() == str(ProcessExitCode.EXCEPTION)
+    assert not any(env.run_dir.iterdir()), "the panic is the whole failure report"
 
     env.backend.finalize(env.fl_ctx)

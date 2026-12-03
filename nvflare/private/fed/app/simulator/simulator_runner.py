@@ -32,7 +32,6 @@ from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
     ConfigVarName,
     FLContextKey,
-    FLMetaKey,
     JobConstants,
     RunnerTask,
     SiteType,
@@ -496,33 +495,20 @@ class SimulatorRunner(FLComponent):
             process = Process(target=self.run_process, args=(return_dict,))
             process.start()
             process.join()
-            run_status = self._get_return_code(return_dict, process, self.workspace)
+            run_status = self._get_return_code(return_dict, process)
             return run_status
         except KeyboardInterrupt:
             self.logger.info("KeyboardInterrupt, terminate all the child processes.")
             kill_child_processes(os.getpid())
             return -9
 
-    def _get_return_code(self, return_dict, process, workspace):
+    def _get_return_code(self, return_dict, process):
         return_code = return_dict.get("run_status")
         if return_code:
             self.logger.info(f"process run_status: {return_code}")
         else:
-            rc_file = os.path.join(workspace, FLMetaKey.PROCESS_RC_FILE)
-            if os.path.exists(rc_file):
-                try:
-                    with open(rc_file, "r") as f:
-                        return_code = int(f.readline())
-                    os.remove(rc_file)
-                    self.logger.info(f"return_code from process_rc_file: {return_code}")
-                except Exception:
-                    self.logger.warning(
-                        f"Could not get the return_code from {rc_file}, Return the RC from the process:{process.pid}"
-                    )
-                    return_code = process.exitcode
-            else:
-                return_code = process.exitcode
-                self.logger.info(f"return_code from process.exitcode: {return_code}")
+            return_code = process.exitcode
+            self.logger.info(f"return_code from process.exitcode: {return_code}")
         return return_code
 
     def run_process(self, return_dict):

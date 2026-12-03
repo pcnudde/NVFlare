@@ -16,7 +16,6 @@ import threading
 import time
 from typing import List
 
-from nvflare.apis.fl_constant import FLMetaKey
 from nvflare.fuel.common.excepts import ComponentNotAuthorized, ConfigError
 from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.drivers.aio_context import AioContext
@@ -170,7 +169,7 @@ class MainProcessMonitor:
 
         Args:
             main_func: the main function; it is called with ``kwargs``
-            run_dir: the folder of the process return code file
+            run_dir: not used
             shutdown_grace_time: seconds that pending activities get before the cleanup starts; a process whose
                 main function has already stopped its own communication passes 0
             cleanup_grace_time: seconds that the cleanup callbacks get to complete
@@ -189,17 +188,10 @@ class MainProcessMonitor:
                 f"{cls.name}: the mpm.run() method is called from {t.name}: it must be called from the MainThread"
             )
 
-        if not run_dir:
-            run_dir = os.getcwd()
-        rc_file = os.path.join(run_dir, FLMetaKey.PROCESS_RC_FILE)
-
         # call and wait for the main_func to complete
         logger = cls.logger()
         logger.debug(f"=========== {cls.name}: started to run forever")
         try:
-            if os.path.exists(rc_file):
-                os.remove(rc_file)
-
             rc = main_func(**kwargs)
         except ConfigError:
             # already handled
@@ -226,24 +218,7 @@ class MainProcessMonitor:
             logger.warning(f"#### {cls.name}: still running thread {thread.name}")
         logger.info(f"{cls.name}: Good Bye!")
         if leftover:
-            # main_func may return None when it completes without an explicit return
-            # statement; coerce any non-int value to 0 so the parent's int() parse of
-            # _process_rc.txt doesn't fail with ValueError and mislog a successful job
-            # as RC=1.
-            rc_to_write = rc if isinstance(rc, int) else 0
-            try:
-                # A component may have already recorded an authoritative in-run
-                # failure before main_func returned (for example, a panic raised by
-                # an accepted external result source dying). Never replace that
-                # result with main_func's later implicit success value.
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                fd = os.open(rc_file, flags, 0o600)
-                with os.fdopen(fd, "w") as outfile:
-                    outfile.write(f"{rc_to_write}")
-            except FileExistsError:
-                logger.debug(f"Preserving process return code already recorded in {rc_file}")
-            except Exception as ex:
-                logger.debug(f"Failed to write process return code to {rc_file}: {secure_format_exception(ex)}")
-            os._exit(rc_to_write)
+            # A main function that completes without a return statement returns None: the process succeeded.
+            os._exit(rc if isinstance(rc, int) else 0)
 
         return rc

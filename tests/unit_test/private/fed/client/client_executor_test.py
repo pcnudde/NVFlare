@@ -31,7 +31,6 @@ from nvflare.apis.fl_constant import (
     AdminCommandNames,
     ConfigVarName,
     FLContextKey,
-    FLMetaKey,
     JobConstants,
     ReservedKey,
     WorkspaceConstants,
@@ -165,6 +164,13 @@ def _checked(failures):
         return call
 
     return decorate
+
+
+def _exited_handle(code=JobReturnCode.SUCCESS):
+    """The handle of a client job that has exited with the given code."""
+    handle = MagicMock(spec=JobHandleSpec)
+    handle.poll.return_value = code
+    return handle
 
 
 def _engine(executor):
@@ -789,7 +795,7 @@ def test_slow_handoff_preserves_its_report_without_skipping_another_job(tmp_path
             participant_measurements(_participant_summary(job_id=job_id)),
             launch_generation="test-launch",
         )
-        register_run(executor, job_id, MagicMock(), launch_id="test-launch")
+        register_run(executor, job_id, _exited_handle(), launch_id="test-launch")
     manager, ctx = MagicMock(), MagicMock()
     entered, release = threading.Event(), threading.Event()
     read_handoff = client_executor_module.read_terminal_handoff
@@ -805,7 +811,6 @@ def test_slow_handoff_preserves_its_report_without_skipping_another_job(tmp_path
     with (
         ThreadGroup(release) as threads,
         patch.object(client_executor_module, "read_terminal_handoff", slow_read),
-        patch.object(client_executor_module, "get_return_code", return_value=JobReturnCode.SUCCESS),
     ):
         monitor_context = dict(client=client, resource_manager=manager, workspace=str(tmp_path), fl_ctx=ctx)
         caller = threads.start(run_monitor, executor, "job-1", allocated_resource={"gpu": [0]}, **monitor_context)
@@ -940,15 +945,13 @@ def test_stop_after_the_exit_was_observed_signals_nothing(tmp_path):
     run, runtime = runs["job-1"], runtimes["job-1"]
     query_entered, release_query = threading.Event(), threading.Event()
 
-    def slow_query(*_args):
+    def slow_query():
         query_entered.set()
         release_query.wait()
         return ProcessExitCode.UNSAFE_COMPONENT
 
-    with (
-        patch.object(client_executor_module, "get_return_code", side_effect=slow_query),
-        ThreadGroup(release_query),
-    ):
+    runtime.poll = slow_query
+    with ThreadGroup(release_query):
         run.start_monitor()
         runtime.exit()
         assert query_entered.wait(10)
@@ -1144,7 +1147,7 @@ def test_early_outcome_retried_while_the_exit_is_not_confirmed(tmp_path, clock, 
         runtime.exit(JobReturnCode.SUCCESS)
         confirm.wait()
 
-    def query(*_args):
+    def query():
         if not confirm.is_set():
             raise RuntimeError("backend unavailable")
         return JobReturnCode.SUCCESS
@@ -1158,7 +1161,8 @@ def test_early_outcome_retried_while_the_exit_is_not_confirmed(tmp_path, clock, 
     run, runtime = runs["job-1"], runtimes["job-1"]
     interval = executor.job_cleanup_poll_interval
     executor.stop_grace, executor.end_grace = 1.0, 0.0
-    with ThreadGroup(confirm), patch.object(client_executor_module, "get_return_code", side_effect=query):
+    runtime.poll = query
+    with ThreadGroup(confirm):
         run.start_monitor()
         assert run.wait_until_idle() is None
         report_end(executor, "job-1", *RUNNER_FAILED)
@@ -1474,7 +1478,7 @@ def test_start_app_does_not_create_an_unused_client_parent_counter(tmp_path):
         )
 
 
-def test_start_app_removes_pending_process_when_launch_fails(tmp_path):
+def test_start_app_removes_pending_process_when_launch_fails(tmp_path, caplog):
     job_id = "job-1"
     job_meta, _, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
     executor = JobExecutor(client=client)
@@ -1516,6 +1520,9 @@ def test_start_app_removes_pending_process_when_launch_fails(tmp_path):
     assert is_monitor_thread(monitors[0])
     join_thread(monitors[0])
     client.send_request_before_shutdown.assert_not_called()
+    # The start request is answered with the error; the site log names it too.
+    assert f"job {job_id}: no client job was launched" in caplog.text
+    assert "launch failed" in caplog.text
 
 
 @pytest.mark.parametrize("schedule_count", [1, 3])
@@ -2296,7 +2303,7 @@ def test_wait_child_process_reports_terminal_outcome_to_server(report, return_co
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
     job_executor = JobExecutor(client=client)
 
-    job_handle = MagicMock()
+    job_handle = _exited_handle(return_code)
     job_handle.wait.side_effect = lambda: report_end(job_executor, "job-1", *report, detail="how the run ended")
     register_run(job_executor, "job-1", job_handle, status=ClientStatus.STARTED)
 
@@ -2304,15 +2311,14 @@ def test_wait_child_process_reports_terminal_outcome_to_server(report, return_co
     fl_ctx = MagicMock()
     fl_ctx.get_engine.return_value = engine
 
-    with patch("nvflare.private.fed.client.client_executor.get_return_code", return_value=return_code):
-        run_monitor(
-            job_executor,
-            "job-1",
-            client=client,
-            resource_manager=MagicMock(),
-            workspace="/tmp/workspace",
-            fl_ctx=fl_ctx,
-        )
+    run_monitor(
+        job_executor,
+        "job-1",
+        client=client,
+        resource_manager=MagicMock(),
+        workspace="/tmp/workspace",
+        fl_ctx=fl_ctx,
+    )
 
     job_handle.wait.assert_called_once()
 
@@ -2367,6 +2373,23 @@ def test_final_outcome_message_carries_the_exit_code_of_the_handle(tmp_path, rep
     assert final[JobOutcomeMsgKey.FINAL] is True
     assert _ended(client) == ended
     assert final[JobOutcomeMsgKey.CODE] == handle_code
+
+
+def test_final_outcome_message_has_no_code_when_the_handle_ended_with_something_that_is_no_number(tmp_path):
+    """The handle of a custom launcher can return anything: the message stays one that can be sent."""
+    executor, client, runs, runtimes = _stoppable_job(tmp_path)
+    client.send_request_before_shutdown.return_value = server_reply()
+    run = runs["job-1"]
+    run.start_monitor()
+    report_end(executor, "job-1", *COMPLETED)
+
+    runtimes["job-1"].exit(object())
+    join_thread(run.monitor)
+
+    final = _outcome(client)
+    assert final[JobOutcomeMsgKey.FINAL] is True
+    assert _ended(client) == COMPLETED
+    assert final[JobOutcomeMsgKey.CODE] is None
 
 
 def test_outcome_message_has_no_code_while_the_client_job_still_exists(tmp_path):
@@ -2546,28 +2569,6 @@ def test_wait_child_process_without_registration_cannot_remove_credentials(tmp_p
     client.send_request_before_shutdown.assert_not_called()
 
 
-def test_wait_child_process_preserves_launcher_infrastructure_error_over_rc_file(tmp_path):
-    client = MagicMock()
-    client.client_name = "site-1"
-    client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    job_executor = JobExecutor(client=client)
-    job_handle = MagicMock()
-    job_handle.poll.return_value = ProcessExitCode.INFRASTRUCTURE_ERROR
-    register_run(job_executor, "job-1", job_handle)
-    run_dir = tmp_path / "job-1"
-    run_dir.mkdir()
-    rc_file = run_dir / FLMetaKey.PROCESS_RC_FILE
-    rc_file.write_text("0\n", encoding="utf-8")
-    fl_ctx = MagicMock()
-
-    run_monitor(
-        job_executor, "job-1", client=client, resource_manager=MagicMock(), workspace=str(tmp_path), fl_ctx=fl_ctx
-    )
-
-    assert _ended(client) == INFRA_LOST
-    assert not rc_file.exists()
-
-
 @pytest.mark.parametrize(
     ("return_code", "process_status", "abort_requested", "ended"),
     [
@@ -2590,24 +2591,21 @@ def test_wait_child_process_reports_how_the_run_ended(return_code, process_statu
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
     job_executor = JobExecutor(client=client)
 
-    # The kill of a stopped run is repeated after the handle's own poll interval when it has one: a handle
-    # without the spec would bring one that is no number.
-    job_handle = MagicMock(spec=JobHandleSpec)
+    job_handle = _exited_handle(return_code)
     register_run(job_executor, "job-1", job_handle, status=process_status, stop_requested=abort_requested)
 
     engine = MagicMock()
     fl_ctx = MagicMock()
     fl_ctx.get_engine.return_value = engine
 
-    with patch("nvflare.private.fed.client.client_executor.get_return_code", return_value=return_code):
-        run_monitor(
-            job_executor,
-            "job-1",
-            client=client,
-            resource_manager=MagicMock(),
-            workspace="/tmp/workspace",
-            fl_ctx=fl_ctx,
-        )
+    run_monitor(
+        job_executor,
+        "job-1",
+        client=client,
+        resource_manager=MagicMock(),
+        workspace="/tmp/workspace",
+        fl_ctx=fl_ctx,
+    )
 
     client.send_request_before_shutdown.assert_called_once()
     assert _ended(client) == ended
@@ -2621,8 +2619,7 @@ def test_wait_child_process_assembles_only_the_child_handoff():
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
     job_executor = JobExecutor(client=client)
 
-    job_handle = MagicMock()
-    register_run(job_executor, "job-1", job_handle, status=ClientStatus.STARTED)
+    register_run(job_executor, "job-1", _exited_handle(), status=ClientStatus.STARTED)
     engine = MagicMock()
     fl_ctx = MagicMock()
     fl_ctx.get_engine.return_value = engine
@@ -2632,12 +2629,9 @@ def test_wait_child_process_assembles_only_the_child_handoff():
         captured.update(kwargs)
         return {}
 
-    with (
-        patch("nvflare.private.fed.client.client_executor.get_return_code", return_value=JobReturnCode.SUCCESS),
-        patch(
-            "nvflare.private.fed.client.client_executor.assemble_participant_summary",
-            side_effect=assemble_report,
-        ),
+    with patch(
+        "nvflare.private.fed.client.client_executor.assemble_participant_summary",
+        side_effect=assemble_report,
     ):
         run_monitor(
             job_executor,
@@ -2664,8 +2658,7 @@ def test_wait_child_process_cleans_up_when_terminal_outcome_report_fails():
     client.send_request_before_shutdown.side_effect = fail_request
     job_executor = JobExecutor(client=client)
 
-    job_handle = MagicMock()
-    register_run(job_executor, "job-1", job_handle)
+    register_run(job_executor, "job-1", _exited_handle())
     resource_manager = MagicMock()
     resource_manager.free_resources.side_effect = lambda **_kwargs: order.append("free")
 
@@ -2678,12 +2671,9 @@ def test_wait_child_process_cleans_up_when_terminal_outcome_report_fails():
         assert job_id in job_executor._deleting_runs
         order.append("retire")
 
-    with (
-        patch("nvflare.private.fed.client.client_executor.get_return_code", return_value=JobReturnCode.SUCCESS),
-        patch(
-            "nvflare.private.fed.client.client_executor.retire_job_traffic",
-            side_effect=retire_while_fenced,
-        ),
+    with patch(
+        "nvflare.private.fed.client.client_executor.retire_job_traffic",
+        side_effect=retire_while_fenced,
     ):
         run_monitor(
             job_executor,
@@ -2711,7 +2701,7 @@ def test_wait_child_process_releases_before_handoff_and_terminal_request(return_
     client.client_name = "site-1"
     client.send_request_before_shutdown.side_effect = lambda **_kwargs: order.append("send")
     job_executor = JobExecutor(client=client)
-    job_handle = MagicMock()
+    job_handle = _exited_handle(return_code)
     job_handle.wait.side_effect = lambda: order.append("wait")
     register_run(job_executor, "job-1", job_handle)
     resource_manager = MagicMock()
@@ -2730,7 +2720,6 @@ def test_wait_child_process_releases_before_handoff_and_terminal_request(return_
         order.append("retire")
 
     with (
-        patch("nvflare.private.fed.client.client_executor.get_return_code", return_value=return_code),
         patch(
             "nvflare.private.fed.client.client_executor._build_participant_resource_report",
             side_effect=lambda **_kwargs: order.append("handoff") or b"{}",
@@ -2768,16 +2757,12 @@ def test_wait_child_process_still_reports_outcome_when_resource_report_fails():
     client.client_name = "site-1"
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
     job_executor = JobExecutor(client=client)
-    job_handle = MagicMock()
-    register_run(job_executor, "job-1", job_handle, status=ClientStatus.STOPPED)
+    register_run(job_executor, "job-1", _exited_handle(), status=ClientStatus.STOPPED)
     fl_ctx = MagicMock()
 
-    with (
-        patch("nvflare.private.fed.client.client_executor.get_return_code", return_value=JobReturnCode.SUCCESS),
-        patch(
-            "nvflare.private.fed.client.client_executor._build_participant_resource_report",
-            side_effect=RuntimeError("bad handoff"),
-        ),
+    with patch(
+        "nvflare.private.fed.client.client_executor._build_participant_resource_report",
+        side_effect=RuntimeError("bad handoff"),
     ):
         run_monitor(
             job_executor,
@@ -2800,22 +2785,20 @@ def test_wait_child_process_skips_terminal_outcome_after_client_communication_st
     client.client_name = "site-1"
     client.send_request_before_shutdown.return_value = None
     job_executor = JobExecutor(client=client)
-    job_handle = MagicMock()
-    register_run(job_executor, "job-1", job_handle)
+    register_run(job_executor, "job-1", _exited_handle())
 
     engine = MagicMock()
     fl_ctx = MagicMock()
     fl_ctx.get_engine.return_value = engine
 
-    with patch("nvflare.private.fed.client.client_executor.get_return_code", return_value=JobReturnCode.SUCCESS):
-        run_monitor(
-            job_executor,
-            "job-1",
-            client=client,
-            resource_manager=MagicMock(),
-            workspace="/tmp/workspace",
-            fl_ctx=fl_ctx,
-        )
+    run_monitor(
+        job_executor,
+        "job-1",
+        client=client,
+        resource_manager=MagicMock(),
+        workspace="/tmp/workspace",
+        fl_ctx=fl_ctx,
+    )
 
     client.send_request_before_shutdown.assert_called_once()
     assert not is_registered(job_executor, "job-1")
@@ -3703,7 +3686,7 @@ def test_supervise_does_not_spin(tmp_path, clock):
     interval = executor.job_cleanup_poll_interval
     queries = []
 
-    def query(*_args):
+    def query():
         queries.append(clock.monotonic())
         if len(queries) <= 2:
             raise RuntimeError("backend unavailable")
@@ -3712,19 +3695,19 @@ def test_supervise_does_not_spin(tmp_path, clock):
     executor.stop_job("job-1", STOP_REASON)
     wait_for(lambda: runtime.exited.is_set() and run.cancel.done.is_set())
     started = clock.monotonic()
-    with patch.object(client_executor_module, "get_return_code", side_effect=query):
-        run.start_monitor()
-        for attempt in (1, 2):
-            wait_for(lambda: len(queries) == attempt)
-            run.wait_until_sleeping_for(interval)
-            # A wake-up that changes nothing sends the monitor back to sleep for the rest of the interval.
-            clock.advance(4)
-            run.wake_monitor()
-            run.wait_until_sleeping_for(interval - 4)
-            assert len(queries) == attempt
-            clock.advance(interval - 4)
-            run.wake_monitor()
-        join_thread(run.monitor)
+    runtime.poll = query
+    run.start_monitor()
+    for attempt in (1, 2):
+        wait_for(lambda: len(queries) == attempt)
+        run.wait_until_sleeping_for(interval)
+        # A wake-up that changes nothing sends the monitor back to sleep for the rest of the interval.
+        clock.advance(4)
+        run.wake_monitor()
+        run.wait_until_sleeping_for(interval - 4)
+        assert len(queries) == attempt
+        clock.advance(interval - 4)
+        run.wake_monitor()
+    join_thread(run.monitor)
 
     assert queries == [started, started + interval, started + 2 * interval]
     assert all(timeout is None or timeout > 0 for timeout in run.sleeps)
@@ -4230,6 +4213,52 @@ def test_failed_observation_is_retried_after_the_poll_interval(tmp_path, clock):
     resources.free_resources.assert_called_once()
     assert executor.get_run_processes_keys() == []
     assert find_job_cert(str(tmp_path / "job-1")) is None
+
+
+@pytest.mark.parametrize(
+    "poll_interval, retried_after",
+    [
+        (3.0, 3.0),
+        (2, 2),
+        (0, 17.0),
+        (-1.0, 17.0),
+        (float("inf"), 17.0),
+        (float("nan"), 17.0),
+        ("5", 17.0),
+        (True, 17.0),
+        (None, 17.0),
+    ],
+)
+def test_poll_interval_of_a_handle_is_used_only_when_it_is_a_positive_finite_number(
+    tmp_path, clock, poll_interval, retried_after
+):
+    """Any other value of a custom handle must not end the monitor or make it spin: the site setting is used."""
+    executor, client, runs, runtimes = _stoppable_job(tmp_path)
+    executor.job_cleanup_poll_interval = 17.0
+    run, runtime = runs["job-1"], runtimes["job-1"]
+    runtime.poll_interval = poll_interval
+    observations = []
+
+    def wait():
+        observations.append(threading.current_thread())
+        if len(observations) == 1:
+            raise RuntimeError("backend unavailable")
+        ControlledRuntime.wait(runtime)
+
+    runtime.wait = wait
+    with ThreadGroup(runtime.exited):
+        run.start_monitor()
+        run.wait_until_sleeping_for(retried_after)
+        assert len(observations) == 1
+
+        clock.advance(retried_after)
+        run.wake_monitor()
+        assert runtime.wait_entered.wait(WAIT_TIMEOUT)
+        runtime.exit(JobReturnCode.SUCCESS)
+        join_thread(run.monitor)
+
+    assert len(observations) == 2
+    assert run.released
 
 
 @pytest.mark.parametrize("release_error", [False, True])

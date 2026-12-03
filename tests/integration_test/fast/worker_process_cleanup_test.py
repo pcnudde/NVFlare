@@ -27,7 +27,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from nvflare.apis.fl_constant import FLMetaKey
 from nvflare.apis.signal import Signal
 from nvflare.app_opt.job_launcher import workspace_cell_transfer
 from nvflare.fuel.common.exit_codes import ProcessExitCode
@@ -216,7 +215,6 @@ def test_escaping_runner_exception_cancels_work_or_uses_mpm_fallback(tmp_path, f
         assert int((run_dir / "returned_from_mpm").read_text()) == ProcessExitCode.EXCEPTION
         assert "Cleanup did not complete within" not in result.stderr
     else:
-        assert int((run_dir / FLMetaKey.PROCESS_RC_FILE).read_text()) == ProcessExitCode.EXCEPTION
         assert not (run_dir / "fallback_cleanup").exists()
         assert not (run_dir / "returned_from_mpm").exists()
         assert "Cleanup did not complete within" in result.stderr

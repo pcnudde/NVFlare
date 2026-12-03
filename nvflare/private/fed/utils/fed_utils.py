@@ -28,7 +28,7 @@ from nvflare.apis.app_validation import AppValidationKey, AppValidator
 from nvflare.apis.client import Client
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLContext
-from nvflare.apis.fl_constant import ConfigVarName, FLContextKey, FLMetaKey, JobConstants, SiteType, WorkspaceConstants
+from nvflare.apis.fl_constant import ConfigVarName, FLContextKey, JobConstants, SiteType, WorkspaceConstants
 from nvflare.apis.fl_exception import UnsafeComponentError
 from nvflare.apis.job_def import JobMetaKey
 from nvflare.apis.job_launcher_spec import JobLauncherSpec
@@ -36,7 +36,6 @@ from nvflare.apis.utils.decomposers import flare_decomposers
 from nvflare.apis.workspace import Workspace
 from nvflare.app_common.decomposers import common_decomposers
 from nvflare.app_common.widgets.component_path_authorizer import ComponentPathAuthorizer
-from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.cell import Cell
 from nvflare.fuel.f3.stats_pool import CsvRecordHandler, StatsPoolManager
 from nvflare.fuel.sec.audit import AuditService
@@ -556,26 +555,6 @@ def get_target_names(targets):
         if name not in target_names:
             target_names.append(name)
     return target_names
-
-
-def get_return_code(job_handle, job_id, workspace, logger):
-    launcher_return_code = job_handle.poll()
-    return_code = launcher_return_code
-    run_dir = os.path.join(workspace, job_id)
-    rc_file = os.path.join(run_dir, FLMetaKey.PROCESS_RC_FILE)
-    if os.path.exists(rc_file):
-        try:
-            with open(rc_file, "r") as f:
-                return_code = int(f.readline())
-            os.remove(rc_file)
-        except Exception as e:
-            logger.warning(
-                f"Could not get the return code from {rc_file} of the job:{job_id}, "
-                f"falling back to the return code from the job_handle:{job_handle}: {secure_format_exception(e)}"
-            )
-    if launcher_return_code == ProcessExitCode.INFRASTRUCTURE_ERROR:
-        return launcher_return_code
-    return return_code
 
 
 def wait_for_cell_connection(

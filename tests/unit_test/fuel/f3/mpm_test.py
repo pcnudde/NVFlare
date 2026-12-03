@@ -11,14 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from nvflare.apis.fl_constant import FLMetaKey
 from nvflare.fuel.common.excepts import ComponentNotAuthorized, ConfigError
 from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.mpm import MainProcessMonitor
@@ -102,13 +100,14 @@ def _fake_thread(name, daemon):
     return t
 
 
-class TestMainProcessMonitorReturnCode:
-    """Regression tests for FLARE-2976.
+def _fail_publication():
+    raise RuntimeError("result publication failed")
 
-    When an ext_process job's main_func returns implicitly (None) and non-daemon
-    threads are still alive at shutdown, MPM used to write the literal string "None"
-    to _process_rc.txt. The parent then did int("None") -> ValueError and mislogged a
-    successful job as RC=1. The value written must always be an int the parent can parse.
+
+class TestForcedExitCode:
+    """A process that still has a non-daemon thread after its shutdown is forced to exit.
+
+    The exit code is all that its parent gets from it, so it must be the return code of the main function.
     """
 
     def setup_method(self):
@@ -123,7 +122,7 @@ class TestMainProcessMonitorReturnCode:
     def _run(self, run_dir, main_func):
         main_thread = _fake_thread("MainThread", daemon=False)
         # a non-daemon, non-MainThread worker (e.g. cellnet conn_mgr / frame_mgr pool)
-        # still alive at shutdown is what forces the rc-file write + immediate-exit path
+        # still alive at shutdown is what forces the exit
         lingering = _fake_thread("cellnet-worker", daemon=False)
 
         with (
@@ -136,53 +135,30 @@ class TestMainProcessMonitorReturnCode:
             MainProcessMonitor.run(main_func, run_dir=str(run_dir))
         return force_exit
 
-    def _run_and_read_rc(self, run_dir, main_func):
-        rc_file = os.path.join(str(run_dir), FLMetaKey.PROCESS_RC_FILE)
-        self._run(run_dir, main_func)
-        with open(rc_file) as f:
-            return f.read().strip()
+    @pytest.mark.parametrize(
+        "main_func, exit_code",
+        [
+            (lambda: None, 0),  # a main function without a return statement completed
+            (lambda: 103, 103),
+            (lambda: "done", 0),
+            (_fail_publication, ProcessExitCode.EXCEPTION),
+        ],
+        ids=["implicit_none", "int_return_code", "non_int_return", "unhandled_error"],
+    )
+    def test_forced_exit_code_is_the_return_code_of_the_main_function(self, tmp_path, main_func, exit_code):
+        force_exit = self._run(tmp_path, main_func)
 
-    def test_implicit_none_return_writes_parseable_zero(self, tmp_path):
-        content = self._run_and_read_rc(tmp_path, lambda: None)
-        # must be int-parseable (not "None") and represent success
-        assert int(content) == 0
+        force_exit.assert_called_once_with(exit_code)
 
-    def test_int_return_code_is_preserved(self, tmp_path):
-        # a real exit code (e.g. ProcessExitCode.CONFIG_ERROR == 103) must pass through unchanged
-        content = self._run_and_read_rc(tmp_path, lambda: 103)
-        assert int(content) == 103
+    def test_forced_exit_leaves_the_run_folder_as_it_is(self, tmp_path):
+        result = tmp_path / "result.txt"
+        result.write_text("kept")
 
-    def test_non_int_return_is_coerced(self, tmp_path):
-        # any other non-int return value also stays int-parseable
-        content = self._run_and_read_rc(tmp_path, lambda: "done")
-        assert int(content) == 0
+        force_exit = self._run(tmp_path, lambda: 103)
 
-    def test_unhandled_publication_failure_writes_nonzero_exit_code(self, tmp_path):
-        def _fail_publication():
-            raise RuntimeError("result publication failed")
-
-        content = self._run_and_read_rc(tmp_path, _fail_publication)
-        assert int(content) == ProcessExitCode.EXCEPTION
-
-    def test_implicit_return_does_not_overwrite_authoritative_in_run_failure(self, tmp_path):
-        rc_file = os.path.join(str(tmp_path), FLMetaKey.PROCESS_RC_FILE)
-
-        def _record_failure_then_return():
-            with open(rc_file, "w") as outfile:
-                outfile.write(f"{ProcessExitCode.EXCEPTION}")
-
-        force_exit = self._run(tmp_path, _record_failure_then_return)
-
-        with open(rc_file) as infile:
-            assert int(infile.read().strip()) == ProcessExitCode.EXCEPTION
-        force_exit.assert_called_once_with(0)
-
-    def test_force_exit_does_not_depend_on_rc_file(self, tmp_path):
-        def _fail_publication():
-            raise RuntimeError("result publication failed")
-
-        force_exit = self._run(tmp_path / "missing", _fail_publication)
-        force_exit.assert_called_once_with(ProcessExitCode.EXCEPTION)
+        force_exit.assert_called_once_with(103)
+        assert [path.name for path in tmp_path.iterdir()] == ["result.txt"]
+        assert result.read_text() == "kept"
 
 
 @pytest.mark.parametrize("completed", [True, False])
@@ -297,7 +273,6 @@ def test_thread_grace_joins_stragglers_before_force_exit(cleanup_monitor, monkey
         assert warnings == ""
         force_exit.assert_not_called()
         assert rc == 7
-        assert not (tmp_path / FLMetaKey.PROCESS_RC_FILE).exists()
 
 
 def test_no_thread_grace_by_default(cleanup_monitor, monkeypatch, tmp_path):

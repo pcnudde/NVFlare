@@ -56,7 +56,6 @@ from nvflare.client.cell.bootstrap import (
     write_bootstrap_config,
 )
 from nvflare.client.cell.defs import CHANNEL, PROTOCOL_VERSION, SESSION_CONTROL_TIMEOUT, MsgKey, Topic
-from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.defs import CellChannel, MessageHeaderKey
 from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellReturnCode
 from nvflare.fuel.f3.cellnet.fqcn import FQCN
@@ -73,7 +72,7 @@ from nvflare.private.fed.resource_stats.message_traffic import (
     register_external_trainer,
     retire_external_trainer,
 )
-from nvflare.security.logging import secure_format_exception, secure_format_traceback
+from nvflare.security.logging import secure_format_traceback
 from nvflare.utils.job_launcher_utils import add_custom_dir_to_path
 from nvflare.utils.process_utils import log_subprocess_output, prepare_subprocess_command
 
@@ -190,7 +189,6 @@ class ExternalProcessBackend(CellBackendBase):
     def __init__(self):
         super().__init__()
         self._connect_url: Optional[str] = None
-        self._run_dir: Optional[str] = None
         self._app_dir: Optional[str] = None
         self._custom_dir: Optional[str] = None
         self._active_launch: Optional[_TrainerSession] = None
@@ -237,7 +235,6 @@ class ExternalProcessBackend(CellBackendBase):
             workspace = fl_ctx.get_prop(FLContextKey.WORKSPACE_OBJECT)
             if workspace is None:
                 raise RuntimeError("workspace/job id not available in fl_ctx")
-            self._run_dir = workspace.get_run_dir(self._job_id)
             self._app_dir = workspace.get_app_dir(self._job_id)
             self._custom_dir = workspace.get_app_custom_dir(self._job_id)
 
@@ -1374,14 +1371,13 @@ class ExternalProcessBackend(CellBackendBase):
             return True
 
     def _fail_job_for_lost_result_source(self, reason: str) -> None:
-        """Fail the run through normal CJ teardown with a reportable process code."""
+        """Fail the run through normal CJ teardown: the panic is what the client job reports as its end."""
         with self._lifecycle_lock:
             if self._terminal_intent != _TERMINAL_INTENT_FAILURE or self._failure_panic_sent:
                 return
             self._failure_panic_sent = True
         self._latch_abort(reason)
         self.logger.critical(f"{reason}; failing the client job because the lazy result cannot be recovered")
-        self._write_process_exit_code(ProcessExitCode.EXCEPTION)
         try:
             # The panic handler records why the run ends and then triggers the run abort signal. A signal
             # triggered here first could end the run as a plain stop.
@@ -1390,23 +1386,10 @@ class ExternalProcessBackend(CellBackendBase):
         except Exception:
             self.logger.error(f"failed to publish fatal result-source event: {secure_format_traceback()}")
             # Without the panic only the run signal releases ClientRunner, so that its finally path can
-            # archive workspace results and preserve the reportable RC file.
+            # archive workspace results.
             run_abort_signal = self._run_abort_signal
             if run_abort_signal is not None and not run_abort_signal.triggered:
                 run_abort_signal.trigger(reason)
-
-    def _write_process_exit_code(self, return_code: int) -> None:
-        """Preserve a reportable code across launchers that normalize nonzero child exits."""
-        run_dir = self._run_dir
-        if not run_dir:
-            self.logger.error("cannot record client job failure: run directory is unavailable")
-            return
-        rc_file = os.path.join(run_dir, FLMetaKey.PROCESS_RC_FILE)
-        try:
-            with open(rc_file, "w", encoding="utf-8") as f:
-                f.write(str(return_code))
-        except Exception as e:
-            self.logger.error(f"cannot record client job failure in {rc_file}: {secure_format_exception(e)}")
 
     def _send_task_ready(self, trainer: _TrainerSession, task_message: dict, abort_signal: Signal) -> Tuple[str, Any]:
         """Send TASK_READY until reply, cancelling on abort, closure, process death, or deadline."""

@@ -70,7 +70,7 @@ from nvflare.private.fed.resource_stats.handoff import (
 from nvflare.private.fed.resource_stats.measurements import ordered_issues
 from nvflare.private.fed.resource_stats.message_traffic import retire_job_traffic
 from nvflare.private.fed.utils.end_cause import EndOutcome, ProcessEndCause
-from nvflare.private.fed.utils.fed_utils import get_job_launcher, get_return_code, job_process_version_error
+from nvflare.private.fed.utils.fed_utils import get_job_launcher, job_process_version_error
 from nvflare.private.fed.utils.job_cert_utils import remove_job_cert
 from nvflare.security.logging import secure_format_exception, secure_log_traceback
 from nvflare.utils.job_launcher_utils import has_cj_resource_spec, validate_cj_execution_lifetime
@@ -117,7 +117,7 @@ class CJReport:
 class _Call:
     """One blocking launcher call on its own daemon thread, so that a stuck backend blocks nothing else."""
 
-    def __init__(self, operation: Callable[[], object], wake: threading.Event):
+    def __init__(self, operation: Callable[[], object], wake: threading.Event, name: str):
         self.error: Optional[BaseException] = None
         self.done = threading.Event()
         self.done_at: Optional[float] = None
@@ -136,7 +136,7 @@ class _Call:
             else:
                 finish()
 
-        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread = threading.Thread(target=run, name=name, daemon=True)
         try:
             self.thread.start()
         except BaseException as e:
@@ -703,8 +703,8 @@ class JobExecutor(ClientExecutor):
                     retire_job_traffic(self.client.cell, run.job_id)
                     self.runs.pop(run.job_id)
         run.accepted.set()
+        self.logger.error(f"job {run.job_id}: no client job was launched: {text}")
         if not in_reply:
-            self.logger.error(f"job {run.job_id}: no client job was launched: {text}")
             if cp_failure:
                 self._record_cp_stop(run, ClientEndReason.LAUNCH_FAILED, text)
             self._release(run, ex, None, "")
@@ -978,7 +978,7 @@ class JobExecutor(ClientExecutor):
             return  # it has exited: never signal it
         if ex.cancel_since is None:
             ex.cancel_since = now
-        ex.cancel = _Call(ex.handle.terminate, run.wake)
+        ex.cancel = _Call(ex.handle.terminate, run.wake, f"cj-terminate-{run.job_id}")
 
     def _record_cp_stop(self, run: _Run, reason: str, text: str) -> None:
         """A stop that the client parent itself decided: the client job is killed now."""
@@ -1041,7 +1041,11 @@ class JobExecutor(ClientExecutor):
             return self._release(run, ex, code, why_not)
 
     def _retry_interval(self, ex: _Execution) -> float:
-        return getattr(ex.handle, "poll_interval", self.job_cleanup_poll_interval)
+        """Seconds after which a launcher call that failed or had no effect is made again."""
+        interval = getattr(ex.handle, "poll_interval", None)
+        if isinstance(interval, (int, float)) and not isinstance(interval, bool) and 0 < interval < math.inf:
+            return interval
+        return self.job_cleanup_poll_interval
 
     def _supervise_guarded(self, run: _Run, ex: _Execution):
         """Supervise one execution; the run is never left without its observer."""
@@ -1079,7 +1083,7 @@ class JobExecutor(ClientExecutor):
                 if ex.observe is not None and ex.observe.failed and now >= ex.observe.done_at + interval:
                     ex.observe = None
                 if ex.observe is None:
-                    ex.observe = _Call(ex.handle.wait, run.wake)
+                    ex.observe = _Call(ex.handle.wait, run.wake, f"cj-wait-{job_id}")
                 exited = ex.observe.ok
                 if (
                     not exited
@@ -1094,7 +1098,7 @@ class JobExecutor(ClientExecutor):
             cancelling = cancel is not None and not cancel.done.is_set()
             if exited and not cancelling and now >= poll_retry_at:
                 try:
-                    code = get_return_code(ex.handle, job_id, run.workspace, self.logger)
+                    code = ex.handle.poll()
                 except Exception as e:
                     poll_retry_at = now + interval
                     log_once("cannot query CJ result", e)
@@ -1260,7 +1264,8 @@ class JobExecutor(ClientExecutor):
         Args:
             code: what the job handle returned for the client job that ended; None while the client job
                 still exists and for a run that never had one. It is there for an operator who reads the
-                message: the server acts on the outcome and the reason only.
+                message: the server acts on the outcome and the reason only. A handle may return anything:
+                only a number is sent.
         """
         result, reason, detail = outcome
         return {
@@ -1269,7 +1274,7 @@ class JobExecutor(ClientExecutor):
             JobOutcomeMsgKey.REASON: reason,
             JobOutcomeMsgKey.DETAIL: detail,
             JobOutcomeMsgKey.FINAL: final,
-            JobOutcomeMsgKey.CODE: code,
+            JobOutcomeMsgKey.CODE: code if isinstance(code, int) else None,
         }
 
     def _send_outcome(self, job_id: str, payload: dict) -> Tuple[bool, Optional[dict]]:
