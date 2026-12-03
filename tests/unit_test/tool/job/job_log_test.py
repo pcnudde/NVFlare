@@ -24,6 +24,7 @@ from nvflare.fuel.flare_api.api_spec import (
     InternalError,
     InvalidTarget,
     JobNotFound,
+    JobNotRunning,
     NoConnection,
 )
 from nvflare.tool import cli_output
@@ -181,6 +182,47 @@ class TestJobLogHuman:
         assert envelope["error_code"] == "JOB_NOT_RUNNING"
         assert "abc123" in envelope["message"]
         assert "{job_id}" not in envelope["message"]
+
+    def test_log_job_that_is_ending_reports_job_not_running(self, capsys):
+        """The stored status is still RUNNING but the server refuses the command: JOB_NOT_RUNNING, exit 1."""
+        from nvflare.tool.job.job_cli import cmd_job_log
+
+        args = _make_args(level="DEBUG")
+        mock_sess = self._make_session(status="RUNNING")
+        mock_sess.configure_job_log.side_effect = JobNotRunning("job abc123 is not running")
+
+        with patch("nvflare.tool.job.job_cli._session", side_effect=self._fake_session(mock_sess)):
+            with pytest.raises(SystemExit) as exc_info:
+                cmd_job_log(args)
+
+        assert exc_info.value.code == 1
+        mock_sess.configure_job_log.assert_called_once_with("abc123", "DEBUG", target="all")
+        envelope = json.loads(capsys.readouterr().out)
+        assert envelope["status"] == "error"
+        assert envelope["exit_code"] == 1
+        assert envelope["error_code"] == "JOB_NOT_RUNNING"
+        assert "abc123" in envelope["message"]
+        assert "the job is ending: its server job process no longer runs" in envelope["message"]
+
+    def test_log_job_that_is_ending_does_not_emit_success_when_output_error_is_mocked(self):
+        from nvflare.tool.job.job_cli import cmd_job_log
+
+        args = _make_args(level="DEBUG")
+        mock_sess = self._make_session(status="RUNNING")
+        mock_sess.configure_job_log.side_effect = JobNotRunning("job abc123 is not running")
+
+        with patch("nvflare.tool.job.job_cli._session", side_effect=self._fake_session(mock_sess)):
+            with patch("nvflare.tool.cli_output.output_error") as output_error:
+                with patch("nvflare.tool.cli_output.output_ok") as output_ok:
+                    cmd_job_log(args)
+
+        output_error.assert_called_once_with(
+            "JOB_NOT_RUNNING",
+            exit_code=1,
+            job_id="abc123",
+            detail="the job is ending: its server job process no longer runs",
+        )
+        output_ok.assert_not_called()
 
     def test_log_job_not_found_exits_1(self, capsys):
         """JobNotFound → JOB_NOT_FOUND, exit 1."""

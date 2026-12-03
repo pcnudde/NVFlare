@@ -2406,6 +2406,7 @@ def cmd_job_log(cmd_args):
         InternalError,
         InvalidTarget,
         JobNotFound,
+        JobNotRunning,
         NoConnection,
         NoReply,
     )
@@ -2472,6 +2473,14 @@ def cmd_job_log(cmd_args):
             job_id=cmd_args.job_id,
             detail=f"searched study '{study}'",
             hint=_job_not_found_hint(study),
+        )
+        return
+    except JobNotRunning:
+        output_error(
+            "JOB_NOT_RUNNING",
+            exit_code=1,
+            job_id=cmd_args.job_id,
+            detail="the job is ending: its server job process no longer runs",
         )
         return
     except Exception as e:
