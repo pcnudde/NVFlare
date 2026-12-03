@@ -34,7 +34,7 @@ from enum import Enum
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from nvflare.apis.client import Client
-from nvflare.apis.job_def import Job, RunStatus, is_terminal_job_status
+from nvflare.apis.job_def import Job, JobMetaKey, RunStatus, is_terminal_job_status
 from nvflare.apis.job_launcher_spec import JobHandleSpec
 from nvflare.apis.job_scheduler_spec import DispatchInfo
 from nvflare.fuel.common.exit_codes import ProcessExitCode
@@ -61,11 +61,6 @@ ARCHIVE_RETRY_BUDGET = 60.0  # how long a failing close step is repeated before 
 
 # The pause before a close is repeated doubles from one second up to the cap; a close can fail without limit.
 _CLOSE_RETRY_DOUBLINGS = math.ceil(math.log2(CLOSE_RETRY_CAP))
-
-# Job meta keys of the facts that outlive the server parent process
-END_CAUSE_META_KEY = "end_cause"
-SJ_EXIT_META_KEY = "sj_exit"
-ARCHIVE_META_KEY = "archive"
 
 # The reason code with which a site reports that it rejected the job as unsafe
 CLIENT_REASON_UNSAFE_JOB = "unsafe_job"
@@ -147,7 +142,7 @@ class EndCause:
     def to_meta(self) -> dict:
         """Returns the job meta update that stores this cause."""
         return {
-            END_CAUSE_META_KEY: {
+            JobMetaKey.END_CAUSE.value: {
                 "status": self.status.value,
                 "reason": self.reason,
                 "source": self.source.value,
@@ -158,7 +153,7 @@ class EndCause:
     @staticmethod
     def from_meta(job_meta: Mapping) -> Optional["EndCause"]:
         """Returns the cause stored in a job meta; None when there is none or it cannot be used."""
-        stored = job_meta.get(END_CAUSE_META_KEY)
+        stored = job_meta.get(JobMetaKey.END_CAUSE.value)
         if not isinstance(stored, dict):
             return None
         try:
@@ -711,7 +706,7 @@ class PersistCause:
 
 @dataclass(frozen=True)
 class PersistSJExit:
-    value: dict  # for SJ_EXIT_META_KEY
+    value: dict  # for JobMetaKey.SJ_EXIT
 
 
 @dataclass(frozen=True)
@@ -794,7 +789,7 @@ EXIT_NOT_OBSERVED = "server restarted before the server job exit was observed"
 
 
 def _stored_archive_state(job_meta: Mapping) -> Optional[ArchiveState]:
-    stored = job_meta.get(ARCHIVE_META_KEY)
+    stored = job_meta.get(JobMetaKey.ARCHIVE.value)
     if not isinstance(stored, dict):
         return None
     try:
@@ -804,7 +799,7 @@ def _stored_archive_state(job_meta: Mapping) -> Optional[ArchiveState]:
 
 
 def _sj_exit_was_observed(job_meta: Mapping) -> bool:
-    stored = job_meta.get(SJ_EXIT_META_KEY)
+    stored = job_meta.get(JobMetaKey.SJ_EXIT.value)
     return isinstance(stored, dict) and stored.get("presumed") is False
 
 

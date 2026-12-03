@@ -25,19 +25,17 @@ from typing import Callable, Optional
 import pytest
 
 from nvflare.apis.client import Client
-from nvflare.apis.job_def import Job, RunStatus
+from nvflare.apis.job_def import Job, JobMetaKey, RunStatus
 from nvflare.apis.job_scheduler_spec import DispatchInfo
 from nvflare.fuel.common.exit_codes import ProcessExitCode
+from nvflare.private.defs import ClientEndReason
 from nvflare.private.fed.server.job_record import (
-    ARCHIVE_META_KEY,
     ARCHIVE_RETRY_BUDGET,
     CLIENT_REASON_UNSAFE_JOB,
     CLOSE_RETRY_CAP,
-    END_CAUSE_META_KEY,
     EXIT_NOT_OBSERVED,
     MAX_REASON_LENGTH,
     NOT_TRACKED,
-    SJ_EXIT_META_KEY,
     STOP_SOURCES,
     TERMINATE_AT_KILL_DEADLINE,
     TERMINATE_FOR_CLEANUP,
@@ -1270,6 +1268,10 @@ def test_site_is_suspected_from_the_launch_of_the_server_job_on():
     assert (h.site("site-1").state, h.site("site-1").suspect) == (SiteState.DEPLOYED, RosterReason.NO_SESSION)
 
 
+def test_unsafe_job_reason_is_the_code_that_a_client_job_reports():
+    assert CLIENT_REASON_UNSAFE_JOB == ClientEndReason.UNSAFE_JOB
+
+
 @pytest.mark.parametrize(
     "reason, lost", [(CLIENT_REASON_UNSAFE_JOB, RosterReason.UNSAFE_JOB), ("crashed", RosterReason.CJ_ENDED)]
 )
@@ -2223,13 +2225,13 @@ def test_insert_boot_refuses_when_a_record_exists():
 def _meta(archive="none", cause=True, sj_exit=None):
     meta = {"status": "RUNNING"}
     if archive is not None:
-        meta[ARCHIVE_META_KEY] = {"state": archive, "detail": ""} if isinstance(archive, str) else archive
+        meta[JobMetaKey.ARCHIVE.value] = {"state": archive, "detail": ""} if isinstance(archive, str) else archive
     if cause is True:
         meta.update(_stored_cause().to_meta())
     elif cause is not None:
-        meta[END_CAUSE_META_KEY] = cause
+        meta[JobMetaKey.END_CAUSE.value] = cause
     if sj_exit is not None:
-        meta[SJ_EXIT_META_KEY] = sj_exit
+        meta[JobMetaKey.SJ_EXIT.value] = sj_exit
     return meta
 
 
@@ -2252,7 +2254,7 @@ ABANDON = BootAction(BootKind.ABANDON)
         # 2: no usable end cause
         (_meta(cause=None, sj_exit=OBSERVED_EXIT), ABANDON),
         (_meta(archive="stored", cause=None), ABANDON),
-        (_meta(cause={**_stored_cause().to_meta()[END_CAUSE_META_KEY], "status": "RUNNING"}), ABANDON),
+        (_meta(cause={**_stored_cause().to_meta()[JobMetaKey.END_CAUSE.value], "status": "RUNNING"}), ABANDON),
         # 3: the workspace is in the job store
         (_meta(archive="stored"), REMOVE_SOURCES),
         (_meta(archive="done", sj_exit=OBSERVED_EXIT), REMOVE_SOURCES),
@@ -2298,7 +2300,7 @@ def test_end_cause_meta_round_trip():
     meta = cause.to_meta()
 
     assert meta == {
-        END_CAUSE_META_KEY: {
+        JobMetaKey.END_CAUSE.value: {
             "status": "FINISHED:ABORTED",
             "reason": "aborted by admin@nvidia.com",
             "source": "admin_abort",
@@ -2353,9 +2355,9 @@ VALID_CAUSE = {"status": "FINISHED:ABORTED", "reason": "why", "source": "admin_a
     ],
 )
 def test_end_cause_that_cannot_be_used_is_no_cause(stored):
-    assert EndCause.from_meta({END_CAUSE_META_KEY: VALID_CAUSE}) is not None
+    assert EndCause.from_meta({JobMetaKey.END_CAUSE.value: VALID_CAUSE}) is not None
 
-    assert EndCause.from_meta({END_CAUSE_META_KEY: stored}) is None
+    assert EndCause.from_meta({JobMetaKey.END_CAUSE.value: stored}) is None
     assert EndCause.from_meta({}) is None
 
 

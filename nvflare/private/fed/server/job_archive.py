@@ -27,7 +27,6 @@ import os
 import posixpath
 import shutil
 import zipfile
-from enum import Enum
 from typing import Collection, Dict, List, Mapping, Set, Tuple
 
 from nvflare.apis.client import ClientDictKey
@@ -37,19 +36,12 @@ from nvflare.apis.job_def import ALL_SITES, Job, JobMetaKey
 from nvflare.apis.job_def_manager_spec import JobDefManagerSpec
 from nvflare.apis.workspace import Workspace
 from nvflare.private.fed.server.job_outputs import link_job_outputs
+from nvflare.private.fed.server.job_record import ArchiveState
 from nvflare.private.fed.utils.fed_utils import extract_participants
 from nvflare.private.fed.utils.job_cert_utils import remove_job_cert
 from nvflare.security.logging import secure_format_exception
 
 logger = logging.getLogger(__name__)
-
-
-class ArchiveState(str, Enum):
-    NONE = "none"
-    STORED = "stored"  # the workspace is in the job store; its sources may still be on disk
-    DONE = "done"
-    SKIPPED = "skipped"
-    FAILED = "failed"
 
 
 def archive_meta(state: ArchiveState, detail: str = "") -> dict:

@@ -25,7 +25,7 @@ from nvflare.apis.impl.job_def_manager import SimpleJobDefManager
 from nvflare.apis.workspace import Workspace
 from nvflare.app_common.storages.filesystem_storage import FilesystemStorage
 from nvflare.fuel.utils.zip_utils import get_all_file_paths
-from nvflare.private.fed.server import job_archive
+from nvflare.private.fed.server import job_archive, job_record
 from nvflare.private.fed.server.job_archive import (
     ArchiveState,
     archive_meta,
@@ -73,6 +73,11 @@ def _warnings(caplog):
         for record in caplog.records
         if record.name == job_archive.__name__ and record.levelno == logging.WARNING
     ]
+
+
+def test_archive_state_is_one_class():
+    """The job record compares archive states by identity, so the archive must return the record's own members."""
+    assert job_archive.ArchiveState is job_record.ArchiveState
 
 
 def test_save_workspace_skips_duplicate_missing_sources(tmp_path, caplog):
