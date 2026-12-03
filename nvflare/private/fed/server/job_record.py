@@ -429,6 +429,7 @@ class RecordView:
     accepts_site_events: bool
     job_clients: list  # the client dicts of the participants
     unstarted_sites: frozenset  # names of the sites that never got a job process
+    unhealthy: Mapping[str, str]  # participant name to the RosterReason of its loss or standing suspicion
 
 
 def _view(s: JobRecord) -> RecordView:
@@ -458,6 +459,7 @@ def _view(s: JobRecord) -> RecordView:
         accepts_site_events=s.accepts_site_events,
         job_clients=client_dicts(s),
         unstarted_sites=frozenset(site.name for site in s.sites.values() if site.state in _NEVER_STARTED),
+        unhealthy={site.name: site.lost or site.suspect for site in s.sites.values() if site.lost or site.suspect},
     )
 
 
@@ -1073,6 +1075,11 @@ class JobRegistry:
         with self._cond:
             self._accepting = False
             return [job_id for job_id, s in self._records.items() if not s.published]
+
+    def accepts_claims(self) -> bool:
+        """Whether a job can still be claimed: False for good once admission was closed."""
+        with self._cond:
+            return self._accepting
 
     def blocking_shutdown(self) -> list[str]:
         """Returns the jobs that a shutdown has to wait for: not published and not stopped by request."""

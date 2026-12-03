@@ -581,6 +581,19 @@ class ConfigVarName:
     # server: validity in days of the per-job certificates issued at job deploy
     JOB_CERT_VALID_DAYS = "job_cert_valid_days"
 
+    # server: seconds that the client jobs of a completed job get to end by themselves and to report, before the
+    # server tells them to stop and closes the job without their reports. Set in the server's resources or
+    # startup config.
+    CLIENT_END_GRACE = "client_end_grace"
+
+    # server: seconds from a stop request until the server job process is killed. Set in the server's resources
+    # or startup config.
+    SERVER_JOB_STOP_TIMEOUT = "server_job_stop_timeout"
+
+    # server: seconds that a server job process that reported its outcome gets to end by itself (END_RUN handlers,
+    # log and result upload) before it is killed. Set in the server's resources or startup config.
+    SERVER_JOB_END_TIMEOUT = "server_job_end_timeout"
+
     # customized nvflare decomposers module name
     DECOMPOSER_MODULE = "nvflare_decomposers"
 

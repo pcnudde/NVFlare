@@ -14,6 +14,7 @@
 
 """The job lifecycle fakes must behave as the tests built on them assume."""
 
+import os
 import threading
 import time
 import uuid
@@ -38,6 +39,7 @@ from nvflare.private.defs import RequestHeader, TrainingTopic
 from nvflare.private.fed.server.admin import check_client_replies
 from nvflare.private.fed.server.fed_server import FederatedServer
 from nvflare.private.fed.server.message_send import ClientReply
+from nvflare.private.fed.utils.job_cert_utils import find_job_cert
 from nvflare.private.scheduler_constants import ShareableHeader
 from tests.job_lifecycle_test_utils import (
     COMPLETED,
@@ -46,9 +48,14 @@ from tests.job_lifecycle_test_utils import (
     FakeTransport,
     Gate,
     HarnessClock,
+    RecordingEvents,
+    RunnerRig,
+    Spawner,
     SPScenario,
     StoreProbe,
     Timeline,
+    run_close,
+    run_due,
 )
 from tests.timing_utils import WAIT_TIMEOUT, ThreadGroup, join_thread, wait_for
 
@@ -551,6 +558,17 @@ def test_transport_logs_every_request_in_order_with_its_target(timeline):
     assert timeline.details(DEPLOY, site="site-2") == [{"site": "site-2", "job_id": "job-1"}]
 
 
+def test_transport_logs_the_reason_that_a_request_to_a_site_states(timeline):
+    transport = FakeTransport(timeline)
+    requests = site_requests(TrainingTopic.ABORT, sites=("site-1",))
+    requests["site-1"].set_header(RequestHeader.REASON, "aborted by admin")
+
+    transport.to_sites(requests)
+
+    abort = f"cp:{TrainingTopic.ABORT}"
+    assert transport.sent(abort) == [{"kind": abort, "site": "site-1", "job_id": "job-1", "reason": "aborted by admin"}]
+
+
 def all_answered_without_error(replies):
     return check_client_replies(replies, list(SITES), "send the request", strict=True) == []
 
@@ -606,6 +624,266 @@ def test_transport_holds_a_call_after_logging_it_and_before_answering_it(timelin
 
     assert held == [DEPLOY]
     assert [set(replies) for replies in answered] == [set(SITES)]
+
+
+def test_transport_silent_site_sends_no_reply_which_the_server_takes_as_a_timeout(timeline):
+    transport = FakeTransport(timeline)
+    transport.silence(f"cp:{TrainingTopic.START_JOB}", "site-2")
+
+    replies = site_replies(transport, TrainingTopic.START_JOB)
+
+    assert [reply.reply is None for reply in replies] == [False, True]
+    assert check_client_replies(replies, list(SITES), "start the job", strict=True) == ["site-2"]
+    assert [sent["site"] for sent in transport.sent(f"cp:{TrainingTopic.START_JOB}")] == list(SITES)
+    # Only that kind of request is not answered.
+    assert all_answered_without_error(site_replies(transport, TrainingTopic.ABORT))
+
+
+def test_transport_failing_kind_raises_once_the_requests_are_logged(timeline):
+    transport = FakeTransport(timeline)
+    transport.fail(DEPLOY, RuntimeError("cell closed"))
+    transport.fail(SJ_ABORT, OSError("no route"))
+
+    with pytest.raises(RuntimeError, match="cell closed"):
+        transport.to_sites(site_requests(TrainingTopic.DEPLOY))
+    with pytest.raises(OSError, match="no route"):
+        transport.to_server_job("job-1", AdminCommandNames.ABORT)
+
+    assert [sent["kind"] for sent in transport.sent()] == [DEPLOY, DEPLOY, SJ_ABORT]
+    assert all_answered_without_error(site_replies(transport, TrainingTopic.START_JOB))
+
+
+def fire_job_event(events, event_type, job_id):
+    fl_ctx = FLContext()
+    fl_ctx.set_prop(FLContextKey.EVENT_DATA, {JOB_ID: job_id}, private=True, sticky=False)
+    events.handle_event(event_type, fl_ctx)
+
+
+def test_recording_events_keeps_the_job_events_with_their_job_and_firing_thread(timeline):
+    events = RecordingEvents(timeline)
+
+    fire_job_event(events, EventType.JOB_STARTED, "job-1")
+    fire_job_event(events, EventType.SYSTEM_START, "job-1")
+    with ThreadGroup() as workers:
+        join_thread(workers.start(fire_job_event, events, EventType.JOB_COMPLETED, "job-2"))
+    fire_job_event(events, EventType.JOB_ABORTED, "job-1")
+
+    test_thread = threading.current_thread().name
+    assert [(event_type, job_id) for event_type, job_id, _ in events.fired] == [
+        (EventType.JOB_STARTED, "job-1"),
+        (EventType.JOB_COMPLETED, "job-2"),
+        (EventType.JOB_ABORTED, "job-1"),
+    ]
+    assert [thread == test_thread for _, _, thread in events.fired] == [True, False, True]
+    assert events.of("job-1") == [EventType.JOB_STARTED, EventType.JOB_ABORTED]
+    assert timeline.kinds(job_id="job-1") == [f"event:{EventType.JOB_STARTED}", f"event:{EventType.JOB_ABORTED}"]
+
+
+def test_recording_events_gate_holds_the_thread_that_fires_the_event(timeline):
+    events = RecordingEvents(timeline)
+    gate = events.gate(EventType.JOB_COMPLETED)
+    fired = []
+
+    def fire(event_type):
+        fire_job_event(events, event_type, "job-1")
+        fired.append(event_type)
+
+    fire(EventType.JOB_STARTED)
+    with ThreadGroup(gate.release) as workers:
+        workers.start(fire, EventType.JOB_COMPLETED)
+        assert gate.entered.wait(WAIT_TIMEOUT)
+        # The event is recorded when its handler is entered, and the thread that fires it is held there.
+        assert events.of("job-1") == [EventType.JOB_STARTED, EventType.JOB_COMPLETED]
+        assert fired == [EventType.JOB_STARTED]
+        gate.release.set()
+
+    assert fired == [EventType.JOB_STARTED, EventType.JOB_COMPLETED]
+
+
+def test_spawner_holds_each_start_until_the_test_runs_it_on_its_own_thread():
+    spawner = Spawner()
+    ran = []
+
+    def target(*args):
+        ran.append((threading.current_thread().name, args))
+
+    spawner("sj-watch-job-1", target, "job-1")
+    spawner("sj-terminate-job-1", target, "job-1", "kill deadline")
+    spawner("sj-watch-job-2", target, "job-2")
+
+    assert spawner.started == ["sj-watch-job-1", "sj-terminate-job-1", "sj-watch-job-2"]
+    assert spawner.held("sj-watch-") == ["sj-watch-job-1", "sj-watch-job-2"]
+    assert ran == []
+
+    assert spawner.run("sj-watch-") == 2
+
+    test_thread = threading.current_thread().name
+    assert ran == [(test_thread, ("job-1",)), (test_thread, ("job-2",))]
+    assert spawner.held() == ["sj-terminate-job-1"]
+    # A start runs once.
+    assert spawner.run("sj-watch-") == 0
+    assert spawner.started == ["sj-watch-job-1", "sj-terminate-job-1", "sj-watch-job-2"]
+
+
+def test_spawner_with_a_thread_group_runs_each_start_on_a_thread_the_group_owns():
+    release = threading.Event()
+    ran = []
+
+    def target(name):
+        assert release.wait(WAIT_TIMEOUT)
+        ran.append((name, threading.current_thread() is threading.main_thread()))
+
+    with ThreadGroup(release) as workers:
+        spawner = Spawner(workers)
+        spawner("job-close", target, "job-close")
+        assert spawner.started == ["job-close"] and spawner.held() == []
+        assert len(workers.threads) == 1 and ran == []
+
+    assert ran == [("job-close", False)]
+
+
+class _Deadlines:
+    """A registry and runner as ``run_due`` and ``run_close`` use them."""
+
+    def __init__(self, due=(), closable=()):
+        self.registry = self
+        self.ticked = []
+        self.closed = []
+        self._due = list(due)
+        self._closable = list(closable)
+
+    def due(self):
+        due, self._due = self._due, []
+        return due
+
+    def closable(self):
+        return self._closable.pop(0) if self._closable else None
+
+    def _tick(self, job_ids):
+        self.ticked.append(list(job_ids))
+
+    def _close_one(self, job_id):
+        self.closed.append(job_id)
+
+
+def test_run_due_hands_the_jobs_whose_deadline_passed_to_the_finalizer_step():
+    runner = _Deadlines(due=["job-1", "job-2"])
+
+    assert run_due(runner) == 2
+    assert run_due(runner) == 0
+
+    assert runner.ticked == [["job-1", "job-2"], []]
+
+
+def test_run_close_closes_job_after_job_until_none_is_ready():
+    runner = _Deadlines(closable=["job-1", "job-2"])
+
+    assert run_close(runner) == 2
+    assert run_close(runner) == 0
+
+    assert runner.closed == ["job-1", "job-2"]
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    rig = RunnerRig(tmp_path, monkeypatch, sites=SITES)
+    try:
+        yield rig
+    finally:
+        rig.close()
+
+
+def test_rig_does_nothing_and_moves_no_time_until_the_test_acts(rig):
+    job_id = rig.submit()
+    started = time.monotonic()
+
+    assert rig.spawner.held() == ["job-admission", "job-finalizer", "job-close"]
+    assert rig.status(job_id) == RunStatus.SUBMITTED
+    assert rig.sent() == [] and rig.registry.views() == []
+
+    rig.admit()
+
+    assert rig.status(job_id) == RunStatus.RUNNING
+    assert rig.spawner.held() == ["job-admission", "job-finalizer", "job-close", f"sj-watch-{job_id}"]
+    # A stored time is read from the wall clock, a deadline from the other one; neither moved.
+    assert rig.clock.monotonic() == 1000.0 and rig.wall() == 1000.0 + RunnerRig.WALL_AHEAD
+    assert time.monotonic() - started < WAIT_TIMEOUT
+
+
+def test_rig_runs_what_a_test_does_during_a_step_once_while_the_step_is_in_flight(rig):
+    first, second = rig.submit(), rig.submit()
+    seen = []
+    for step in ("check", "deploy", "launch_sj", "start_clients"):
+        rig.during(step, lambda step=step: seen.append((step, rig.status(first), len(rig.sent()))))
+
+    rig.admit()
+    rig.admit()
+
+    # The requests of a step are out when its action runs, and none of them is answered yet.
+    assert seen == [
+        ("check", RunStatus.SUBMITTED, 2),
+        ("deploy", RunStatus.DISPATCHED, 2),
+        ("launch_sj", RunStatus.DISPATCHED, 4),
+        ("start_clients", RunStatus.DISPATCHED, 6),
+    ]
+    assert (rig.status(first), rig.status(second)) == (RunStatus.RUNNING, RunStatus.RUNNING)
+
+
+def test_rig_deploy_answers_as_the_deploy_of_a_job_does(rig):
+    rig.transport.refuse(DEPLOY, "site-2", "no space")
+    job_id = rig.submit()
+    job = rig.store.get_job(job_id, FLContext())
+    fl_ctx = rig.engine.new_context()
+
+    ok, failed, clients = rig._deploy_job(job, {"server": None, "site-1": None, "site-2": None, "site-3": None}, fl_ctx)
+
+    assert (ok, failed) == ({"site-1"}, {"site-2": "no space", "site-3": "not registered"})
+    assert [client.name for client in clients] == ["site-1"]
+    assert fl_ctx.get_prop(FLContextKey.JOB_DEPLOY_DETAIL) == [
+        "site-1: OK",
+        "site-2: no space",
+        "site-3: not registered",
+    ]
+    assert os.path.isdir(rig.run_dir(job_id)) and find_job_cert(rig.run_dir(job_id)) is not None
+
+
+def test_rig_deploy_that_fails_leaves_its_detail_on_the_context_as_the_deploy_of_a_job_does(rig):
+    rig.deploy_error = RuntimeError("server app cannot be deployed")
+    job = rig.store.get_job(rig.submit(), FLContext())
+    fl_ctx = rig.engine.new_context()
+
+    with pytest.raises(RuntimeError, match="server app cannot be deployed"):
+        rig._deploy_job(job, {"server": None, "site-1": None}, fl_ctx)
+
+    assert fl_ctx.get_prop(FLContextKey.JOB_DEPLOY_DETAIL) == ["server: server app cannot be deployed"]
+
+
+def test_rig_site_that_logged_out_has_no_session_and_one_that_registered_again_a_new_one(rig):
+    old_token = rig.token("site-2")
+
+    rig.register("site-2")
+    rig.logout("site-1")
+
+    assert rig.token("site-2") != old_token
+    assert [client.name for client in rig.engine.get_clients()] == ["site-2"]
+    assert rig.engine.get_client_from_name("site-2").token == rig.token("site-2")
+    assert rig.engine.get_client_from_name("site-1") is None
+
+
+def test_rig_server_job_threads_run_when_the_test_runs_them(rig):
+    job_id = rig.run_job()
+    rig.stop(job_id)
+    rig.clock.advance(1000.0)
+    assert rig.run_due() == 1
+
+    assert rig.sj(job_id).terminate_calls == 0 and rig.view(job_id).sj_live
+    rig.run_sj_threads()
+
+    # The kill, and then the watcher that sees the exit it caused.
+    assert rig.sj(job_id).terminate_calls == 1
+    assert rig.view(job_id).sj_exit.code == JobReturnCode.ABORTED
+    assert rig.run_close() == 1
+    assert rig.status(job_id) == RunStatus.FINISHED_ABORTED
 
 
 @pytest.fixture

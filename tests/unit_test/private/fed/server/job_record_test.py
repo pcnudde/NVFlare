@@ -2082,13 +2082,32 @@ def test_view_shows_the_record():
         view.published = True
 
 
+def test_view_names_the_participants_that_are_suspected_or_lost_with_the_reason():
+    h = _Harness(*CLAIMED, _deployed(), _launched())
+    assert h.registry.view(JOB_ID).unhealthy == {}
+
+    h.run(_clients_started(ok=("site-1",), failed={"site-2": "no gpu"}, no_reply=("site-3",)), Started(True))
+    assert h.registry.view(JOB_ID).unhealthy == {
+        "site-2": RosterReason.START_FAILED,
+        "site-3": RosterReason.START_NO_REPLY,
+    }
+
+    h.run(SiteHeartbeat("site-3", lists_job=True), ClientReport("site-1", "run_ended", "completed", final=False))
+    assert h.registry.view(JOB_ID).unhealthy == {
+        "site-1": RosterReason.CJ_ENDED,
+        "site-2": RosterReason.START_FAILED,
+    }
+
+
 def test_begin_claim_is_refused_after_close_admission_and_claimed_false_drops_the_record():
     h = _Harness()
     h.track("job-2", *RUNNING)
     h.track("job-3", *DONE)
+    assert h.registry.accepts_claims()
 
     assert h.registry.close_admission() == [JOB_ID, "job-2"]
 
+    assert not h.registry.accepts_claims()
     assert not h.registry.begin_claim(_new_record("job-4"))
     assert not h.registry.has("job-4")
     # A claim that began before stays tracked until its outcome is known.

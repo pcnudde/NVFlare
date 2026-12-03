@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The steps that take a scheduled job to its sites and start its server job process.
+"""Job admission: takes a queued job to its sites and starts its job processes.
 
-``deploy_job`` unpacks the job's apps on the server, issues the job credentials and asks the client sites to deploy
-their app. ``launch_server_job`` starts the server job process of a deployed job through the job launcher.
+``JobAdmission`` asks the scheduler for the next job, claims it in the job store and takes it through the
+admission steps of its job record. ``deploy_job`` unpacks the job's apps on the server, issues the job credentials
+and asks the client sites to deploy their app. ``launch_server_job`` starts the server job process of a deployed
+job through the job launcher.
 """
 
 import copy
@@ -23,16 +25,27 @@ import json
 import logging
 import os
 import shlex
+import shutil
+import threading
 import uuid
-from typing import Callable, Tuple
+from enum import Enum
+from typing import Callable, Dict, Iterable, List, Sequence, Set, Tuple
 
 from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.client import Client
 from nvflare.apis.event_type import EventType
-from nvflare.apis.fl_constant import AdminCommandNames, ConnPropKey, FLContextKey, SecureTrainConst, SiteType
+from nvflare.apis.fl_constant import (
+    AdminCommandNames,
+    ConnPropKey,
+    FLContextKey,
+    SecureTrainConst,
+    SiteType,
+    SystemComponents,
+)
 from nvflare.apis.fl_context import FLContext
-from nvflare.apis.job_def import ALL_SITES, Job
+from nvflare.apis.job_def import ALL_SITES, Job, JobMetaKey, RunStatus
 from nvflare.apis.job_launcher_spec import JobHandleSpec, JobLauncherSpec, JobProcessArgs
+from nvflare.apis.job_scheduler_spec import DispatchInfo
 from nvflare.apis.utils.fl_context_utils import generate_log_message
 from nvflare.apis.workspace import Workspace
 from nvflare.fuel.f3.cellnet.fqcn import FQCN
@@ -42,6 +55,28 @@ from nvflare.lighter.utils import verify_folder_signature
 from nvflare.private.admin_defs import Message, MsgHeader, ReturnCode
 from nvflare.private.defs import AUTH_CLIENT_NAME_FOR_SJ, RequestHeader, TrainingTopic
 from nvflare.private.fed.resource_stats.handoff import LAUNCH_GENERATION_OPTION
+from nvflare.private.fed.server.admin import check_client_replies
+from nvflare.private.fed.server.job_archive import archive_meta
+from nvflare.private.fed.server.job_record import (
+    ArchiveState,
+    Claimed,
+    ClientsStarted,
+    Commit,
+    Deploy,
+    Deployed,
+    Done,
+    Drop,
+    JobRecord,
+    LaunchSJ,
+    Site,
+    SJLaunched,
+    StartClients,
+    Started,
+    StepFailed,
+    Unwind,
+    Unwound,
+)
+from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.utils.app_deployer import AppDeployer
 from nvflare.private.fed.utils.fed_utils import (
     extract_participants,
@@ -53,10 +88,16 @@ from nvflare.private.fed.utils.job_cert_utils import (
     JobCertError,
     load_job_cert_issuer,
     pack_job_cert_header,
+    remove_job_cert,
     write_job_cert,
 )
+from nvflare.security.logging import secure_format_exception, secure_log_traceback
 
 logger = logging.getLogger(__name__)
+
+# Seconds
+ADMISSION_RETRY_INTERVAL = 1.0  # until the scheduler is asked again while jobs wait that it did not hand out
+ADMISSION_IDLE_RESCAN = 30.0  # until the job store is read again when nothing told admission to look
 
 
 def _make_deploy_message(job: Job, app_data, app_name, fl_ctx: FLContext) -> Message:
@@ -342,3 +383,305 @@ def launch_server_job(job: Job, fl_ctx: FLContext) -> Tuple[JobHandleSpec, str]:
         fl_ctx.set_prop(FLContextKey.ARGS, parent_args, private=True, sticky=False)
     logger.info(f"Launch job_id: {job.job_id}  with job launcher: {type(job_launcher)} ")
     return job_handle, generation
+
+
+def send_to_sites(engine, sites: Iterable[str], request: Message) -> None:
+    """Sends an admin request to those of the sites that have a session now. Replies are not waited for."""
+    requests = {}
+    for name in sites:
+        client = engine.get_client_from_name(name)
+        if client is not None and client.token:
+            requests[client.token] = request
+    if requests:
+        with engine.new_context() as fl_ctx:
+            engine.server.admin_server.send_requests(requests, fl_ctx, timeout_secs=0.0, optional=True)
+
+
+def claim_meta(job: Job) -> dict:
+    """Returns the job meta that is stored with the claim of a job.
+
+    Every key that describes one run of the job starts anew, so that nothing an earlier claim of the job left
+    behind is taken for the state of this run. The schedule keys are those the scheduler set on the job.
+    """
+    schedule_keys = (JobMetaKey.SCHEDULE_COUNT, JobMetaKey.LAST_SCHEDULE_TIME, JobMetaKey.SCHEDULE_HISTORY)
+    return {
+        JobMetaKey.END_CAUSE.value: None,
+        JobMetaKey.SJ_EXIT.value: None,
+        **archive_meta(ArchiveState.NONE),
+        **{key.value: job.meta[key.value] for key in schedule_keys if key.value in job.meta},
+    }
+
+
+def _error_text(reply: Message) -> str:
+    body = reply.body
+    if isinstance(body, str) and body:
+        return body
+    return f"return code {reply.get_header(MsgHeader.RETURN_CODE)}"
+
+
+def _sort_start_replies(
+    job_id: str, sites: Sequence[str], replies: List[ClientReply]
+) -> Tuple[Set[str], Dict[str, str], Set[str]]:
+    """Sorts the sites that were asked to start a job by their reply.
+
+    Returns: (sites that started the job, error text of each site that refused, sites that did not answer).
+        A site that has no session, and so was not asked, did not answer.
+    """
+    replies_by_site = {reply.client_name: reply for reply in replies}
+    started, refused, silent = set(), {}, set()
+    for site in sites:
+        reply = replies_by_site.get(site)
+        if reply is None:
+            silent.add(site)
+            continue
+        try:
+            unanswered = check_client_replies([reply], [site], f"start job ({job_id})", strict=True)
+        except RuntimeError:
+            refused[site] = _error_text(reply.reply)
+            continue
+        if unanswered:
+            silent.add(site)
+        else:
+            started.add(site)
+    return started, refused, silent
+
+
+class PassResult(Enum):
+    """What an admission pass found, which decides when the next pass runs."""
+
+    ADMITTED = 1  # a job was taken from the queue: look for the next one at once
+    PENDING = 2  # jobs wait that the scheduler did not hand out: ask it again soon
+    IDLE = 3  # nothing to admit until a job is stored or a site connects
+
+
+class JobAdmission:
+    def __init__(self, runner):
+        """Takes queued jobs, one at a time, from the job store to their running job processes.
+
+        A job is claimed by a record in the runner's registry followed by the write of its DISPATCHED status;
+        from then on every step (deploy, launch of the server job process, start of the client job processes,
+        the write of the RUNNING status) ends with an event to the record, whose reply is the next step. A
+        stop that reaches the record meanwhile, and a failing step, turn the next step into the unwind.
+
+        Args:
+            runner: the JobRunner that owns the registry, the engine and the resource statistics
+        """
+        self._runner = runner
+        self._fl_ctx = None
+        self._wake = threading.Event()
+        self._steps = {
+            Deploy: self._deploy,
+            LaunchSJ: self._launch_sj,
+            StartClients: self._start_clients,
+            Commit: self._commit,
+            Unwind: self._unwind,
+        }
+
+    def start(self, fl_ctx: FLContext) -> None:
+        """Starts the admission thread.
+
+        Args:
+            fl_ctx: the context that every admission pass works with
+        """
+        self._fl_ctx = fl_ctx
+        self._runner._spawn("job-admission", self._loop)
+
+    def wake(self) -> None:
+        """Makes the admission thread look for a job to admit now."""
+        self._wake.set()
+
+    def _loop(self) -> None:
+        while True:
+            result = self._guarded_pass()
+            if result is not PassResult.ADMITTED:
+                self._wake.wait(ADMISSION_RETRY_INTERVAL if result is PassResult.PENDING else ADMISSION_IDLE_RESCAN)
+                self._wake.clear()
+
+    def _guarded_pass(self) -> PassResult:
+        try:
+            return self._pass()
+        except Exception as e:
+            logger.error(f"job admission pass failed: {secure_format_exception(e)}")
+            secure_log_traceback(logger)
+            return PassResult.PENDING
+
+    def _pass(self) -> PassResult:
+        """Admits at most one job."""
+        runner, fl_ctx = self._runner, self._fl_ctx
+        engine, scheduler = runner.engine, runner.scheduler
+        if not runner.registry.accepts_claims() or scheduler is None or not engine.get_clients():
+            return PassResult.IDLE
+        job_manager = self._job_manager()
+        candidates = job_manager.get_jobs_to_schedule(fl_ctx)
+        if not candidates:
+            return PassResult.IDLE
+        job, sites = scheduler.schedule_job(job_manager=job_manager, job_candidates=candidates, fl_ctx=fl_ctx)
+        if not job:
+            return PassResult.PENDING
+        self._admit(job, sites, fl_ctx)
+        return PassResult.ADMITTED
+
+    def _admit(self, job: Job, sites: Dict[str, DispatchInfo], fl_ctx: FLContext) -> None:
+        runner, job_id = self._runner, job.job_id
+        logger.info(f"Got the job: {job_id} from the scheduler to run")
+        fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, job_id, sticky=False)
+        # The detail of the job before this one is replaced: a reserved, sticky prop cannot be removed.
+        fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, [])
+        client_sites = [name for name in sites if name != SiteType.SERVER]
+        record = JobRecord(job=job, sites={name: Site(name, sites[name]) for name in client_sites})
+        if not runner.registry.begin_claim(record):
+            logger.info(f"Job: {job_id} is not admitted: the server takes no job any more")
+            self._cancel_reservations(job_id, sites, client_sites, fl_ctx)
+            return
+
+        claimed = False
+        try:
+            # The record is in the registry before the status is written, so a stop cannot miss the job.
+            claimed = self._job_manager().transition_status(
+                job_id, RunStatus.SUBMITTED, RunStatus.DISPATCHED, fl_ctx, extra_meta=claim_meta(job)
+            )
+        finally:
+            step = runner._dispatch(job_id, Claimed(claimed))
+            if isinstance(step, Drop):
+                logger.info(f"Job: {job_id} is no longer waiting to be run. It won't be deployed.")
+                self._cancel_reservations(job_id, sites, client_sites, fl_ctx)
+
+        while not isinstance(step, (Done, Drop)):
+            try:
+                step = self._steps[type(step)](job, sites, step, fl_ctx)
+            except Exception as e:
+                logger.error(f"Failed to run the Job ({job_id}): {secure_format_exception(e)}")
+                step = runner._dispatch(job_id, StepFailed(secure_format_exception(e)))
+
+    # The admission steps: (job, scheduled sites, step, context) -> next step. A step does its work with no
+    # lock held and applies one event to the record of the job; nothing follows that event.
+
+    def _deploy(self, job: Job, sites: Dict[str, DispatchInfo], step: Deploy, fl_ctx: FLContext):
+        runner = self._runner
+        ok, failed, clients = deploy_job(
+            job,
+            sites,
+            fl_ctx,
+            workspace_root=runner.workspace_root,
+            job_cert_valid_days=runner.job_cert_valid_days,
+            fire_event=runner.fire_event,
+        )
+        participants = [client for client in clients if client.name in ok]
+        # The start request of the client sites carries the job meta, with the clients of the job.
+        job.meta[JobMetaKey.JOB_CLIENTS.value] = [client.to_dict() for client in participants]
+        meta = {JobMetaKey.JOB_CLIENTS.value: job.meta[JobMetaKey.JOB_CLIENTS.value], **self._deploy_detail(fl_ctx)}
+        if self._job_manager().update_meta(job.job_id, meta, fl_ctx) is False:
+            raise RuntimeError(f"job {job.job_id} is no longer stored")
+        return runner._dispatch(job.job_id, Deployed(frozenset(ok), dict(failed), participants))
+
+    def _launch_sj(self, job: Job, sites: Dict[str, DispatchInfo], step: LaunchSJ, fl_ctx: FLContext):
+        runner, job_id = self._runner, job.job_id
+        deploy_failed = step.cancel
+        self._cancel_reservations(job_id, sites, deploy_failed, fl_ctx)
+        runner.fire_event(EventType.JOB_DEPLOYED, fl_ctx)
+        stats = self._register_resource_stats(job_id, [name for name in sites if name != SiteType.SERVER])
+        if stats:
+            # A site that takes no part is known to send no report: it is not shown as missing.
+            runner.resource_stats.disable_clients(job_id, deploy_failed)
+        handle, generation = launch_server_job(job, fl_ctx)
+        return runner._dispatch(job_id, SJLaunched(handle, generation, None, stats))
+
+    def _start_clients(self, job: Job, sites: Dict[str, DispatchInfo], step: StartClients, fl_ctx: FLContext):
+        runner, job_id = self._runner, job.job_id
+        replies = runner.engine.start_client_job(job, {name: sites[name] for name in step.sites}, fl_ctx)
+        started, refused, silent = _sort_start_replies(job_id, step.sites, replies)
+        logger.info(f"Started run: {job_id} for clients: {','.join(sorted(started))}")
+        not_started = [f"{site}: {text}" for site, text in sorted(refused.items())]
+        not_started += [f"{site}: no reply" for site in sorted(silent)]
+        if not_started:
+            logger.warning(
+                f"start job ({job_id}): {len(not_started)} of {len(step.sites)} client(s) did not start the job: "
+                f"{'; '.join(not_started)}"
+            )
+        return runner._dispatch(job_id, ClientsStarted(frozenset(started), refused, frozenset(silent)))
+
+    def _commit(self, job: Job, sites: Dict[str, DispatchInfo], step: Commit, fl_ctx: FLContext):
+        runner, job_id = self._runner, job.job_id
+        runner.resource_stats.disable_clients(job_id, step.disable)
+        self._cancel_reservations(job_id, sites, step.cancel, fl_ctx)
+        committed = self._job_manager().transition_status(job_id, RunStatus.DISPATCHED, RunStatus.RUNNING, fl_ctx)
+        if committed:
+            logger.info(f"Job: {job_id} started to run, status changed to RUNNING.")
+            # Fired before the record is told: no end of the job can be announced before its start.
+            self._guarded(
+                job_id, "fire the job started event", runner.fire_job_event, EventType.JOB_STARTED, job_id, fl_ctx
+            )
+        next_step = runner._dispatch(job_id, Started(committed))
+        if committed:
+            self._guarded(job_id, "report the sites lost during the start", runner._feed_unhealthy_sites, job_id)
+        return next_step
+
+    def _unwind(self, job: Job, sites: Dict[str, DispatchInfo], step: Unwind, fl_ctx: FLContext):
+        job_id, plan = job.job_id, step.plan
+        self._cancel_reservations(job_id, sites, plan.cancel, fl_ctx)
+        if plan.remove_run_dir:
+            self._guarded(job_id, "remove the run folder", self._remove_run_dir, job_id)
+        self._guarded(job_id, "store the deploy detail", self._store_deploy_detail, job_id, fl_ctx)
+        return self._runner._dispatch(job_id, Unwound())
+
+    def _register_resource_stats(self, job_id: str, client_sites: List[str]) -> bool:
+        """Returns whether resource statistics are collected for the job. They are optional: never raises."""
+        runner = self._runner
+        run_dir = runner.engine.get_workspace().get_run_dir(job_id)
+        try:
+            runner.resource_stats.start_job(job_id, client_sites, run_dir)
+            return True
+        except Exception as e:
+            runner.resource_stats.forget_job(job_id)
+            try:
+                runner.resource_stats.discard_run_artifacts(run_dir)
+            except Exception:
+                pass
+            logger.warning(f"Resource statistics are unavailable for job ({job_id}): {secure_format_exception(e)}")
+            return False
+
+    def _remove_run_dir(self, job_id: str) -> None:
+        runner = self._runner
+        run_dir = runner.engine.get_workspace().get_run_dir(job_id)
+        runner.resource_stats.discard_job_artifacts(job_id)
+        runner.resource_stats.forget_job(job_id)
+        remove_job_cert(run_dir)
+        if os.path.isdir(run_dir):
+            shutil.rmtree(run_dir)
+
+    @staticmethod
+    def _deploy_detail(fl_ctx: FLContext) -> dict:
+        detail = fl_ctx.get_prop(FLContextKey.JOB_DEPLOY_DETAIL)
+        return {JobMetaKey.JOB_DEPLOY_DETAIL.value: detail} if detail else {}
+
+    def _store_deploy_detail(self, job_id: str, fl_ctx: FLContext) -> None:
+        meta = self._deploy_detail(fl_ctx)
+        if meta:
+            self._job_manager().update_meta(job_id, meta, fl_ctx)
+
+    def _cancel_reservations(
+        self, job_id: str, sites: Dict[str, DispatchInfo], names: Iterable[str], fl_ctx: FLContext
+    ) -> None:
+        """Gives back the resources that the sites reserved for the job. A failure is logged only."""
+        names = sorted(names)
+        if not names:
+            return
+        self._guarded(
+            job_id,
+            f"cancel the resource reservations of {names}",
+            self._runner.engine.cancel_client_resources,
+            {name: (True, sites[name].token) for name in names},
+            {name: sites[name].resource_requirements for name in names},
+            fl_ctx,
+        )
+
+    def _job_manager(self):
+        return self._runner.engine.get_component(SystemComponents.JOB_MANAGER)
+
+    @staticmethod
+    def _guarded(job_id: str, what: str, call: Callable, *args) -> None:
+        try:
+            call(*args)
+        except Exception as e:
+            logger.error(f"job {job_id}: cannot {what}: {secure_format_exception(e)}")
+            secure_log_traceback(logger)

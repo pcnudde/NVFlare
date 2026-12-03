@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from enum import Enum
 from types import SimpleNamespace
 
+import nvflare
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
@@ -62,6 +63,7 @@ from nvflare.private.admin_defs import error_reply, ok_reply
 from nvflare.private.defs import (
     ERROR_MSG_PREFIX,
     CellMessageHeaderKeys,
+    ClientEndReason,
     ClientType,
     JobOutcomeMsgKey,
     RequestHeader,
@@ -69,16 +71,21 @@ from nvflare.private.defs import (
     new_cell_message,
 )
 from nvflare.private.fed.server import fed_server as fed_server_module
+from nvflare.private.fed.server import job_admission as job_admission_module
 from nvflare.private.fed.server import job_runner as job_runner_module
+from nvflare.private.fed.server import job_runner_next
 from nvflare.private.fed.server import server_engine as server_engine_module
 from nvflare.private.fed.server.fed_server import FederatedServer
 from nvflare.private.fed.server.job_archive import ArchiveState
 from nvflare.private.fed.server.job_cmds import JobCommandModule
+from nvflare.private.fed.server.job_record import StopSource
 from nvflare.private.fed.server.job_runner import JobRunner
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.server.run_manager import RunManager
 from nvflare.private.fed.server.server_status import ServerStatus
 from nvflare.private.fed.server.training_cmds import TrainingCommandModule
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
+from nvflare.private.fed.utils.job_cert_utils import write_job_cert
 from nvflare.private.scheduler_constants import ShareableHeader
 from tests.timing_utils import WAIT_TIMEOUT, ManualClock, isolate_time, wait_for
 
@@ -429,10 +436,12 @@ class FakeTransport:
 
     A request to a site is logged to the timeline as ``cp:<topic>`` with the
     ``site``, a command to a server job as ``sj:<command>``; each with the
-    ``job_id`` it names. A site answers as a client parent that accepts the
-    request, or that refuses it once ``refuse`` named the site and the kind.
-    ``hold`` is called with the kind after the requests of one call are logged
-    and before any of them is answered.
+    ``job_id`` it names, a request to a site also with the ``reason`` it
+    states. A site answers as a client parent that accepts the
+    request, that refuses it once ``refuse`` named the site and the kind, or
+    not at all once ``silence`` did. ``hold`` is called with the kind after
+    the requests of one call are logged and before any of them is answered;
+    a kind named to ``fail`` then raises instead of being answered.
     """
 
     def __init__(self, timeline, hold=lambda kind: None):
@@ -441,10 +450,22 @@ class FakeTransport:
         self._lock = threading.Lock()
         self._sent = []
         self._refusals = {}
+        self._silent = set()
+        self._failures = {}
 
     def refuse(self, kind, site, text="refused"):
         with self._lock:
             self._refusals[(kind, site)] = text
+
+    def silence(self, kind, site):
+        """Make ``site`` send no reply to a request of ``kind``, as a site whose reply times out."""
+        with self._lock:
+            self._silent.add((kind, site))
+
+    def fail(self, kind, error):
+        """Make every send of ``kind`` raise ``error`` once it is logged, as a cell that cannot send."""
+        with self._lock:
+            self._failures[kind] = error
 
     def sent(self, kind=None):
         """Detail of every logged request, in order; with ``kind``, only of that kind."""
@@ -456,28 +477,40 @@ class FakeTransport:
         kinds = []
         for site, request in requests.items():
             kind = f"cp:{request.topic}"
-            self._log(kind, site=site, job_id=request.get_header(RequestHeader.JOB_ID))
+            detail = {"site": site, "job_id": request.get_header(RequestHeader.JOB_ID)}
+            if request.get_header(RequestHeader.REASON) is not None:
+                detail["reason"] = request.get_header(RequestHeader.REASON)
+            self._log(kind, **detail)
             if kind not in kinds:
                 kinds.append(kind)
         for kind in kinds:
-            self._hold(kind)
+            self._reach(kind)
         return {site: self._site_reply(site, request) for site, request in requests.items()}
 
     def to_server_job(self, job_id, command, **detail):
         kind = f"sj:{command}"
         self._log(kind, job_id=job_id, **detail)
-        self._hold(kind)
+        self._reach(kind)
 
     def _log(self, kind, **detail):
         with self._lock:
             self._sent.append((kind, {"kind": kind, **detail}))
         self._timeline.add(kind, **detail)
 
+    def _reach(self, kind):
+        self._hold(kind)
+        with self._lock:
+            error = self._failures.get(kind)
+        if error is not None:
+            raise error
+
     def _site_reply(self, site, request):
-        """The reply the client parent's processor of the topic sends."""
+        """The reply the client parent's processor of the topic sends; None for a site that does not answer."""
         topic = request.topic
         with self._lock:
             refusal = self._refusals.get((f"cp:{topic}", site))
+            if (f"cp:{topic}", site) in self._silent:
+                return None
         if topic == TrainingTopic.CHECK_RESOURCE:
             checked = Shareable()
             checked.set_header(ShareableHeader.IS_RESOURCE_ENOUGH, refusal is None)
@@ -493,6 +526,108 @@ class FakeTransport:
         if refusal is not None:
             return error_reply(refusal)
         return ok_reply(topic=f"reply_{topic}")
+
+
+class RecordingEvents(FLComponent):
+    """Event handler that records the job events of a server.
+
+    ``fired`` holds (event type, job id, name of the firing thread) in order,
+    and each event is logged to the timeline as ``event:<type>`` with the
+    ``job_id``. A gate of an event type holds the thread that fires it.
+    """
+
+    TYPES = (
+        EventType.JOB_DEPLOYED,
+        EventType.JOB_STARTED,
+        EventType.JOB_COMPLETED,
+        EventType.JOB_ABORTED,
+        EventType.JOB_CANCELLED,
+    )
+
+    def __init__(self, timeline):
+        super().__init__()
+        self.fired = []
+        self._timeline = timeline
+        self._lock = threading.Lock()
+        self._gates = {}
+
+    def gate(self, event_type):
+        """Hold every thread that fires ``event_type`` at a new gate, once the event is recorded."""
+        gate = Gate()
+        with self._lock:
+            self._gates[event_type] = gate
+        return gate
+
+    def of(self, job_id):
+        """The types of the events fired for the job, in order."""
+        with self._lock:
+            return [event_type for event_type, event_job_id, _ in self.fired if event_job_id == job_id]
+
+    def handle_event(self, event_type, fl_ctx):
+        if event_type not in self.TYPES:
+            return
+        job_id = get_event_job_id(fl_ctx)
+        with self._lock:
+            self.fired.append((event_type, job_id, threading.current_thread().name))
+            gate = self._gates.get(event_type)
+        self._timeline.add(f"{JOB_EVENT}{event_type}", job_id=job_id)
+        if gate is not None:
+            gate.pass_through()
+
+
+class Spawner:
+    """In place of ``JobRunner._spawn``: the test decides where and when a thread of the runner runs.
+
+    Without ``threads`` every start is held until ``run`` runs it on the
+    calling thread. With a ``ThreadGroup`` every start runs at once on a
+    thread that the group owns. ``started`` lists the names in order.
+    """
+
+    def __init__(self, threads=None):
+        self.started = []
+        self._threads = threads
+        self._lock = threading.Lock()
+        self._held = []
+
+    def __call__(self, name, target, *args):
+        with self._lock:
+            self.started.append(name)
+            if self._threads is None:
+                self._held.append((name, target, args))
+                return
+        self._threads.start(target, *args)
+
+    def held(self, name_prefix=""):
+        """Names of the held starts whose name begins with ``name_prefix``, in order."""
+        with self._lock:
+            return [name for name, _, _ in self._held if name.startswith(name_prefix)]
+
+    def run(self, name_prefix):
+        """Run, on the calling thread, the held starts whose name begins with ``name_prefix``; returns how many."""
+        with self._lock:
+            chosen = [start for start in self._held if start[0].startswith(name_prefix)]
+            self._held = [start for start in self._held if start not in chosen]
+        for _, target, args in chosen:
+            target(*args)
+        return len(chosen)
+
+
+def run_due(runner):
+    """Apply the deadlines that have passed on the runner's clock, as its finalizer does; returns how many jobs."""
+    job_ids = runner.registry.due()
+    runner._tick(job_ids)
+    return len(job_ids)
+
+
+def run_close(runner):
+    """Close the jobs that are ready to be closed, as the runner's close worker does; returns how many attempts."""
+    attempts = 0
+    while True:
+        job_id = runner.registry.closable()
+        if job_id is None:
+            return attempts
+        runner._close_one(job_id)
+        attempts += 1
 
 
 class _ProcessGone(BaseException):
@@ -1389,3 +1524,325 @@ class SPScenario:
         server = self._server
         with audit_context(AdminContext()):
             yield Connection(app_ctx=server.engine, props={ConnProps.ADMIN_SERVER: server.server.admin_server})
+
+
+class _TrafficCell:
+    """The parent cell as the end of a job reads it: the message traffic counted per peer."""
+
+    def __init__(self):
+        self.traffic = {}
+
+    def get_fqcn(self):
+        return FQCN.ROOT_SERVER
+
+    def get_traffic_stats(self):
+        return dict(self.traffic)
+
+    def pop_traffic_stats(self, peer):
+        return self.traffic.pop(peer, None)
+
+
+class RunnerRig:
+    """A job runner on the real server parts, driven by the test on its own thread.
+
+    Real: ``JobRunner`` with its admission and registry, ``FederatedServer``,
+    ``ServerEngine``, ``ClientManager``, ``RunManager``, ``DefaultJobScheduler``
+    and the job store (``StoreProbe``). Replaced: the cell and the admin server
+    (``FakeTransport``), the app deployment and the server job launch
+    (``FakeSJHandle``). Every thread start of the runner is held by ``spawner``.
+
+    Nothing runs unless the test asks for it: ``admit`` runs one admission
+    pass, ``run_due`` the deadlines that have passed, ``run_close`` the close
+    worker, ``sj_exit`` and ``run_sj_threads`` the threads of a server job.
+    Policy time moves only by ``clock.advance``. ``during`` names what the
+    test does while a step of an admission pass is in flight.
+    """
+
+    runner_module = job_runner_next
+    PROJECT = "project"
+    # How far the wall clock of the runner is ahead of its deadline clock: a stored time is never a deadline reading.
+    WALL_AHEAD = 5.0e8
+    STEPS = {
+        "check": f"cp:{TrainingTopic.CHECK_RESOURCE}",
+        "deploy": "deploy",
+        "launch_sj": "launch_sj",
+        "start_clients": f"cp:{TrainingTopic.START_JOB}",
+    }
+
+    def __init__(self, tmp_path, monkeypatch, sites=("site-1", "site-2"), min_sites=1, required=(), max_jobs=10):
+        self.sites = tuple(sites)
+        self.min_sites = min_sites
+        self.required = tuple(required)
+        self.clock = HarnessClock()
+        self.timeline = Timeline()
+        self.transport = FakeTransport(self.timeline, hold=self._reach)
+        monkeypatch.delenv("NVFL_JOB_STORE_ROOT", raising=False)
+        self.store = StoreProbe(tmp_path / "store", self.timeline)
+        self.events = RecordingEvents(self.timeline)
+        self.spawner = Spawner()
+        self.cell = _TrafficCell()
+        self.server_jobs = {}
+        self.deploy_settings = None
+        self.deploy_error = None
+        self.launch_error = None
+        self.sj_exits_on_terminate = True
+        self._actions = {}
+        self._tokens = {}
+
+        workspace_root = os.fspath(tmp_path / "workspace")
+        for folder in ("startup", "local"):
+            os.makedirs(os.path.join(workspace_root, folder))
+        self.args = SimpleNamespace(workspace=workspace_root, set=[], config_folder="config")
+        self.workspace = Workspace(workspace_root, SiteType.SERVER, self.args.config_folder)
+        isolate_time(monkeypatch, self.runner_module).sleep = self.clock.sleep
+        monkeypatch.setattr(job_admission_module, "deploy_job", self._deploy_job)
+        monkeypatch.setattr(job_admission_module, "launch_server_job", self._launch_server_job)
+
+        self.server = FederatedServer(
+            project_name=self.PROJECT, min_num_clients=1, max_num_clients=100, args=self.args, shutdown_period=0.0
+        )
+        self.engine = self.server.engine
+        try:
+            self.server.set_admin_server(_AdminServer(self, self.transport))
+            self.engine.cell = self.cell
+            self.engine.send_command_to_child_runner_process = self._command_server_job
+            self.scheduler = DefaultJobScheduler(max_jobs=max_jobs)
+            self.runner = self.runner_module.JobRunner(workspace_root, clock=self.clock.monotonic, wall=self.wall)
+            self.runner._spawn = self.spawner
+            run_manager = RunManager(
+                server_name=SiteType.SERVER,
+                engine=self.engine,
+                job_id="",
+                workspace=self.workspace,
+                components={SystemComponents.JOB_MANAGER: self.store, SystemComponents.JOB_SCHEDULER: self.scheduler},
+                handlers=[self.scheduler, self.events],
+            )
+            self.engine.set_run_manager(run_manager)
+            self.engine.set_job_runner(self.runner, self.store)
+            run_manager.add_handler(self.runner)
+            run_manager.add_component(SystemComponents.JOB_RUNNER, self.runner)
+            fl_ctx = self.engine.new_context()
+            fl_ctx.set_prop(ReservedKey.RUN_ABORT_SIGNAL, Signal(), private=True, sticky=True)
+            fl_ctx.set_prop(FLContextKey.WORKSPACE_OBJECT, self.workspace, private=True)
+            fl_ctx.set_prop(FLContextKey.ARGS, self.args, private=True, sticky=True)
+            fl_ctx.set_prop(FLContextKey.SITE_OBJ, self.server, private=True, sticky=True)
+            self.runner.start(fl_ctx)
+            self.engine.fire_event(EventType.SYSTEM_START, fl_ctx)
+            for site in self.sites:
+                self.register(site)
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def registry(self):
+        return self.runner.registry
+
+    def wall(self):
+        return self.clock.time() + self.WALL_AHEAD
+
+    def close(self):
+        self.engine.close()
+
+    # stimuli
+
+    def submit(self, **meta):
+        """Store a new job for the rig's sites; returns its id."""
+        job_id = str(uuid.uuid4())
+        self.store.create(
+            {
+                _JOB_ID: job_id,
+                JobMetaKey.JOB_NAME.value: "job",
+                JobMetaKey.JOB_FOLDER_NAME.value: "job",
+                JobMetaKey.DEPLOY_MAP.value: {"app": [SiteType.SERVER, *self.sites]},
+                JobMetaKey.MIN_CLIENTS.value: self.min_sites,
+                JobMetaKey.MANDATORY_CLIENTS.value: list(self.required),
+                JobMetaKey.RESOURCE_SPEC.value: {},
+                **meta,
+            },
+            b"",
+            FLContext(),
+        )
+        return job_id
+
+    def admit(self):
+        """Run one admission pass on the calling thread; returns what the pass found."""
+        return self.runner.admission._pass()
+
+    def run_job(self, **meta):
+        """Store a job and run the admission pass that takes it; returns its id."""
+        job_id = self.submit(**meta)
+        self.admit()
+        return job_id
+
+    def during(self, step, action):
+        """Call ``action`` once, when an admission pass is next at ``step``: after its requests are sent, before a reply."""
+        self._actions.setdefault(self.STEPS[step], []).append(action)
+
+    def sj(self, job_id):
+        """The handle of the job's server job process."""
+        return self.server_jobs[job_id]
+
+    def sj_exit(self, job_id, code):
+        """The server job process exits and its watcher, if the runner started one, sees the exit."""
+        self.sj(job_id).exit(code)
+        self.spawner.run(f"sj-watch-{job_id}")
+
+    def run_sj_threads(self):
+        """Run the held terminate calls, then the watcher of each server job process that has exited."""
+        self.spawner.run("sj-terminate-")
+        for job_id, handle in self.server_jobs.items():
+            if handle.poll() != JobReturnCode.UNKNOWN:
+                self.spawner.run(f"sj-watch-{job_id}")
+
+    def sj_hello(self, job_id, version=nvflare.__version__):
+        """The server job process asks for the participants of its job; returns the runner's answer."""
+        return self.runner.on_sj_hello(job_id, version)
+
+    def sj_report(self, job_id, outcome=EndOutcome.COMPLETED, reason=EndReason.WORKFLOWS_DONE, detail=""):
+        """The server job process reports how its run ended; returns (cell return code, reply payload)."""
+        return self.runner.on_sj_report(job_id, outcome, reason, detail)
+
+    def sj_probe(self, job_id, roster_version=None):
+        return self.runner.on_sj_probe(job_id, roster_version)
+
+    def client_report(
+        self, site, job_id, reason=ClientEndReason.RUN_ENDED, detail="completed: ", final=True, report=None
+    ):
+        """The site reports that its client job ended; returns what became of the resource report."""
+        return self.runner.on_client_report(job_id, site, reason, detail, final, report)
+
+    def heartbeat(self, site, job_ids):
+        """The site's heartbeat with the jobs it runs; returns the jobs it is told to abort."""
+        self.runner.observe_site_heartbeat(site, set(job_ids))
+        return self.runner.get_abort_jobs(site, job_ids)
+
+    def stop(self, job_id, source=StopSource.ADMIN_ABORT, reason="aborted by admin"):
+        with self.engine.new_context() as fl_ctx:
+            return self.runner.request_stop(job_id, source, reason, fl_ctx)
+
+    def stop_all(self, source=StopSource.SERVER_SHUTDOWN, reason="server shutdown"):
+        with self.engine.new_context() as fl_ctx:
+            return self.runner.stop_all(source, reason, fl_ctx)
+
+    def run_due(self):
+        return run_due(self.runner)
+
+    def run_close(self):
+        return run_close(self.runner)
+
+    def register(self, site):
+        """The site registers, as a client parent does when it starts; it holds a new session afterwards."""
+        reply = self.server.register_client(
+            self._site_request(
+                site,
+                **{CellMessageHeaderKeys.CLIENT_TYPE: ClientType.REGULAR, CellMessageHeaderKeys.CLIENT_IP: "127.0.0.1"},
+            )
+        )
+        self._tokens[site] = reply.payload[CellMessageHeaderKeys.TOKEN]
+
+    def token(self, site):
+        """The token of the session that the site holds now."""
+        return self._tokens[site]
+
+    def logout(self, site):
+        """The session of the site ends, as when the site quits: the site has none afterwards."""
+        token = self._tokens.pop(site)
+        self.server.client_manager.remove_client(token)
+        self.server.admin_server.client_dead(token)
+
+    # observations
+
+    def view(self, job_id):
+        return self.registry.view(job_id)
+
+    def status(self, job_id):
+        """The stored status of the job; None when the job is not stored."""
+        meta = self.store.meta(job_id)
+        return None if meta is None else meta.get(_STATUS)
+
+    def meta(self, job_id):
+        return self.store.meta(job_id)
+
+    def history(self, job_id):
+        return self.store.history(job_id)
+
+    def sent(self, kind=None, **match):
+        """Every request sent to a site (``cp:<topic>``) or a server job (``sj:<command>``), in order."""
+        return [detail for detail in self.transport.sent(kind) if _has(detail, match)]
+
+    def told(self, kind, job_id):
+        """The sites that got a request of ``kind`` for the job, in order."""
+        return [detail["site"] for detail in self.sent(kind, job_id=job_id)]
+
+    def run_dir(self, job_id):
+        return self.workspace.get_run_dir(job_id)
+
+    # the server process, as its fakes reach the rig
+
+    def require_alive(self):
+        pass
+
+    def at(self, step):
+        self._reach(step)
+
+    def _reach(self, step):
+        for action in self._actions.pop(step, ()):
+            action()
+
+    def _deploy_job(self, job, sites, fl_ctx, **settings):
+        """In place of ``job_admission.deploy_job``: the client sites are asked; returns (ok, failed, clients)."""
+        self.deploy_settings = settings
+        self._reach("deploy")
+        asked = [site for site in sites if site != SiteType.SERVER]
+        clients, unregistered = self.engine.validate_targets(asked)
+        run_dir = self.run_dir(job.job_id)
+        os.makedirs(run_dir, exist_ok=True)
+        write_job_cert(run_dir, b"cert", b"key")
+        requests = {}
+        for client in clients:
+            requests[client.token] = Message(topic=TrainingTopic.DEPLOY, body=b"")
+            requests[client.token].set_header(RequestHeader.JOB_ID, job.job_id)
+        replies = self.server.admin_server.send_requests(requests, fl_ctx, timeout_secs=_AdminServer.timeout)
+        if self.deploy_error is not None:
+            fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, [f"server: {self.deploy_error}"])
+            raise self.deploy_error
+        failed = dict.fromkeys(unregistered, "not registered")
+        for reply in replies:
+            if reply.reply is None:
+                failed[reply.client_name] = "no reply (deployment timeout)"
+            elif reply.reply.get_header(MsgHeader.RETURN_CODE) != AdminReturnCode.OK:
+                failed[reply.client_name] = reply.reply.body
+        fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, [f"{site}: {failed.get(site, 'OK')}" for site in asked])
+        ok = frozenset(site for site in asked if site not in failed)
+        return ok, failed, [client for client in clients if client.name in ok]
+
+    def _launch_server_job(self, job, fl_ctx):
+        """In place of ``job_admission.launch_server_job``: a fake server job; returns (handle, generation)."""
+        self._reach("launch_sj")
+        if self.launch_error is not None:
+            raise self.launch_error
+        handle = FakeSJHandle(self.timeline, job.job_id, exits_on_terminate=self.sj_exits_on_terminate)
+        self.server_jobs[job.job_id] = handle
+        return handle, f"launch-{len(self.server_jobs)}"
+
+    def _command_server_job(self, job_id, command_name, command_data, timeout=5.0, optional=False):
+        """In place of ``ServerEngine.send_command_to_child_runner_process``; the server job answers nothing."""
+        detail = {"timeout": timeout}
+        if isinstance(command_data, Shareable):
+            for name, header in (("site", ServerCommandKey.FL_CLIENT), ("reason", ServerCommandKey.REASON)):
+                if command_data.get_header(header) is not None:
+                    detail[name] = command_data.get_header(header)
+        self.transport.to_server_job(job_id, command_name, **detail)
+
+    def _site_request(self, site, **headers):
+        return new_cell_message(
+            {
+                CellMessageHeaderKeys.CLIENT_NAME: site,
+                CellMessageHeaderKeys.PROJECT_NAME: self.PROJECT,
+                CellMessageHeaderKeys.TOKEN: self._tokens.get(site),
+                MessageHeaderKey.ORIGIN: site,
+                **headers,
+            },
+            Shareable(),
+        )
