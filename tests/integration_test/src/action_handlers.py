@@ -137,7 +137,6 @@ class _AbortJobHandler(_CmdHandler):
     def handle(self, command_args: list, admin_controller: NVFTestDriver, admin_api: Session):
         admin_controller.admin_api_response = None
         try:
-            # Session.abort_job retries the server's transient "job is starting" response itself.
             admin_api.abort_job(admin_controller.job_id)
         except AuthorizationError:
             admin_controller.admin_api_response = build_authorization_error_details(admin_api, "abort_job")

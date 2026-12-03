@@ -81,8 +81,6 @@ _STATE_CHANGE_CONNECT_TIMEOUT = 1.0
 _CONNECTION_RETRY_COMMANDS = {AdminCommandNames.ABORT_JOB, AdminCommandNames.SHUTDOWN}
 _CONNECTION_RETRY_ATTEMPTS = 3
 _CONNECTION_RETRY_BACKOFF = 0.5
-_ABORT_STARTING_RETRY_SECS = 30.0
-_ABORT_STARTING_RETRY_DELAY = 0.5
 _OK_CLASS_STATUSES = (MetaStatusValue.OK, MetaStatusValue.JOB_FINISHING)
 
 
@@ -235,18 +233,27 @@ class Session(SessionSpec):
         raise InternalError(details or f"login failed: {status}")
 
     def _do_command(self, command: str, enforce_meta=True, props=None):
+        result, _ = self._send_command(command, props)
+        return self._check_reply(command, result, enforce_meta)
+
+    def _send_command(self, command: str, props=None) -> tuple:
+        """Returns the reply and whether the command was sent again because the server did not answer."""
         self._raise_if_session_expired()
         if self.api.closed:
             raise SessionClosed("session closed")
 
         result = None
+        resent = False
         for attempt in range(_CONNECTION_RETRY_ATTEMPTS):
             result = self.api.do_command(command, props=props)
             self._raise_if_session_expired()
             if not _should_retry_connection_failure(command, result) or attempt >= _CONNECTION_RETRY_ATTEMPTS - 1:
                 break
+            resent = True
             time.sleep(_CONNECTION_RETRY_BACKOFF * (attempt + 1))
+        return result, resent
 
+    def _check_reply(self, command: str, result, enforce_meta=True):
         if not isinstance(result, dict):
             raise InternalError(f"result from server must be dict but got {type(result)}")
 
@@ -642,34 +649,27 @@ class Session(SessionSpec):
             - ``job_status``: the stored status of the job when the server replied
             - ``verdict``: the status the job has or will get
             - ``message``: the message from the server
+            - ``resent``: True when the request was sent again because the server did not answer. The result
+              then describes the last request: ``already_finished`` with the status ``FINISHED:ABORTED`` can be
+              the effect of an earlier request of this call.
 
         If the job is not started yet, it is cancelled and won't be scheduled (``aborted``).
         If the job is being executed, its abort is requested (``abort_requested``).
         If the job is already ending, it keeps its outcome (``job_finishing``).
         If the job is already done, no effect (``already_finished``).
-        If the job is still starting, the server asks the caller to retry; this method retries for up to
-        30 seconds before raising the server's response.
 
         """
         self._validate_job_id(job_id)
-        starting_error = f"{MetaStatusValue.ERROR}: Job {job_id} {ReplyKeyword.JOB_STARTING_RETRY_ABORT}"
-        deadline = time.monotonic() + _ABORT_STARTING_RETRY_SECS
-        while True:
-            try:
-                result = self._do_command(AdminCommandNames.ABORT_JOB + " " + job_id)
-                break
-            except InternalError as e:
-                remaining = deadline - time.monotonic()
-                if str(e) != starting_error or remaining <= 0:
-                    raise
-                time.sleep(min(_ABORT_STARTING_RETRY_DELAY, remaining))
-        meta = result[ResultKey.META]
+        command = AdminCommandNames.ABORT_JOB + " " + job_id
+        reply, resent = self._send_command(command)
+        meta = self._check_reply(command, reply)[ResultKey.META]
         return {
             "job_id": meta.get(MetaKey.JOB_ID, job_id),
             "result": meta.get(MetaKey.ABORT_RESULT),
             "job_status": meta.get(MetaKey.JOB_STATUS),
             "verdict": meta.get(MetaKey.JOB_VERDICT),
             "message": meta.get(MetaKey.INFO, ""),
+            "resent": resent,
         }
 
     def delete_job(self, job_id: str):

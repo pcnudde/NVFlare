@@ -303,7 +303,9 @@ class SessionSpec(ABC):
         Returns: a dict that says what the server did, with the keys ``job_id`` (as the server resolved it),
             ``result`` (a value of ``nvflare.fuel.hci.proto.AbortJobResult``, or None when the server did not
             report one), ``job_status`` (the stored status of the job when the server replied), ``verdict`` (the
-            status the job has or will get) and ``message`` (the message from the server)
+            status the job has or will get), ``message`` (the message from the server) and ``resent`` (True when
+            the request was sent again because the server did not answer: the result then describes the last
+            request)
 
         If the job is already done, no effect;
         If job is not started yet, it will be cancelled and won't be scheduled.

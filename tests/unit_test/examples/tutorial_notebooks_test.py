@@ -131,7 +131,7 @@ def test_api_notebook_resubmits_and_cleans_up_both_jobs(monkeypatch):
     assert session.submit_job.call_count == 2
     assert all(call.args == (f"{job_dir}/hello-numpy",) for call in session.submit_job.call_args_list)
     session.clone_job.assert_not_called()
-    # The tutorial calls abort_job() once; any startup retry is handled inside the FLARE API.
+    # The tutorial calls abort_job() once.
     assert session.abort_job.call_args_list == [call("repeat-job")]
     assert [call.args[0] for call in session.monitor_job.call_args_list] == ["first-job", "repeat-job"]
     assert [call.args[0] for call in session.delete_job.call_args_list] == ["repeat-job", "first-job"]

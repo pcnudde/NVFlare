@@ -13,12 +13,106 @@
 # limitations under the License.
 
 import json
-from unittest.mock import MagicMock, patch
+import uuid
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from nvflare.fuel.flare_api.api_spec import AuthenticationError, JobNotFound, JobNotRunning
+from nvflare.apis.fl_context import FLContext
+from nvflare.apis.job_def import RunStatus
+from nvflare.fuel.flare_api.api_spec import AuthenticationError, JobNotFound
+from nvflare.fuel.flare_api.flare_api import Session
+from nvflare.fuel.hci.client.api_status import APIStatus
+from nvflare.fuel.hci.conn import Connection
+from nvflare.fuel.hci.proto import AbortJobResult
+from nvflare.fuel.hci.server.constants import ConnProps
+from nvflare.fuel.sec.audit import Auditor, AuditService
+from nvflare.private.fed.server.job_cmds import JobCommandModule
+from nvflare.private.fed.server.job_record import StopKind, StopResult
 from nvflare.tool import cli_output
+from tests.job_lifecycle_test_utils import RIG_WATCHDOG, RunnerRig
+from tests.timing_utils import isolate_time
+
+JOB_ID = "abcdef12-1234-4678-9234-567812345678"
+RUNNING = RunStatus.RUNNING.value
+COMPLETED = RunStatus.FINISHED_COMPLETED.value
+ABORTED = RunStatus.FINISHED_ABORTED.value
+
+
+def _abort_result(job_id="abc123", result=AbortJobResult.ABORT_REQUESTED, job_status=RUNNING, verdict=ABORTED):
+    """What ``Session.abort_job`` returns."""
+    return {"job_id": job_id, "result": result, "job_status": job_status, "verdict": verdict, "message": "done"}
+
+
+def _server_reply(engine, job_id, command=JobCommandModule.abort_job):
+    """What the server's command answers for the job, as the admin client hands it to the session."""
+    conn = Connection(app_ctx=engine, props={JobCommandModule.JOB_ID: job_id, ConnProps.USER_NAME: "admin@example.org"})
+    command(JobCommandModule(), conn, ["abort_job", job_id])
+    return {"status": APIStatus.SUCCESS, "meta": json.loads(conn.close())["meta"]}
+
+
+def _session_that_gets(reply):
+    """A real session whose transport answers every command with ``reply``."""
+    session = Session.__new__(Session)
+    session.username = "admin@example.org"
+    session.api = Mock(closed=False)
+    session.api.do_command.return_value = reply
+    return session
+
+
+def _session_that_loses_the_first_reply(engine, job_id, monkeypatch):
+    """A real session on a server that handles every request; the answer to the first request does not arrive."""
+    session = _session_that_gets(None)
+    handled = []
+
+    def request(command, props=None):
+        handled.append(_server_reply(engine, job_id))
+        if len(handled) == 1:
+            return {"status": APIStatus.ERROR_SERVER_CONNECTION, "details": "Server did not respond"}
+        return handled[-1]
+
+    session.api.do_command.side_effect = request
+    isolate_time(monkeypatch, "nvflare.fuel.flare_api.flare_api").sleep = Mock()
+    return session
+
+
+def _abort_from_the_command_line(session, typed_job_id, capsys):
+    """Runs ``nvflare job abort <typed_job_id> --force`` on the session; returns the JSON envelope it prints."""
+    from nvflare.tool.job.job_cli import cmd_job_abort
+
+    args = MagicMock(job_id=typed_job_id, force=True)
+    exit_code = 0
+    with patch("nvflare.tool.job.job_cli._get_session", return_value=session):
+        try:
+            cmd_job_abort(args)
+        except SystemExit as e:
+            exit_code = e.code
+    [line] = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    envelope = json.loads(line)
+    assert envelope["exit_code"] == exit_code
+    return envelope
+
+
+def _outcome(envelope):
+    """How the command ended, for an envelope that reports an error."""
+    return {key: envelope.get(key) for key in ("status", "exit_code", "error_code", "message")}
+
+
+@pytest.fixture
+def server_audit(tmp_path, monkeypatch):
+    auditor = Auditor(str(tmp_path / "audit.jsonl"))
+    monkeypatch.setattr(AuditService, "the_auditor", auditor)
+    yield
+    auditor.close()
+
+
+@pytest.fixture
+def server(tmp_path, monkeypatch, server_audit):
+    """A server parent with its real job runner and job store; no job process and no site is started."""
+    rig = RunnerRig(tmp_path / "server", monkeypatch)
+    yield rig
+    rig.close()
 
 
 class TestJobAbort:
@@ -36,12 +130,12 @@ class TestJobAbort:
         return args
 
     def test_abort_with_force_no_prompt(self, capsys):
-        """--force skips confirmation prompt; stdout is one JSON line."""
+        """--force skips confirmation prompt; stdout is one JSON line with what the server did."""
         from nvflare.tool.job.job_cli import cmd_job_abort
 
         args = self._make_args(force=True)
         mock_sess = MagicMock()
-        mock_sess.abort_job.return_value = None
+        mock_sess.abort_job.return_value = _abort_result()
 
         with patch("nvflare.tool.job.job_cli._get_session", return_value=mock_sess):
             with patch("sys.stdin") as mock_stdin:
@@ -56,7 +150,12 @@ class TestJobAbort:
         data = json.loads(stdout_lines[0])
         assert data["status"] == "ok"
         assert data["exit_code"] == 0
-        assert data["data"]["status"] == "ABORTED"
+        assert data["data"] == {
+            "job_id": "abc123",
+            "result": "abort_requested",
+            "status": "RUNNING",
+            "verdict": "FINISHED:ABORTED",
+        }
         # no JSON on stderr
         assert not captured.err.strip().startswith("{")
 
@@ -94,7 +193,7 @@ class TestJobAbort:
 
         args = self._make_args(force=False)
         mock_sess = MagicMock()
-        mock_sess.abort_job.return_value = None
+        mock_sess.abort_job.return_value = _abort_result()
 
         with patch("sys.stdin") as mock_stdin:
             mock_stdin.isatty.return_value = True
@@ -160,18 +259,149 @@ class TestJobAbort:
         assert "searched study 'default'" in envelope["message"]
         assert "nvflare job list --study <study_name>" in envelope["hint"]
 
-    def test_abort_job_not_running_exits_1(self):
-        """JOB_NOT_RUNNING exits with code 1 when job is not active."""
+    def test_abort_job_not_running_exits_1(self, capsys):
+        """JOB_NOT_RUNNING exits with code 1 when the job had already finished."""
         from nvflare.tool.job.job_cli import cmd_job_abort
 
         args = self._make_args(force=True)
         mock_sess = MagicMock()
-        mock_sess.abort_job.side_effect = JobNotRunning("job is not running")
+        mock_sess.abort_job.return_value = _abort_result(
+            result=AbortJobResult.ALREADY_FINISHED, job_status=COMPLETED, verdict=COMPLETED
+        )
 
         with patch("nvflare.tool.job.job_cli._get_session", return_value=mock_sess):
             with pytest.raises(SystemExit) as exc_info:
                 cmd_job_abort(args)
         assert exc_info.value.code == 1
+        envelope = json.loads(capsys.readouterr().out)
+        assert envelope["error_code"] == "JOB_NOT_RUNNING"
+        assert envelope["message"] == "Job 'abc123' is not currently running. — job status is FINISHED:COMPLETED"
+
+    @pytest.mark.parametrize(
+        "stop_result, expected",
+        [
+            pytest.param(
+                StopResult(StopKind.ALREADY_FINISHED, COMPLETED, COMPLETED),
+                {
+                    "status": "error",
+                    "exit_code": 1,
+                    "error_code": "JOB_NOT_RUNNING",
+                    "message": f"Job '{JOB_ID}' is not currently running. — job status is FINISHED:COMPLETED",
+                },
+                id="finished",
+            ),
+            pytest.param(
+                StopResult(StopKind.ALREADY_ENDING, RUNNING, COMPLETED),
+                {
+                    "status": "ok",
+                    "exit_code": 0,
+                    "data": {
+                        "job_id": JOB_ID,
+                        "result": "job_finishing",
+                        "status": "RUNNING",
+                        "verdict": "FINISHED:COMPLETED",
+                    },
+                },
+                id="finishing",
+            ),
+            pytest.param(
+                StopResult(StopKind.STOP_ACCEPTED, RUNNING, ABORTED),
+                {
+                    "status": "ok",
+                    "exit_code": 0,
+                    "data": {
+                        "job_id": JOB_ID,
+                        "result": "abort_requested",
+                        "status": "RUNNING",
+                        "verdict": "FINISHED:ABORTED",
+                    },
+                },
+                id="stopping",
+            ),
+        ],
+    )
+    def test_abort_prints_the_status_the_server_reported(self, capsys, server_audit, stop_result, expected):
+        # The real command handler of the server answers a stop request that ended as given; the real
+        # session reads that answer.
+        engine = SimpleNamespace(job_runner=Mock(), new_context=FLContext)
+        engine.job_runner.request_stop.return_value = stop_result
+        session = _session_that_gets(_server_reply(engine, JOB_ID))
+
+        envelope = _abort_from_the_command_line(session, JOB_ID.upper(), capsys)
+
+        # The job is named by the id the server resolved, with the status it has there and the one it will get.
+        assert {key: envelope.get(key) for key in expected} == expected
+        session.api.do_command.assert_called_once_with(f"abort_job {JOB_ID.upper()}", props=None)
+
+    @RIG_WATCHDOG
+    def test_abort_of_an_untracked_job_exits_1(self, capsys, server):
+        # The job is stored as finished and the server parent has no record of it, as after a server restart.
+        job_id = server.store.add(RunStatus.FINISHED_EXECUTION_EXCEPTION)
+        assert server.registry.views() == []
+        session = _session_that_gets(_server_reply(server.engine, job_id))
+
+        envelope = _abort_from_the_command_line(session, job_id, capsys)
+
+        assert _outcome(envelope) == {
+            "status": "error",
+            "exit_code": 1,
+            "error_code": "JOB_NOT_RUNNING",
+            "message": f"Job '{job_id}' is not currently running. — job status is FINISHED:EXECUTION_EXCEPTION",
+        }
+        assert server.status(job_id) == RunStatus.FINISHED_EXECUTION_EXCEPTION.value
+
+    @RIG_WATCHDOG
+    def test_abort_whose_first_reply_was_lost_exits_0(self, capsys, server, monkeypatch):
+        job_id = server.submit()
+        session = _session_that_loses_the_first_reply(server.engine, job_id, monkeypatch)
+
+        envelope = _abort_from_the_command_line(session, job_id, capsys)
+
+        # The request that is sent again finds the job that the first request aborted.
+        assert session.api.do_command.call_count == 2
+        assert server.status(job_id) == ABORTED
+        assert {key: envelope.get(key) for key in ("status", "exit_code", "data")} == {
+            "status": "ok",
+            "exit_code": 0,
+            "data": {"job_id": job_id, "result": "already_finished", "status": ABORTED, "verdict": ABORTED},
+        }
+
+    @RIG_WATCHDOG
+    def test_abort_sent_again_for_a_job_that_was_not_aborted_exits_1(self, capsys, server, monkeypatch):
+        job_id = server.store.add(RunStatus.FINISHED_COMPLETED)
+        session = _session_that_loses_the_first_reply(server.engine, job_id, monkeypatch)
+
+        envelope = _abort_from_the_command_line(session, job_id, capsys)
+
+        assert session.api.do_command.call_count == 2
+        assert _outcome(envelope) == {
+            "status": "error",
+            "exit_code": 1,
+            "error_code": "JOB_NOT_RUNNING",
+            "message": f"Job '{job_id}' is not currently running. — job status is FINISHED:COMPLETED",
+        }
+
+    @RIG_WATCHDOG
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param(JobCommandModule.authorize_job_id, id="not_stored"),
+            pytest.param(JobCommandModule.abort_job, id="deleted_after_authorization"),
+        ],
+    )
+    def test_abort_unknown_job_reply_unchanged(self, capsys, server, command):
+        job_id = str(uuid.uuid4())
+        reply = _server_reply(server.engine, job_id, command)
+        assert reply["meta"] == {"status": "invalid_job_id", "info": job_id}
+
+        envelope = _abort_from_the_command_line(_session_that_gets(reply), job_id, capsys)
+
+        assert _outcome(envelope) == {
+            "status": "error",
+            "exit_code": 1,
+            "error_code": "JOB_NOT_FOUND",
+            "message": f"Job '{job_id}' does not exist. — searched study 'default'",
+        }
 
     def test_abort_authentication_error_propagates(self):
         from nvflare.tool.job.job_cli import cmd_job_abort

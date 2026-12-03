@@ -491,7 +491,7 @@ def run_admin_api_tests(admin_api: Session):
 
     print("\nAborting Job {}:".format(first_job))
     print("\n" + "=" * 50)
-    print(admin_api.abort_job(first_job))
+    print(admin_api.abort_job(first_job)["message"])
     print("\n" + "=" * 50)
     print("\nCommand: pwd")
     print(admin_api.get_working_directory("server"))

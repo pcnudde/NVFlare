@@ -881,7 +881,9 @@ def _print_job_meta_human(meta: dict, print_func):
 
 
 def cmd_job_abort(cmd_args):
-    from nvflare.fuel.flare_api.api_spec import AuthenticationError, JobNotFound, JobNotRunning, NoConnection
+    from nvflare.apis.job_def import RunStatus
+    from nvflare.fuel.flare_api.api_spec import AuthenticationError, JobNotFound, NoConnection
+    from nvflare.fuel.hci.proto import AbortJobResult
     from nvflare.tool.cli_output import output_error, output_ok
     from nvflare.tool.cli_schema import handle_schema_flag
 
@@ -909,7 +911,7 @@ def cmd_job_abort(cmd_args):
 
     try:
         with _job_session_for_args(cmd_args, study=study) as sess:
-            sess.abort_job(cmd_args.job_id)
+            aborted = sess.abort_job(cmd_args.job_id)
     except JobNotFound:
         output_error(
             "JOB_NOT_FOUND",
@@ -918,20 +920,25 @@ def cmd_job_abort(cmd_args):
             hint=_job_not_found_hint(study),
         )
         return
-    except JobNotRunning:
-        output_error(
-            "JOB_NOT_RUNNING",
-            job_id=cmd_args.job_id,
-            detail="abort is available only while the job is running",
-        )
-        return
     except AuthenticationError:
         raise
     except NoConnection as e:
         output_error("CONNECTION_FAILED", exit_code=2, detail=str(e))
         return
 
-    output_ok({"job_id": cmd_args.job_id, "status": "ABORTED"})
+    aborted_by_this_command = aborted.get("resent") and aborted["job_status"] == RunStatus.FINISHED_ABORTED.value
+    if aborted["result"] == AbortJobResult.ALREADY_FINISHED and not aborted_by_this_command:
+        output_error("JOB_NOT_RUNNING", job_id=aborted["job_id"], detail=f"job status is {aborted['job_status']}")
+        return
+
+    output_ok(
+        {
+            "job_id": aborted["job_id"],
+            "result": aborted["result"],
+            "status": aborted["job_status"],
+            "verdict": aborted["verdict"],
+        }
+    )
 
 
 def cmd_job_clone(cmd_args):
