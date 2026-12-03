@@ -688,14 +688,9 @@ def test_sj_probe_of_a_running_job_carries_no_directive_and_no_roster_unless_ask
         (EndOutcome.EXECUTION_EXCEPTION, EndReason.RUNNER_FAILED, "boom", EXECUTION_EXCEPTION, "runner_failed: boom"),
         ("finished", "x", "y", EXECUTION_EXCEPTION, "invalid outcome 'finished' reported"),
         (COMPLETED, "x", "y", EXECUTION_EXCEPTION, f"invalid outcome '{COMPLETED}' reported"),
-        (None, "x", "y", EXECUTION_EXCEPTION, "invalid outcome 'None' reported"),
-        (
-            {"outcome": "completed"},
-            "x",
-            "y",
-            EXECUTION_EXCEPTION,
-            "invalid outcome '{'outcome': 'completed'}' reported",
-        ),
+        (None, "x", "y", EXECUTION_EXCEPTION, "invalid outcome reported"),
+        ({"outcome": "completed"}, "x", "y", EXECUTION_EXCEPTION, "invalid outcome reported"),
+        ("a\nb" + "c" * 100, "x", "y", EXECUTION_EXCEPTION, f"invalid outcome 'a b{'c' * 61}' reported"),
     ],
 )
 def test_sj_report_is_the_end_cause_of_the_job(rig, outcome, reason, detail, status, stored_reason):

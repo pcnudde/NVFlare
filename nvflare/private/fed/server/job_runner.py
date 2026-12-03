@@ -118,6 +118,7 @@ from nvflare.private.fed.server.job_record import (
     Tick,
     WatchFailed,
     boot_action,
+    invalid_outcome_reason,
     sj_exit_was_observed,
 )
 from nvflare.private.fed.server.job_roster import Liveness, RosterReason
@@ -585,7 +586,7 @@ class JobRunner(FLComponent):
         """
         status = _STATUS_OF_OUTCOME.get(outcome) if isinstance(outcome, str) else None
         if status is None:
-            report = SJReported(RunStatus.FINISHED_EXECUTION_EXCEPTION, f"invalid outcome '{outcome}' reported")
+            report = SJReported(RunStatus.FINISHED_EXECUTION_EXCEPTION, invalid_outcome_reason(outcome))
         else:
             report = SJReported(status, f"{reason}: {detail}" if detail else reason)
         answer = self._dispatch(job_id, report)

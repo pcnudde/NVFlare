@@ -298,3 +298,16 @@ def test_job_process_version_error_when_the_job_process_states_no_version():
 
     assert "did not state its version" in error
     assert "2.10.0" in error
+
+
+@pytest.mark.parametrize("child_version", [123, b"2.8.0", ["2.8.0"]])
+def test_job_process_version_that_is_no_text_is_read_as_no_version(child_version):
+    assert job_process_version_error("2.8.0", child_version) == job_process_version_error("2.8.0", None)
+
+
+def test_job_process_version_error_quotes_the_stated_version_as_one_bounded_line():
+    error = job_process_version_error("2.8.0", "9.9.9\nFORGED log line\n" + "A" * 200000)
+
+    assert error.startswith("job process version 9.9.9 FORGED log line AAA")
+    assert "\n" not in error
+    assert len(error) < 200

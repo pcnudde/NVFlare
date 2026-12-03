@@ -14,6 +14,7 @@
 
 import importlib
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -71,7 +72,7 @@ from nvflare.private.fed.client.communicator import Communicator
 from nvflare.private.fed.client.task_execution_policy import TaskExecutionPolicy
 from nvflare.private.fed.resource_stats.handoff import terminal_handoff_path, write_terminal_handoff
 from nvflare.private.fed.resource_stats.measurements import participant_measurements
-from nvflare.private.fed.utils.end_cause import EndOutcome
+from nvflare.private.fed.utils.end_cause import EndOutcome, ProcessEndCause
 from nvflare.private.fed.utils.job_cert_utils import find_job_cert, write_job_cert
 from tests.client_executor_test_utils import (
     ControlledProcessAdapter,
@@ -1250,6 +1251,17 @@ def test_terminal_report_that_cannot_be_read_is_a_failure(tmp_path, body):
     assert runs["job-1"].report == (*RUNNER_FAILED, "invalid report")
 
 
+def test_terminal_report_text_is_kept_as_one_bounded_line(tmp_path):
+    executor, _, runs, _ = _stoppable_job(tmp_path)
+    text = "x\nFORGED log line\n" + "A" * 200000
+
+    assert report_end(executor, "job-1", EndOutcome.EXECUTION_EXCEPTION, text, detail=text)[0] == JobStatusAck.ACCEPTED
+
+    _, reason, detail = runs["job-1"].report
+    for field in (reason, detail):
+        assert "\n" not in field and len(field) <= ProcessEndCause.MAX_DETAIL
+
+
 def test_cj_version_mismatch_is_rejected_killed_and_reported(tmp_path):
     executor, client, runs, runtimes = _stoppable_job(tmp_path, status=ClientStatus.STARTING)
     client.send_request_before_shutdown.return_value = server_reply()
@@ -1269,6 +1281,21 @@ def test_cj_version_mismatch_is_rejected_killed_and_reported(tmp_path):
     assert _ended(client) == (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.VERSION_MISMATCH)
     assert _outcome(client)[JobOutcomeMsgKey.DETAIL] == detail
     assert len(_final_messages(client)) == 1
+
+
+def test_cj_version_text_is_logged_and_answered_as_one_bounded_line(tmp_path, caplog):
+    executor, _, runs, runtimes = _stoppable_job(tmp_path, status=ClientStatus.STARTING)
+
+    with caplog.at_level(logging.ERROR, logger=executor.logger.name):
+        ack, detail = notify_status(
+            executor, "job-1", ClientStatus.STARTED, version="9.9.9\nFORGED log line\n" + "A" * 200000
+        )
+
+    assert ack == JobStatusAck.REJECTED
+    assert "\n" not in detail and len(detail) < 200
+    rejected = [record.getMessage() for record in caplog.records if "client job rejected" in record.getMessage()]
+    assert len(rejected) == 1 and "\n" not in rejected[0] and len(rejected[0]) < 300
+    wait_for(lambda: runtimes["job-1"].terminate_count == 1)
 
 
 @pytest.mark.parametrize("status", [ClientStatus.STARTED, ClientStatus.READY, ClientStatus.STOPPED])

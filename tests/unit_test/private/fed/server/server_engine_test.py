@@ -59,6 +59,7 @@ from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.server.parent_link import ParentLink
 from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
+from nvflare.private.scheduler_constants import ShareableHeader
 from nvflare.utils.job_launcher_utils import generate_server_command, get_credential_env
 
 
@@ -260,6 +261,56 @@ def test_cancel_client_resources_logs_disconnected_client():
     engine._send_admin_requests.assert_not_called()
     engine.logger.error.assert_called_once()
     assert "site-1" in engine.logger.error.call_args.args[0]
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ("no gpu\nFORGED log line\n" + "A" * 200000, "no gpu FORGED log line AAA"),
+        (Shareable(), ""),
+    ],
+    ids=["long-multi-line-text", "no-text"],
+)
+def test_resource_check_refusal_of_a_site_is_logged_and_returned_as_one_bounded_line(body, expected):
+    reply = Message(topic="reply_check_resource", body=body)
+    reply.set_header(MsgHeader.RETURN_CODE, AdminReturnCode.ERROR)
+    engine = _make_cancel_resource_engine([_make_cancel_resource_reply(reply)])
+    engine._make_message_for_check_resource = MagicMock()
+
+    result = engine.check_client_resources(SimpleNamespace(job_id="job-1"), {"site-1": {"gpu": 1}}, FLContext())
+
+    enough, refusal = result["site-1"]
+    assert not enough
+    assert refusal.startswith(expected) and "\n" not in refusal and len(refusal) <= ProcessEndCause.MAX_DETAIL
+    logged = engine.logger.error.call_args.args[0]
+    assert "\n" not in logged and len(logged) <= ProcessEndCause.MAX_DETAIL + 100
+
+
+@pytest.mark.parametrize(
+    "enough, token",
+    [
+        (False, "blocked\nFORGED log line\n" + "A" * 200000),
+        (True, "token\n" + "A" * 2000),
+    ],
+    ids=["not-enough-is-bounded", "granted-token-is-kept"],
+)
+def test_resource_check_reply_of_a_site_bounds_only_a_refusal(enough, token):
+    resp = Shareable()
+    resp.set_header(ShareableHeader.IS_RESOURCE_ENOUGH, enough)
+    resp.set_header(ShareableHeader.RESOURCE_RESERVE_TOKEN, token)
+    reply = Message(topic="reply_check_resource", body=resp)
+    engine = _make_cancel_resource_engine([_make_cancel_resource_reply(reply)])
+    engine._make_message_for_check_resource = MagicMock()
+
+    result = engine.check_client_resources(SimpleNamespace(job_id="job-1"), {"site-1": {"gpu": 1}}, FLContext())
+
+    if enough:
+        assert result["site-1"] == (True, token)
+    else:
+        returned_enough, refusal = result["site-1"]
+        assert not returned_enough
+        assert refusal.startswith("blocked FORGED log line A")
+        assert "\n" not in refusal and len(refusal) <= ProcessEndCause.MAX_DETAIL
 
 
 class _FakeClientManager:

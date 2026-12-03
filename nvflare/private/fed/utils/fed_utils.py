@@ -47,6 +47,7 @@ from nvflare.private.defs import RequestHeader, SSLConstants
 from nvflare.private.event import fire_event
 from nvflare.private.fed.utils.decomposers import private_decomposers
 from nvflare.private.fed.utils.job_cert_utils import NO_JOB_CREDENTIAL, JobCertError, find_job_cert
+from nvflare.private.fed.utils.reported_text import reported_text
 from nvflare.private.privacy_manager import PrivacyManager, PrivacyService
 from nvflare.security.logging import secure_format_exception
 from nvflare.security.security import EmptyAuthorizer, FLAuthorizer
@@ -64,6 +65,7 @@ _DEFAULT_COMPONENT_PATH_AUTHORIZER = ComponentPathAuthorizer()
 _AUTHORIZATION_JOB_META_CACHE = "__authorization_job_meta_cache__"
 _JOB_META_CACHE_MISSING = object()
 _MAJOR_MINOR_VERSION = re.compile(r"^(\d+)\.(\d+)")
+MAX_STATED_VERSION = 64
 
 
 def _warn_once(logger: logging.Logger, cache_key: str, message: str, *args) -> None:
@@ -589,21 +591,23 @@ def wait_for_cell_connection(
     return core_cell.is_cell_connected(target_fqcn)
 
 
-def job_process_version_error(parent_version: str, child_version: Optional[str]) -> Optional[str]:
+def job_process_version_error(parent_version: str, child_version) -> Optional[str]:
     """Tells whether a job process runs a version that its parent process can work with.
 
     The versions are compatible when their leading ``major.minor`` are equal; versions that have no such
-    lead must be equal as a whole.
+    lead must be equal as a whole. The stated version is read as one line of at most ``MAX_STATED_VERSION``
+    characters, so the rejection can go into a log and a job record as it is.
 
     Args:
         parent_version: the version of the parent process
-        child_version: the version that the job process stated, None when it stated none
+        child_version: the version that the job process stated; a value that is no text reads as no version
 
     Returns: None when the versions are compatible, else the text of the rejection
     """
-    if child_version is None:
+    if not isinstance(child_version, str):
         return f"job process did not state its version; parent version is {parent_version}; rebuild the job image"
 
+    child_version = reported_text(child_version, MAX_STATED_VERSION)
     parent = _MAJOR_MINOR_VERSION.match(parent_version)
     child = _MAJOR_MINOR_VERSION.match(child_version)
     if parent and child:

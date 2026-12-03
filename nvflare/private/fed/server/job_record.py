@@ -50,9 +50,11 @@ from nvflare.private.fed.server.job_roster import (
     suspect_site,
 )
 from nvflare.private.fed.utils.end_cause import EndReason, ProcessEndCause
+from nvflare.private.fed.utils.reported_text import reported_text
 from nvflare.security.logging import secure_format_exception, secure_log_traceback
 
 MAX_REASON_LENGTH = 512
+MAX_REPORTED_OUTCOME = 64
 
 # Seconds
 WATCH_RETRY_MAX = 30.0  # longest pause before the exit of a server job process is watched again
@@ -784,6 +786,12 @@ def classify_sj_exit(code: Optional[int]) -> tuple[RunStatus, str]:
     return RunStatus.FINISHED_EXECUTION_EXCEPTION, f"server job exited with code {code} without reporting its outcome"
 
 
+def invalid_outcome_reason(outcome) -> str:
+    """Returns the reason of a job whose server job process reported an outcome that is not one of the known ones."""
+    text = reported_text(outcome, MAX_REPORTED_OUTCOME)
+    return f"invalid outcome '{text}' reported" if text else "invalid outcome reported"
+
+
 class BootKind(Enum):
     ABANDON = 1  # publish FINISHED:ABANDONED; the run folder is left alone
     PUBLISH = 2  # publish the stored end cause; the run folder is left alone
@@ -1376,7 +1384,7 @@ class JobRegistry:
             return _SJ_NOT_TRACKED
         status, reason = event.status, event.reason
         if status not in _REPORTABLE_STATUSES:
-            status, reason = RunStatus.FINISHED_EXECUTION_EXCEPTION, f"invalid outcome '{event.status}' reported"
+            status, reason = RunStatus.FINISHED_EXECUTION_EXCEPTION, invalid_outcome_reason(event.status)
         if s.sj_report is None:
             s.sj_report = SJReport(status, reason, self._wall())
         cause = EndCause(status, reason, CauseSource.SJ_REPORT, self._wall())

@@ -53,8 +53,9 @@ from nvflare.private.admin_defs import Message, MsgHeader
 from nvflare.private.aux_runner import AuxMsgTarget
 from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, RequestHeader, TrainingTopic, new_cell_message
 from nvflare.private.fed.server.server_json_config import ServerJsonConfigurator
-from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
 from nvflare.private.fed.utils.fed_utils import security_close, set_message_security_data
+from nvflare.private.fed.utils.reported_text import reported_text
 from nvflare.private.scheduler_constants import ShareableHeader
 from nvflare.security.logging import secure_format_exception
 from nvflare.widgets.info_collector import InfoCollector
@@ -771,14 +772,15 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
                 error_code = r.reply.get_header(MsgHeader.RETURN_CODE, ReturnCode.OK)
                 message = r.reply.body
                 if error_code != ReturnCode.OK:
-                    self.logger.error(f"Client reply error: {message}")
-                    result[site_name] = (False, message)
+                    refusal = reported_text(message, ProcessEndCause.MAX_DETAIL)
+                    self.logger.error(f"Client reply error: {refusal}")
+                    result[site_name] = (False, refusal)
                 else:
-                    resp = message
-                    result[site_name] = (
-                        resp.get_header(ShareableHeader.IS_RESOURCE_ENOUGH, False),
-                        resp.get_header(ShareableHeader.RESOURCE_RESERVE_TOKEN, ""),
-                    )
+                    enough = message.get_header(ShareableHeader.IS_RESOURCE_ENOUGH, False)
+                    token = message.get_header(ShareableHeader.RESOURCE_RESERVE_TOKEN, "")
+                    if not enough:
+                        token = reported_text(token, ProcessEndCause.MAX_DETAIL)
+                    result[site_name] = (enough, token)
             else:
                 result[site_name] = (False, "")
         return result

@@ -513,6 +513,54 @@ def test_server_job_report_that_makes_no_sense_ends_the_job_as_failed(rig, paylo
     assert rig.view(job_id).end_cause.status == RunStatus.FINISHED_EXECUTION_EXCEPTION
 
 
+_FORGED_TEXT = "x\nFORGED server log line\n" + "A" * 200000
+
+
+def _ends_as_records(caplog):
+    return [record.getMessage() for record in caplog.records if "ends as" in record.getMessage()]
+
+
+@RIG_WATCHDOG
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _report(EndOutcome.EXECUTION_EXCEPTION, _FORGED_TEXT, _FORGED_TEXT),
+        _report(_FORGED_TEXT),
+    ],
+    ids=["reason-and-detail", "outcome"],
+)
+def test_server_job_report_text_is_one_bounded_line_in_the_log_and_the_record(rig, caplog, payload):
+    job_id = rig.run_job()
+
+    with caplog.at_level(logging.INFO):
+        reply = rig.server._listen_command(
+            _server_job_command(job_id, ServerCommandNames.UPDATE_RUN_STATUS, payload=payload)
+        )
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    stored = rig.meta(job_id)[JobMetaKey.END_CAUSE.value]["reason"]
+    assert stored and "\n" not in stored and len(stored) <= ProcessEndCause.MAX_DETAIL
+    assert "\n" not in rig.view(job_id).end_cause.reason
+    ends = _ends_as_records(caplog)
+    assert len(ends) == 1 and "\n" not in ends[0]
+
+
+@RIG_WATCHDOG
+def test_server_job_hello_with_a_long_multi_line_version_is_rejected_with_one_bounded_line(rig, caplog):
+    job_id = rig.run_job()
+
+    with caplog.at_level(logging.INFO):
+        reply = rig.server._listen_command(_server_job_command(job_id, version="9.9.9\n" + _FORGED_TEXT))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.INVALID_REQUEST
+    reject = reply.get_header(MessageHeaderKey.ERROR)
+    assert "\n" not in reject and len(reject) <= 1024
+    end_cause = rig.view(job_id).end_cause
+    assert end_cause.status == RunStatus.FAILED_TO_RUN and "\n" not in end_cause.reason
+    ends = _ends_as_records(caplog)
+    assert len(ends) == 1 and "\n" not in ends[0]
+
+
 def test_server_job_report_is_answered_with_the_return_code_of_the_job_runner(parent_command_server):
     server = parent_command_server
     server.engine.job_runner.on_sj_report.return_value = (F3ReturnCode.SERVICE_UNAVAILABLE, {})

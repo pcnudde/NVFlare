@@ -72,6 +72,7 @@ from nvflare.private.fed.resource_stats.message_traffic import retire_job_traffi
 from nvflare.private.fed.utils.end_cause import EndOutcome, ProcessEndCause
 from nvflare.private.fed.utils.fed_utils import get_job_launcher, job_process_version_error
 from nvflare.private.fed.utils.job_cert_utils import remove_job_cert
+from nvflare.private.fed.utils.reported_text import reported_text
 from nvflare.security.logging import secure_format_exception, secure_log_traceback
 from nvflare.utils.job_launcher_utils import has_cj_resource_spec, validate_cj_execution_lifetime
 
@@ -763,7 +764,11 @@ class JobExecutor(ClientExecutor):
         if isinstance(body, dict):
             outcome, reason, detail = body.get("outcome"), body.get("reason"), body.get("detail") or ""
             if outcome in _END_OUTCOMES and isinstance(reason, str) and reason and isinstance(detail, str):
-                return CJReport(outcome, reason, detail[: ProcessEndCause.MAX_DETAIL])
+                return CJReport(
+                    outcome,
+                    reported_text(reason, ProcessEndCause.MAX_DETAIL),
+                    reported_text(detail, ProcessEndCause.MAX_DETAIL),
+                )
         return CJReport(EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.RUNNER_FAILED, "invalid report")
 
     def _job_fqcn(self, job_id: str):

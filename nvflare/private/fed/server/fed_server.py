@@ -662,7 +662,10 @@ class FederatedServer(BaseServer):
         if command == ServerCommandNames.UPDATE_RUN_STATUS:
             report = request.payload if isinstance(request.payload, dict) else {}
             return_code, reply = job_runner.on_sj_report(
-                job_id, report.get("outcome"), report.get("reason") or "", report.get("detail") or ""
+                job_id,
+                report.get("outcome"),
+                reported_text(report.get("reason"), ProcessEndCause.MAX_DETAIL),
+                reported_text(report.get("detail"), ProcessEndCause.MAX_DETAIL),
             )
             return make_cellnet_reply(return_code, "", reply)
 
