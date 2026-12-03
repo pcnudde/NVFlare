@@ -702,7 +702,11 @@ class Communicator:
 
         Args:
             interval: seconds to wait after a heartbeat before sending the next one, at least
-                ``MIN_HEARTBEAT_INTERVAL``. A failed heartbeat is retried after ``HEARTBEAT_RETRY_INTERVAL``.
+                ``MIN_HEARTBEAT_INTERVAL``. After a heartbeat that the server answered as unauthenticated, or
+                that raised an error, the next one is sent after ``HEARTBEAT_RETRY_INTERVAL`` instead. Any other
+                reply, including one that reports a communication error, is followed by the normal wait. A
+                heartbeat that timed out is such a reply, unless ``secure_train`` is set and the server session
+                check that follows it raises. In simulate mode such a reply ends the loop unless it is OK.
         """
         fl_ctx = engine.new_context()
         simulate_mode = fl_ctx.get_prop(FLContextKey.SIMULATE_MODE, False)

@@ -221,8 +221,12 @@ Client heartbeat and retry configuration (client_train.py, base_client_deployer.
 
 **Note**: ``heart_beat_interval`` must be less than the server's ``heart_beat_timeout`` for
 proper client status tracking. A value below 1 second is raised to 1 second. After a heartbeat
-that the server rejected, or that raised an error, the client sends the next one after a fixed
-5 seconds. Both waits end at once when the client shuts down.
+that the server answered as unauthenticated (for example a disabled client), or that raised an
+error, the client sends the next one after a fixed 5 seconds; after any other reply, including
+one that reports a communication error, it waits the normal interval. A heartbeat that timed
+out counts as any other reply, except in secure mode when the client then fails to authenticate
+the server again: that is an error, followed by the 5 second wait. Both waits end at once when
+the client shuts down.
 
 Client-to-Server Communication
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

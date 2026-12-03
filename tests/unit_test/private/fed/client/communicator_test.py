@@ -332,6 +332,40 @@ def test_heartbeat_failure_waits_on_the_event(monkeypatch, failure):
     assert loop.waits == [5.0, 30.0]
 
 
+@pytest.mark.parametrize("secure_train", [False, True], ids=["plain", "secure"])
+def test_heartbeat_answered_with_a_communication_error_waits_the_normal_interval(monkeypatch, secure_train):
+    communicator = Communicator(client_config={"client_name": "site-1"}, secure_train=secure_train)
+    communicator._authenticator = Mock()
+    replies = [_reply(ReturnCode.COMM_ERROR), _reply(ReturnCode.OK)]
+
+    loop = _run_heartbeat_loop(communicator, monkeypatch, interval=30, replies=replies)
+
+    assert communicator.cell.send_request.call_count == 2
+    assert loop.waits == [30.0, 30.0]
+    communicator._authenticator.challenge_server.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "secure_train, server_authenticated, expected_waits",
+    [(False, False, [30.0, 30.0]), (True, True, [30.0, 30.0]), (True, False, [5.0, 30.0])],
+    ids=["plain", "secure-server-authenticated", "secure-server-not-authenticated"],
+)
+def test_timed_out_heartbeat_is_retried_early_only_when_the_server_check_fails(
+    monkeypatch, secure_train, server_authenticated, expected_waits
+):
+    communicator = Communicator(client_config={"client_name": "site-1"}, secure_train=secure_train)
+    verifier = Mock(**{"verify.return_value": True}) if server_authenticated else None
+    communicator._authenticator = Mock()
+    communicator._authenticator.challenge_server.return_value = (None, verifier)
+    replies = [_reply(ReturnCode.TIMEOUT), _reply(ReturnCode.OK)]
+
+    loop = _run_heartbeat_loop(communicator, monkeypatch, interval=30, replies=replies)
+
+    assert communicator.cell.send_request.call_count == 2
+    assert loop.waits == expected_waits
+    assert communicator._authenticator.challenge_server.call_count == (1 if secure_train else 0)
+
+
 @pytest.mark.parametrize("secure_train", [False, True], ids=["plain", "server-session-check-fails"])
 def test_rejected_heartbeat_still_stops_the_jobs_the_server_names(monkeypatch, secure_train):
     communicator = Communicator(client_config={"client_name": "site-1"}, secure_train=secure_train)
