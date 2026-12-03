@@ -269,8 +269,8 @@ Prepare directly into the shared runtime workspace:
        --output /lustre/proj123/nvflare/site-1
 
 Run one parent per workspace. Re-running prepare with the same output replaces
-the complete workspace. Stop the parent and preserve required runs, snapshots,
-and server job storage before updating it.
+the complete workspace. Stop the parent and preserve required runs and the
+server job store (``jobs-storage/``) before updating it.
 
 Start a parent on a login or service host:
 

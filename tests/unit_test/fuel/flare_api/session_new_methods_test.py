@@ -338,14 +338,14 @@ class TestShutdown:
         mock_cmd.assert_called_once_with(f"{AdminCommandNames.SHUTDOWN} {TargetType.ALL}")
 
     def test_shutdown_system_returns_after_accepted_shutdown(self):
-        # The server reports itself as started while a job that was stopped for the shutdown is being closed.
+        # The server may still report itself as started while it closes the jobs stopped for the shutdown,
+        # so the call must not poll the server status after the shutdown was accepted.
         session = _make_session()
         commands = []
 
         def do_command(command, props=None):
             commands.append(command)
-            meta = {MetaKey.SERVER_STATUS: "started"} if command.startswith("admin_check_status") else None
-            return _ok_meta_result(meta)
+            return _ok_meta_result()
 
         session.api.do_command.side_effect = do_command
 

@@ -1849,14 +1849,14 @@ def new_session(
         secure_mode=secure_mode,
         study=study,
     )
-    if auto_login_max_tries is not None and getattr(session, "api", None):
-        session.api.auto_login_max_tries = auto_login_max_tries
-    if command_timeout is not None:
-        session.set_timeout(command_timeout)
     try:
+        if auto_login_max_tries is not None and getattr(session, "api", None):
+            session.api.auto_login_max_tries = auto_login_max_tries
+        if command_timeout is not None:
+            session.set_timeout(command_timeout)
         session.try_connect(timeout)
         return session
-    except Exception:
+    except BaseException:
         try:
             session.close()
         except Exception as cleanup_error:

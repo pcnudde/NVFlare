@@ -107,15 +107,25 @@ def test_recipe_production_kit_matches_provision_workspace():
     assert Path(admin_kit).is_relative_to(workspace)
 
 
-def test_api_notebook_resubmits_and_cleans_up_both_jobs(monkeypatch):
+def test_api_notebook_resubmits_and_cleans_up_both_jobs(monkeypatch, capsys):
+    from nvflare.apis.job_def import RunStatus
     from nvflare.app_common.np.recipes.fedavg import NumpyFedAvgRecipe
     from nvflare.fuel.flare_api import flare_api
+    from nvflare.fuel.hci.proto import AbortJobResult
 
     monkeypatch.chdir(_TUTORIALS)
     session = Mock()
     session.submit_job.side_effect = ["first-job", "repeat-job"]
     session.list_jobs.return_value = []
-    session.abort_job.return_value = "Abort signal sent"
+    abort_reply = {
+        "job_id": "repeat-job",
+        "result": AbortJobResult.ALREADY_FINISHED,
+        "job_status": RunStatus.FINISHED_COMPLETED.value,
+        "verdict": RunStatus.FINISHED_COMPLETED.value,
+        "message": "job repeat-job has already finished",
+        "resent": False,
+    }
+    session.abort_job.return_value = abort_reply
     export = Mock()
     monkeypatch.setattr(NumpyFedAvgRecipe, "export", export)
     monkeypatch.setattr(flare_api, "new_secure_session", Mock(return_value=session))
@@ -133,6 +143,7 @@ def test_api_notebook_resubmits_and_cleans_up_both_jobs(monkeypatch):
     session.clone_job.assert_not_called()
     # The tutorial calls abort_job() once.
     assert session.abort_job.call_args_list == [call("repeat-job")]
+    assert str(abort_reply) in capsys.readouterr().out
     assert [call.args[0] for call in session.monitor_job.call_args_list] == ["first-job", "repeat-job"]
     assert [call.args[0] for call in session.delete_job.call_args_list] == ["repeat-job", "first-job"]
     session.close.assert_called_once()

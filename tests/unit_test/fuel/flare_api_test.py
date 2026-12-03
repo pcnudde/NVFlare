@@ -32,7 +32,7 @@ from nvflare.fuel.flare_api.api_spec import (
     SessionExpired,
     SubmitTokenJobDeleted,
 )
-from nvflare.fuel.flare_api.flare_api import Session, new_session
+from nvflare.fuel.flare_api.flare_api import Session, new_insecure_session, new_secure_session, new_session
 from nvflare.fuel.hci.client.api import APIStatus, ResultKey
 from nvflare.fuel.hci.proto import MetaKey, MetaStatusValue
 from tests.timing_utils import isolate_time
@@ -363,6 +363,38 @@ def test_new_session_closes_session_on_connect_failure():
         with pytest.raises(NoConnection):
             new_session("admin@nvidia.com", "/tmp/startup", timeout=5.0)
 
+    fake_session.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "create",
+    [
+        lambda: new_session("admin@nvidia.com", "/tmp/startup", timeout=5.0),
+        lambda: new_secure_session("admin@nvidia.com", "/tmp/startup", timeout=5.0),
+        lambda: new_insecure_session("/tmp/startup", timeout=5.0),
+    ],
+    ids=["new_session", "new_secure_session", "new_insecure_session"],
+)
+def test_interrupt_during_connect_closes_the_session(create):
+    fake_session = MagicMock()
+    fake_session.try_connect.side_effect = KeyboardInterrupt()
+
+    with patch("nvflare.fuel.flare_api.flare_api.Session", return_value=fake_session):
+        with pytest.raises(KeyboardInterrupt):
+            create()
+
+    fake_session.close.assert_called_once()
+
+
+def test_interrupt_while_applying_session_options_closes_the_session():
+    fake_session = MagicMock()
+    fake_session.set_timeout.side_effect = KeyboardInterrupt()
+
+    with patch("nvflare.fuel.flare_api.flare_api.Session", return_value=fake_session):
+        with pytest.raises(KeyboardInterrupt):
+            new_session("admin@nvidia.com", "/tmp/startup", timeout=5.0, command_timeout=2.5)
+
+    fake_session.try_connect.assert_not_called()
     fake_session.close.assert_called_once()
 
 

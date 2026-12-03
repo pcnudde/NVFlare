@@ -151,6 +151,9 @@ class JobHandleSpec(ABC):
             a stop. The job process reports its outcome to its parent itself; the parent falls back on this
             code when no report arrived.
 
+            Only an integer is an exit code: the caller reads any other value (None, a bool, a str) as an exit
+            code that is not known, the same as JobReturnCode.UNKNOWN.
+
         """
         raise NotImplementedError()
 

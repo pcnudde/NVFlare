@@ -375,7 +375,7 @@ Example ``workspace-pvc.yaml``:
      # If your cluster has no default StorageClass, uncomment and set this.
      # storageClassName: <storage-class-name>
 
-Use a larger size if the server's job history, snapshots, or logs need more
+Use a larger size if the server's job store, job run folders, or logs need more
 space. Use a distinct workspace claim per participant when multiple
 participants run in the same namespace.
 
@@ -458,8 +458,8 @@ Use ``--kubectl oc`` when staging into OpenShift with ``oc`` instead of
 ``startup/``, then patches ``helm_chart/values.yaml`` so the parent pod mounts them at
 ``/var/tmp/nvflare/workspace/local`` and
 ``/var/tmp/nvflare/workspace/startup``. The workspace PVC is still mounted at
-the workspace root for writable runtime state such as jobs, snapshots, logs, and
-``transfer/``. After this staging command succeeds, run the printed
+the workspace root for writable runtime state such as the job store
+(``jobs-storage/``), job run folders, logs, and ``transfer/``. After this staging command succeeds, run the printed
 ``helm_command`` or the equivalent ``helm upgrade --install`` command for the
 prepared chart. The staged ConfigMap and Secret are separate from the Helm
 release. After uninstalling the release, run the printed ``cleanup_command``
@@ -1120,8 +1120,8 @@ Then:
 #. Run ``nvflare deploy prepare`` again for every affected participant.
 #. Back up any PVC content you need to keep before restaging. On the server
    workspace PVC, that usually includes ``transfer/`` (admin uploads), the
-   site directory holding job history and snapshots, and any log files at the
-   workspace root. Client workspace PVCs typically have little to preserve
+   job store ``jobs-storage/`` holding the job history, and any log files at
+   the workspace root. Client workspace PVCs typically have little to preserve
    beyond optional logs.
 #. Restage ``startup/`` and ``local/`` using the selected method. For the PVC
    method, replace those folders on the participant's workspace PVC and remove
@@ -1295,5 +1295,5 @@ Delete the namespace only if it is dedicated to this deployment:
 
 Depending on the storage class reclaim policy, PVC-backed volumes may remain
 after deleting Helm releases or namespaces. Remove retained volumes only after
-confirming that the startup kits, logs, snapshots, job history, and study data
+confirming that the startup kits, logs, job history, and study data
 no longer need to be preserved.
