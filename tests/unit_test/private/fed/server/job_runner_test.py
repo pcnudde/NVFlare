@@ -291,6 +291,38 @@ def test_request_stop_of_an_untracked_job_with_a_stored_archive_answers_from_its
     assert rig.stop(job_id) == StopResult(StopKind.ALREADY_FINISHED, COMPLETED, COMPLETED)
 
 
+def _fail_a_caller_that_keeps_reading(rig, monkeypatch, job_id, reads=5):
+    """Fails each read of the job from the job store that follows ``reads`` reads of it."""
+    get_job, seen = rig.store._manager.get_job, []
+
+    def read(jid, fl_ctx):
+        if jid == job_id:
+            seen.append(jid)
+            assert len(seen) <= reads, f"job {job_id} was read more than {reads} times"
+        return get_job(jid, fl_ctx)
+
+    monkeypatch.setattr(rig.store._manager, "get_job", read)
+
+
+@pytest.mark.parametrize("left_with", ["a stored end cause and archive", "nothing more"])
+def test_request_stop_of_an_untracked_job_whose_stored_meta_names_another_job_fails(rig, monkeypatch, left_with):
+    stored_as, named = str(uuid.uuid4()), str(uuid.uuid4())
+    meta = {JobMetaKey.JOB_ID.value: named, JobMetaKey.STATUS.value: RUNNING}
+    if left_with == "a stored end cause and archive":
+        cause = EndCause(RunStatus.FINISHED_COMPLETED, "workflows_done", CauseSource.SJ_REPORT, rig.wall())
+        meta.update(cause.to_meta(), **archive_meta(ArchiveState.STORED))
+    rig.store.storage.create_object(rig.store.job_uri(stored_as), b"", meta)
+    _fail_a_caller_that_keeps_reading(rig, monkeypatch, stored_as)
+
+    # The request is answered with the error: it does not look at the job again and again.
+    with pytest.raises(RuntimeError, match="the stored job names another job id"):
+        rig.stop(stored_as)
+
+    # Nothing is tracked, under either id, and nothing is closed or written.
+    assert rig.registry.views() == [] and rig.run_close() == 0
+    assert rig.history(stored_as) == [RUNNING] and rig.meta(named) is None
+
+
 def test_stop_request_whose_store_fails_changes_nothing(rig):
     job_id = rig.submit()
     rig.store.fail_next("transition_status", OSError("store down"))

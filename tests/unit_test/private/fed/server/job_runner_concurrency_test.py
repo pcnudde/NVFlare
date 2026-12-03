@@ -24,10 +24,12 @@ the runner, on a thread that the end of the test ends where the loop waits for w
 """
 
 import itertools
+import logging
 import sys
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 
@@ -45,10 +47,21 @@ from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.f3.endpoint import Endpoint
 from nvflare.private.defs import CellMessageHeaderKeys, RequestHeader, TrainingTopic, new_cell_message
 from nvflare.private.fed.server.job_admission import ADMISSION_IDLE_RESCAN
-from nvflare.private.fed.server.job_record import CauseSource, JobRegistry, LifecycleConfig, Phase, StopKind, StopResult
+from nvflare.private.fed.server.job_archive import archive_meta
+from nvflare.private.fed.server.job_record import (
+    ArchiveState,
+    CauseSource,
+    EndCause,
+    JobRegistry,
+    LifecycleConfig,
+    Phase,
+    SJExit,
+    StopKind,
+    StopResult,
+)
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
 from tests.job_lifecycle_test_utils import WORKSPACE_STORED, Gate, RunnerRig
-from tests.timing_utils import WAIT_TIMEOUT, ThreadGroup, wait_for
+from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup, wait_for
 
 # The runner reads a manual clock: a wait that the code under test should not make would never end by itself.
 pytestmark = pytest.mark.timeout(3 * WAIT_TIMEOUT)
@@ -69,6 +82,7 @@ ABANDONED = RunStatus.ABANDONED.value
 ACTIVE = (RunStatus.DISPATCHED, RunStatus.RUNNING)
 
 END_CAUSE = JobMetaKey.END_CAUSE.value
+SJ_EXIT = JobMetaKey.SJ_EXIT.value
 
 CFG = LifecycleConfig()
 
@@ -810,6 +824,74 @@ def test_stop_all_with_concurrent_exit(rig, monkeypatch):
     statuses = {job_id: rig.status(job_id) for job_id in (held, retiring, ending, running)}
     assert statuses == {held: ABORTED, retiring: EXECUTION_EXCEPTION, ending: EXECUTION_EXCEPTION, running: ABORTED}
     assert rig.registry.views() == []
+
+
+def _hold_first_read(rig, monkeypatch, job_id):
+    """Hold the first read of the job from the job store, when it has read the job; returns the gate."""
+    gate, get_job, held = Gate(), rig.store._manager.get_job, []
+
+    def read_then_hold(jid, fl_ctx):
+        job = get_job(jid, fl_ctx)
+        if jid == job_id and not held:
+            held.append(jid)
+            gate.pass_through()
+        return job
+
+    monkeypatch.setattr(rig.store._manager, "get_job", read_then_hold)
+    return gate
+
+
+def _left_to_be_closed(rig, archive, sj_exit):
+    """A job that an earlier server parent left as running, with its outcome stored, for this one to close."""
+    cause = EndCause(RunStatus.FINISHED_EXECUTION_EXCEPTION, "runner_failed", CauseSource.SJ_REPORT, rig.wall() - 60.0)
+    job_id = rig.store.add(RunStatus.RUNNING, **cause.to_meta(), **archive_meta(archive), **{SJ_EXIT: sj_exit})
+    run_dir = Path(rig.run_dir(job_id))
+    run_dir.mkdir(parents=True)
+    (run_dir / "log.txt").write_text("log")
+    return job_id
+
+
+@pytest.mark.parametrize(
+    "archive, sj_exit",
+    [(ArchiveState.STORED, None), (ArchiveState.NONE, SJExit(code=0, time=1.0).to_meta(None))],
+    ids=["workspace archive stored", "exit of the server job seen"],
+)
+def test_untracked_job_that_two_callers_find_is_tracked_and_closed_once(rig, monkeypatch, caplog, archive, sj_exit):
+    job_id = _left_to_be_closed(rig, archive, sj_exit)
+    rig.runner.note_unreconciled(job_id)
+    # Without such a lock in the runner nothing holds the stop back: it is seen to end, not to wait.
+    one_at_a_time = ObservedLock(getattr(rig.runner, "_reconcile_lock", None))
+    monkeypatch.setattr(rig.runner, "_reconcile_lock", one_at_a_time, raising=False)
+    # Job admission is held when it has read the job as running, before it tracks the job.
+    gate = _hold_first_read(rig, monkeypatch, job_id)
+    stopped, closed, stop_ended = [], [], threading.Event()
+
+    def stop_and_close():
+        try:
+            stopped.append(rig.stop(job_id))
+            closed.append(rig.run_close())
+        finally:
+            stop_ended.set()
+
+    with ThreadGroup(gate.release) as threads:
+        threads.start(rig.admit)
+        assert gate.entered.wait(WAIT_TIMEOUT)
+        threads.start(stop_and_close)
+
+        # The stop finds the same job, and waits for the caller that is looking at it.
+        wait_for(lambda: one_at_a_time.blocked.is_set() or stop_ended.is_set())
+        stop_waited = one_at_a_time.blocked.is_set() and not stop_ended.is_set()
+        gate.release.set()
+
+    assert not gate.expired
+    # Job admission tracked the job; the stop found its record, which was then closed.
+    assert stopped == [StopResult(StopKind.ALREADY_ENDING, RUNNING, EXECUTION_EXCEPTION)]
+    assert closed == [1] and rig.run_close() == 0
+    assert rig.history(job_id) == [RUNNING, EXECUTION_EXCEPTION]
+    assert rig.registry.views() == []
+    errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+    assert [error for error in errors if job_id in error] == []
+    assert stop_waited, "the stop did not wait for the caller that had read the job"
 
 
 # The close worker

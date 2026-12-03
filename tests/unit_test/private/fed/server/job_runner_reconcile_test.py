@@ -328,8 +328,8 @@ def test_boot_ignores_per_run_keys_without_claim_marker(rig):
 
 
 def test_boot_only_sets_the_status_of_a_job_with_an_id_that_no_job_of_this_server_can_have(rig):
-    # A server before job ids were checked could run a job under such an id.
-    job_id = "job-of-an-old-server"
+    # Not an id that this server generates.
+    job_id = "job-1"
     left = {JobMetaKey.JOB_ID.value: job_id, JobMetaKey.STATUS.value: RUNNING}
     left.update(_verdict(rig).to_meta(), **archive_meta(ArchiveState.NONE), **{SJ_EXIT: EXIT_SEEN})
     rig.store.storage.create_object(rig.store.job_uri(job_id), b"", left)
@@ -339,7 +339,7 @@ def test_boot_only_sets_the_status_of_a_job_with_an_id_that_no_job_of_this_serve
 
     assert rig.history(job_id) == [RUNNING, ABANDONED]
     assert rig.meta(job_id)[END_CAUSE] == _abandoned(rig, RUNNING)
-    # No folder is derived from the id: nothing is archived, removed or changed.
+    # Only the status is set.
     assert rig.registry.views() == [] and rig.run_close() == 0
     assert (run_dir / "log.txt").exists() and _credential(run_dir) == CREDENTIAL
     assert _stored_archives(rig, job_id) == 0
@@ -623,6 +623,31 @@ def test_job_that_cannot_be_reconciled_is_logged_again_when_the_error_changes(ri
     assert _reconcile_failures(caplog, job_id)[3:] == ["OSError: store down"]
 
 
+@pytest.mark.parametrize(
+    "left",
+    [left for left in LEFT if left.name in ("archive stored", "exit of the server job seen", "no end cause")],
+    ids=lambda left: left.name,
+)
+def test_job_whose_stored_meta_names_another_job_is_not_reconciled(rig, caplog, left):
+    stored_as, named = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
+    meta = {**left.meta(rig), JobMetaKey.JOB_ID.value: named, JobMetaKey.STATUS.value: RUNNING}
+    rig.store.storage.create_object(rig.store.job_uri(stored_as), b"", meta)
+    run_dirs = [_leave_run_folder(rig, job_id) for job_id in (stored_as, named)]
+
+    # The server start looks at a job under the id that its meta names, and so not at this one. Job admission
+    # notes a job under the id that it is stored under.
+    rig.boot()
+    rig.runner.note_unreconciled(stored_as)
+    for _ in range(3):
+        rig.admit()
+
+    # The job is tracked under neither id, and nothing of either is closed, written or removed.
+    assert rig.registry.views() == [] and rig.run_close() == 0
+    assert rig.history(stored_as) == [RUNNING] and rig.meta(stored_as) == meta
+    assert [_credential(run_dir) for run_dir in run_dirs] == [CREDENTIAL, CREDENTIAL]
+    assert _reconcile_failures(caplog, stored_as) == ["RuntimeError: the stored job names another job id"]
+
+
 def test_job_that_is_claimed_while_it_is_looked_at_is_left_to_its_claim(rig, monkeypatch):
     job_id = rig.submit()
     rig.runner.note_unreconciled(job_id)
@@ -631,7 +656,10 @@ def test_job_that_is_claimed_while_it_is_looked_at_is_left_to_its_claim(rig, mon
     def claim_then_read(jid, fl_ctx):
         if not passes:
             passes.append(None)
-            passes[0] = rig.admit()
+            with monkeypatch.context() as patch:
+                # One caller at a time looks at the jobs that are not tracked, and one does: this pass only claims.
+                patch.setattr(rig.runner, "retry_unreconciled", lambda fl_ctx: None)
+                passes[0] = rig.admit()
         return get_job(jid, fl_ctx)
 
     monkeypatch.setattr(rig.store._manager, "get_job", claim_then_read)

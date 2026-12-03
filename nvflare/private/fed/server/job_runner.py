@@ -262,6 +262,8 @@ class JobRunner(FLComponent):
         # Jobs whose stored status may be DISPATCHED or RUNNING without a record, each with the error of its last
         # failed try (None before the first one). Once the server runs, only the admission thread touches the map.
         self._unreconciled = {}
+        # Held by the one caller that reads such a job and, from what it read, starts to track it.
+        self._reconcile_lock = threading.Lock()
         self._effects = {
             PersistCause: self._persist_cause,
             PersistSJExit: self._persist_sj_exit,
@@ -333,6 +335,9 @@ class JobRunner(FLComponent):
             fl_ctx: FLContext
 
         Returns: what the request did, with the status that the job has or will get
+
+        Raises:
+            RuntimeError: the job is stored as dispatched or running, is not tracked and cannot be read
         """
         cause = EndCause(RunStatus.FINISHED_ABORTED, reason, CauseSource(source.value), self._wall())
         job_manager = self._job_manager()
@@ -428,31 +433,38 @@ class JobRunner(FLComponent):
         that is not stored.
 
         Raises:
-            RuntimeError: the job is stored but cannot be read
+            RuntimeError: the job is stored but cannot be read, or what is stored under its id is another job
         """
         registry, job_manager = self.registry, self._job_manager()
-        if registry.has(job_id):
-            return
-        job = job_manager.get_job(job_id, fl_ctx)
-        if job is None and self._is_stored(job_id, fl_ctx):
-            raise RuntimeError("the job is stored but cannot be read")
-        stored = job.meta.get(JobMetaKey.STATUS.value) if job else None
-        if stored not in _LEFT_UNFINISHED or registry.has(job_id):
-            # A claim tracks its job before it writes the status that was just read.
-            return
+        # One caller at a time reads the job and tracks it: the next one finds its record or, once the job is
+        # closed, reads its final status.
+        with self._reconcile_lock:
+            if registry.has(job_id):
+                return
+            job = job_manager.get_job(job_id, fl_ctx)
+            if job is None and self._is_stored(job_id, fl_ctx):
+                raise RuntimeError("the job is stored but cannot be read")
+            stored = job.meta.get(JobMetaKey.STATUS.value) if job else None
+            if stored not in _LEFT_UNFINISHED or registry.has(job_id):
+                # A claim tracks its job before it writes the status that was just read.
+                return
+            if job.job_id != job_id:
+                raise RuntimeError("the stored job names another job id")
 
-        found = f"job {job_id}: stored as {stored} and not tracked by this server"
-        if is_valid_job_id(job_id):
-            action, run_dir = boot_action(job.meta), self.engine.get_workspace().get_run_dir(job_id)
-        else:
-            # No folder of this server belongs to an id that none of its jobs can have: only the status is set.
-            action, run_dir = BootAction(BootKind.ABANDON), None
+            found = f"job {job_id}: stored as {stored} and not tracked by this server"
+            if is_valid_job_id(job_id):
+                action, run_dir = boot_action(job.meta), self.engine.get_workspace().get_run_dir(job_id)
+            else:
+                # Not an id that this server generates: only the status is set.
+                action, run_dir = BootAction(BootKind.ABANDON), None
 
-        if action.kind is BootKind.RESUME:
-            record = JobRecord.at_boot(job, RunStatus(stored), action.cause, action.archive, self._clock())
-            if registry.insert_boot(record):
-                self.logger.info(f"{found}: closing it as {action.cause.status.value}, its stored end cause")
-            return
+            if action.kind is BootKind.RESUME:
+                record = JobRecord.at_boot(job, RunStatus(stored), action.cause, action.archive, self._clock())
+                if registry.insert_boot(record):
+                    self.logger.info(f"{found}: closing it as {action.cause.status.value}, its stored end cause")
+                return
+
+        # Two callers may get here for one job: the status is set only while it is dispatched or running.
         if action.kind is BootKind.PUBLISH:
             cause, why = action.cause, "its stored end cause"
             meta = archive_meta(action.archive, action.detail) if action.archive is not None else {}
