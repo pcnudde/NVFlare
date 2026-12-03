@@ -2596,6 +2596,28 @@ def test_wait_child_process_without_registration_cannot_remove_credentials(tmp_p
     client.send_request_before_shutdown.assert_not_called()
 
 
+@pytest.mark.parametrize("returned", [True, False])
+def test_exit_code_that_is_a_bool_is_read_as_not_known(returned):
+    """Only an integer is an exit code. True equals 1, the code after which a client job may be replaced."""
+    client = MagicMock()
+    client.client_name = "site-1"
+    client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
+    job_executor = JobExecutor(client=client)
+    job_handle = _exited_handle(returned)
+    job_handle.can_restart.return_value = True
+    register_run(job_executor, "job-1", job_handle, status=ClientStatus.STARTED)
+    fl_ctx = MagicMock()
+
+    run_monitor(
+        job_executor, "job-1", client=client, resource_manager=MagicMock(), workspace="/tmp/workspace", fl_ctx=fl_ctx
+    )
+
+    payload = _outcome(client)
+    assert payload[JobOutcomeMsgKey.CODE] == JobReturnCode.UNKNOWN
+    assert payload[JobOutcomeMsgKey.DETAIL] == f"client job ended without a report (code {JobReturnCode.UNKNOWN})"
+    assert not JobExecutor._may_be_replaced(None, payload[JobOutcomeMsgKey.CODE])
+
+
 @pytest.mark.parametrize(
     ("return_code", "process_status", "abort_requested", "ended"),
     [

@@ -1110,7 +1110,8 @@ class JobExecutor(ClientExecutor):
                 else:
                     # A confirmed exit is followed by the final message: nothing is told early any more.
                     self._resolved(run)
-                    return code
+                    # Only an integer is an exit code; True would pass for code 1.
+                    return JobReturnCode.UNKNOWN if isinstance(code, bool) else code
             if early is not None:
                 # One attempt; the pass starts again with the time that it took.
                 self._send_early_outcome(run, ex, early, interval)
