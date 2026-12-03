@@ -31,7 +31,6 @@ from nvflare.apis.fl_constant import (
     ConfigVarName,
     ConnPropKey,
     FLContextKey,
-    MachineStatus,
     ReservedKey,
     SecureTrainConst,
     ServerCommandKey,
@@ -882,7 +881,7 @@ def test_start_run_returns_when_the_run_is_over_before_its_thread_start_returns(
     server.start_run("job-1", "run-root", MagicMock(), MagicMock())
 
     runner.run.assert_called_once_with()
-    assert server.engine.engine_info.status == MachineStatus.STOPPED
+    assert (server.end_cause.outcome, server.end_cause.reason) == (EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
 
 
 _JOB_SITES = ("site-1", "site-2", "site-3")

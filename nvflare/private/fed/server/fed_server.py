@@ -28,7 +28,6 @@ from nvflare.apis.fl_constant import (
     ConfigVarName,
     ConnPropKey,
     FLContextKey,
-    MachineStatus,
     SecureTrainConst,
     ServerCommandKey,
     ServerCommandNames,
@@ -1132,8 +1131,6 @@ class FederatedServer(BaseServer):
                 fl_ctx.set_prop(FLContextKey.SECURE_MODE, self.secure_train, private=True, sticky=True)
                 fl_ctx.set_prop(FLContextKey.RUNNER, self.server_runner, private=True, sticky=True)
 
-            # Before the thread starts: a run that ends at once must not have its STOPPED overwritten.
-            self.engine.engine_info.status = MachineStatus.STARTED
             engine_thread = threading.Thread(target=self.run_engine, name="run_engine")
             engine_thread.start()
             self._supervise_run(engine_thread)
@@ -1203,8 +1200,6 @@ class FederatedServer(BaseServer):
             self.end_cause.set(EndOutcome.EXECUTION_EXCEPTION, EndReason.RUNNER_FAILED, detail)
             self.logger.error(f"FL server execution exception: {detail}")
             secure_log_traceback(self.logger)
-        finally:
-            self.engine.engine_info.status = MachineStatus.STOPPED
 
     def deploy(self, args, grpc_args=None, secure_train=False, enable_admin_listener=True):
         super().deploy(args, grpc_args, secure_train, enable_admin_listener=enable_admin_listener)

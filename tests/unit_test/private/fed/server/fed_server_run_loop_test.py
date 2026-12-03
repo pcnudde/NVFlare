@@ -25,7 +25,7 @@ import pytest
 from nvflare.apis.client import Client
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
-from nvflare.apis.fl_constant import MachineStatus, ReservedTopic, ServerCommandNames
+from nvflare.apis.fl_constant import ReservedTopic, ServerCommandNames
 from nvflare.apis.fl_context import FLContextManager
 from nvflare.apis.utils.event import fire_event_to_components
 from nvflare.apis.utils.reliable_message import ReliableMessage
@@ -38,7 +38,6 @@ from nvflare.private.fed.server.fed_server import FederatedServer
 from nvflare.private.fed.server.parent_link import ParentLink
 from nvflare.private.fed.server.server_app_runner import ServerAppRunner
 from nvflare.private.fed.server.server_engine import ServerEngine
-from nvflare.private.fed.server.server_engine_internal_spec import EngineInfo
 from nvflare.private.fed.server.server_json_config import WorkFlow
 from nvflare.private.fed.server.server_runner import ServerRunnerConfig
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
@@ -139,7 +138,6 @@ class _ServerJob:
 
         clients = [Client("site-1", "token-1"), Client("site-2", "token-2")]
         self.engine = Mock(spec=ServerEngine)
-        self.engine.engine_info = EngineInfo()
         self.engine.job_roster = None
         self.engine.new_context.side_effect = FLContextManager(
             engine=self.engine, identity_name="server", job_id=JOB_ID
@@ -233,9 +231,6 @@ class _ServerJob:
     def aux_topics(self):
         return [call.kwargs["topic"] for call in self.engine.send_aux_request.call_args_list]
 
-    def run_status(self):
-        return self.engine.engine_info.status
-
 
 def _wait_for_return(main):
     main.join(WAIT_TIMEOUT)
@@ -284,7 +279,6 @@ def test_run_loop_ends_when_run_raises_system_exit(raised_by, server_job):
     assert cause.failed
     assert server_job.events.seen[-1] == EventType.END_RUN
     assert server_job.aux_topics() == [ReservedTopic.END_RUN]
-    assert server_job.run_status() == MachineStatus.STOPPED
 
 
 def test_stop_before_runner_is_published_skips_the_run(server_job):
@@ -298,7 +292,6 @@ def test_stop_before_runner_is_published_skips_the_run(server_job):
     assert server_job.aux_topics() == [ReservedTopic.END_RUN]
     assert server_job.cause() == STOPPED_BY_ADMIN
     assert server_job.server.server_runner.abort_signal.triggered
-    assert server_job.run_status() == MachineStatus.STOPPED
 
 
 def test_stop_without_a_detail_is_recorded(server_job):
@@ -316,7 +309,7 @@ def test_stop_during_the_run_ends_it_without_a_probe_tick(server_job):
 
     with server_job.supervised() as main:
         assert server_job.workflow_entered.wait(WAIT_TIMEOUT), "the workflow did not start"
-        assert server_job.run_status() == MachineStatus.STARTED
+        assert server_job.run_thread_is_alive()
 
         assert server_job.server.stop_run(*STOPPED_BY_ADMIN)
 
@@ -325,7 +318,6 @@ def test_stop_during_the_run_ends_it_without_a_probe_tick(server_job):
     assert server_job.cause() == STOPPED_BY_ADMIN
     assert server_job.events.seen[-1] == EventType.END_RUN
     assert server_job.aux_topics() == [ReservedTopic.END_RUN]
-    assert server_job.run_status() == MachineStatus.STOPPED
 
 
 def test_parent_loss_during_boot_is_kept(server_job, monkeypatch):

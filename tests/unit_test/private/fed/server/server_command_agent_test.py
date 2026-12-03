@@ -20,7 +20,7 @@ import pytest
 
 from nvflare.apis.client import Client
 from nvflare.apis.event_type import EventType
-from nvflare.apis.fl_constant import FLContextKey, MachineStatus, ReservedKey, ServerCommandKey
+from nvflare.apis.fl_constant import FLContextKey, ReservedKey, ServerCommandKey
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.shareable import Shareable
 from nvflare.fuel.f3.cellnet.core_cell import ReturnCode
@@ -31,7 +31,6 @@ from nvflare.private.fed.server.fed_server import FederatedServer
 from nvflare.private.fed.server.job_roster import JobRoster, Liveness, RosterKey, RosterReason, SiteStatus
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_commands import ServerCommands
-from nvflare.private.fed.server.server_engine_internal_spec import EngineInfo
 from nvflare.private.fed.server.server_runner import ServerRunner
 from nvflare.private.fed.simulator.simulator_server import SimulatorServer
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
@@ -60,7 +59,6 @@ def _server_job_engine():
     engine = MagicMock()
     engine.server = server
     engine.run_manager = None
-    engine.engine_info = EngineInfo()
     engine.new_context.side_effect = FLContext
     return engine
 
@@ -69,7 +67,6 @@ def _publish_runner(engine):
     """Gives the server job its runner, as the start of the run does."""
     runner = ServerRunner(config=MagicMock(), job_id="job-1", engine=engine, end_cause=engine.server.end_cause)
     engine.server.server_runner = runner
-    engine.engine_info.status = MachineStatus.STARTED
 
     def new_context():
         fl_ctx = FLContext()
@@ -462,7 +459,6 @@ def test_abort_replies_while_workflow_is_blocked():
         # A workflow that does not look at the abort signal keeps the run thread.
         workflow_entered.set()
         release_workflow.wait()
-        engine.engine_info.status = MachineStatus.STOPPED
 
     agent = ServerCommandAgent(engine, MagicMock())
     replies = []
@@ -474,7 +470,6 @@ def test_abort_replies_while_workflow_is_blocked():
         wait_for(lambda: replies, message="the abort was not answered while the workflow was blocked")
 
         assert not release_workflow.is_set()
-        assert engine.engine_info.status == MachineStatus.STARTED
         assert runner.abort_signal.triggered
 
     assert replies[0].get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK

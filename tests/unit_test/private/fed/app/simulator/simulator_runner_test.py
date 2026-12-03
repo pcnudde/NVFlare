@@ -34,14 +34,7 @@ from nvflare.apis.client import Client as FLClient
 from nvflare.apis.controller_spec import Task, TaskCompletionStatus
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
-from nvflare.apis.fl_constant import (
-    FLContextKey,
-    MachineStatus,
-    RunnerTask,
-    ServerCommandKey,
-    ServerCommandNames,
-    WorkspaceConstants,
-)
+from nvflare.apis.fl_constant import FLContextKey, RunnerTask, ServerCommandKey, ServerCommandNames, WorkspaceConstants
 from nvflare.apis.fl_context import FLContextManager
 from nvflare.apis.fl_exception import NotReadyToEndRun
 from nvflare.apis.impl.controller import Controller
@@ -882,7 +875,6 @@ def simulator_run(monkeypatch):
     runner = SimulatorRunner(job_folder="", workspace="")
     runner.args = Namespace(gpu=None)
     runner.server = MagicMock(name="server", server_runner=None)
-    runner.server.engine.engine_info.status = MachineStatus.STOPPED
     runner.deployer = Mock(name="deployer")
     runner.logger = Mock(name="logger")
     monkeypatch.setattr(runner, "setup", Mock(name="setup", return_value=True))
@@ -894,12 +886,9 @@ def simulator_run(monkeypatch):
 
 def test_server_run_that_ended_at_once_is_not_reported_as_not_started(simulator_run):
     runner = simulator_run
-    engine_info = runner.server.engine.engine_info
 
     def server_run_starts_and_ends(_args):
         runner.server.server_runner = SimpleNamespace(status="done")
-        engine_info.status = MachineStatus.STARTED
-        engine_info.status = MachineStatus.STOPPED
 
     runner.start_server_app = server_run_starts_and_ends
 
@@ -1532,18 +1521,18 @@ class TestSimulatorRunner:
             )
             runner.setup()
 
-            with patch("nvflare.private.fed.simulator.simulator_server.SimulatorServer.run_engine"):
+            with patch("nvflare.private.fed.simulator.simulator_server.SimulatorServer.run_engine") as run_engine:
                 with patch("nvflare.private.fed.simulator.simulator_server.SimulatorServer.create_job_cell"):
                     server_thread = CheckedThread(target=runner.start_server_app, args=[runner.args])
                     server_thread.start()
 
                     try:
 
-                        def server_started():
+                        def run_started():
                             server_thread.raise_if_failed()
-                            return runner.server.engine.engine_info.status == MachineStatus.STARTED
+                            return run_engine.called
 
-                        wait_for(server_started, message="simulator server app did not start")
+                        wait_for(run_started, message="simulator server app did not start its run")
                         fl_ctx = runner.server.engine.new_context()
                         workspace_obj = fl_ctx.get_prop(FLContextKey.WORKSPACE_OBJECT)
                         assert workspace_obj.get_root_dir() == os.path.join(workspace, "server")
