@@ -171,7 +171,7 @@ class SiteState(Enum):
     """How far the admission of a job got with a site."""
 
     RESERVED = 1  # scheduled; nothing sent yet, or the deploy step did not finish
-    DEPLOYED = 2  # app deployed, no job process (also after an error reply to the start request)
+    DEPLOYED = 2  # app deployed, no job process: not asked to start the job, or it refused the start request
     DEPLOY_FAILED = 3  # deploy error, no deploy reply, or not registered at deploy time
     START_SENT = 4  # the start request is being sent, or was sent and got no reply: a job process may exist
     STARTED = 5  # the site acknowledged the job: OK reply to the start request, or a heartbeat that lists it
@@ -1276,11 +1276,12 @@ class JobRegistry:
 
         cause = s.end_cause
         if cause is None:
-            started = [site for site in _participants(s) if site.state is SiteState.DEPLOYED]
-            for site in started:
+            # A site that the job lost while its server job was launched is not asked to start the job.
+            asked = [site for site in _participants(s) if site.state is SiteState.DEPLOYED and not site.lost]
+            for site in asked:
                 site.state = SiteState.START_SENT
             s.admission = Adm.START_CLIENTS
-            return StartClients(sites=tuple(sorted(site.name for site in started)))
+            return StartClients(sites=tuple(sorted(site.name for site in asked)))
         if cause.status != RunStatus.FINISHED_COMPLETED:
             return _unwind(s)
         # The server job completed while it was being launched: the job is committed without its clients.
@@ -1290,7 +1291,7 @@ class JobRegistry:
     def _clients_started(self, s: JobRecord, event: ClientsStarted, now: float, effects: list):
         _require_admission(s, event, Adm.START_CLIENTS)
         participants = _participants(s)
-        usable, unusable, failed, unanswered = [], [], [], []
+        usable, unusable, unanswered = [], [], []
         for site in participants:
             if site.name in event.ok:
                 if site.state is SiteState.START_SENT:
@@ -1300,7 +1301,6 @@ class JobRegistry:
                 site.state = SiteState.DEPLOYED
                 site.detail = event.failed[site.name]
                 lose_site(s, site, RosterReason.START_FAILED)
-                failed.append(site)
             elif site.name in event.no_reply:
                 if site.state is SiteState.START_SENT:
                     suspect_site(s, site, RosterReason.START_NO_REPLY)
@@ -1326,8 +1326,11 @@ class JobRegistry:
             if violation:
                 return self._fail_start(s, violation, now, effects)
         s.admission = Adm.COMMIT
+        # Without a job process: the site refused the start request, or was lost before it could be asked.
+        not_started = [site for site in participants if site.state is SiteState.DEPLOYED]
         return Commit(
-            disable=tuple(sorted(site.name for site in failed)), cancel=_close_reservations(failed + unanswered)
+            disable=tuple(sorted(site.name for site in not_started)),
+            cancel=_close_reservations(not_started + unanswered),
         )
 
     def _started(self, s: JobRecord, event: Started, now: float, effects: list):

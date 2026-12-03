@@ -2097,6 +2097,29 @@ def test_site_that_is_enabled_again_before_the_next_sweep_is_lost_all_the_same(r
 
 
 @RIG_WATCHDOG
+def test_site_lost_during_the_server_job_launch_is_not_started(make_rig):
+    rig = make_rig(sites=("site-1", "site-2", "site-3"))
+    job_id = rig.submit()
+
+    def disable_and_enable_again():
+        rig.engine.disable_clients(["site-2"])
+        rig.sweep()
+        rig.engine.enable_clients(["site-2"])
+        # The client parent of the site kept sending heartbeats: its next one gives the site its session back.
+        assert _abort_jobs(_heartbeat(rig, "site-2", [])) is None
+
+    rig.during("launch_sj", disable_and_enable_again)
+    rig.admit()
+
+    assert rig.engine.get_client_from_name("site-2") is not None
+    assert rig.told(f"cp:{TrainingTopic.START_JOB}", job_id) == ["site-1", "site-3"]
+    assert [request["site"] for request in rig.sent(f"cp:{TrainingTopic.CANCEL_RESOURCE}")] == ["site-2"]
+    assert rig.status(job_id) == RunStatus.RUNNING
+    assert rig.site_states(job_id) == {"site-2": RosterReason.CLIENT_DISABLED}
+    assert rig.view(job_id).unstarted_sites == {"site-2"}
+
+
+@RIG_WATCHDOG
 def test_removed_site_recovers_on_next_heartbeat(rig, caplog):
     job_id = rig.run_job()
     for site in rig.sites:

@@ -194,6 +194,7 @@ REPORTED = (REPORT, CausePersisted(True))
 ENDING = RUNNING + REPORTED
 ARCHIVING = ENDING + (SJExited(0),)
 DONE = ARCHIVING + (Published(True),)
+SITE_2_LOST_DURING_THE_LAUNCH = DEPLOYED + (SiteLost("site-2", RosterReason.CLIENT_DISABLED),)
 
 
 class _Harness:
@@ -368,6 +369,16 @@ def _launch_goes_on_to_start_the_clients(h, before, outcome):
     assert h.record.roster_version == 0
 
 
+def _launch_starts_only_the_sites_that_are_not_lost(h, before, outcome):
+    assert outcome == Outcome(StartClients(sites=("site-1", "site-3")), (StartWatcher(HANDLE),))
+    assert [(s.state, s.lost, s.reservation_open) for s in h.record.sites.values()] == [
+        (SiteState.START_SENT, "", True),
+        (SiteState.DEPLOYED, RosterReason.CLIENT_DISABLED, True),
+        (SiteState.START_SENT, "", True),
+    ]
+    assert h.record.admission is Adm.START_CLIENTS
+
+
 def _terminal_handle_starts_no_client(h, before, outcome):
     cause = EndCause(
         EXECUTION_EXCEPTION, "server job exited with code 1 without reporting its outcome", CauseSource.SJ_EXIT, h.wall
@@ -400,6 +411,18 @@ def _start_is_committed_with_the_tolerated_losses(h, before, outcome):
     assert h.record.roster_version == before.roster_version + 2
     assert h.record.admission is Adm.COMMIT
     assert h.record.end_cause == before.end_cause
+
+
+def _start_is_committed_without_the_site_that_was_not_asked(h, before, outcome):
+    assert outcome == Outcome(Commit(disable=("site-2",), cancel=("site-2",)))
+    assert [(s.state, s.lost, s.reservation_open) for s in h.record.sites.values()] == [
+        (SiteState.STARTED, "", False),
+        (SiteState.DEPLOYED, RosterReason.CLIENT_DISABLED, False),
+        (SiteState.STARTED, "", False),
+    ]
+    assert h.record.admission is Adm.COMMIT
+    assert h.registry.view(JOB_ID).unstarted_sites == {"site-2"}
+    assert h.registry.abort_jobs("site-2", [JOB_ID]) == [JOB_ID]
 
 
 def _stopped_start_unwinds_and_stops_the_clients_again(h, before, outcome):
@@ -520,6 +543,12 @@ ADMISSION_ROWS = [
         _launched(stats=True),
         _launch_goes_on_to_start_the_clients,
     ),
+    Row(
+        "SJLaunched[site lost meanwhile]",
+        SITE_2_LOST_DURING_THE_LAUNCH,
+        _launched(),
+        _launch_starts_only_the_sites_that_are_not_lost,
+    ),
     Row("SJLaunched[handle is terminal]", DEPLOYED, _launched(exit_code=1), _terminal_handle_starts_no_client),
     Row(
         "SJLaunched[stopped meanwhile]",
@@ -532,6 +561,12 @@ ADMISSION_ROWS = [
         LAUNCHED,
         _clients_started(ok=("site-1",), failed={"site-2": "launch refused"}, no_reply=("site-3",)),
         _start_is_committed_with_the_tolerated_losses,
+    ),
+    Row(
+        "ClientsStarted[site lost during the launch]",
+        SITE_2_LOST_DURING_THE_LAUNCH + (_launched(),),
+        _clients_started(ok=("site-1", "site-3")),
+        _start_is_committed_without_the_site_that_was_not_asked,
     ),
     Row(
         "ClientsStarted[stopped meanwhile]",
@@ -690,6 +725,29 @@ def test_participant_without_start_result_counts_as_lost_for_the_start_policy():
     assert outcome == Outcome(Unwind(UnwindPlan(cancel=("site-3",), remove_run_dir=False)), (PersistCause(cause),))
     site = h.site("site-3")
     assert (site.state, site.suspect, site.lost) == (SiteState.START_SENT, "", "")
+
+
+@pytest.mark.parametrize(
+    "lost, violation",
+    [
+        (("site-2",), "2 usable site(s) < min_sites 3; lost: ['site-2']"),
+        (SITES, "all sites lost: ['site-1', 'site-2', 'site-3']"),
+    ],
+    ids=["one site", "every site"],
+)
+def test_site_lost_during_the_launch_counts_as_lost_for_the_start_policy(lost, violation):
+    h = _Harness(*DEPLOYED, *(SiteLost(name, RosterReason.CLIENT_DISABLED) for name in lost), min_sites=3)
+    asked = tuple(name for name in SITES if name not in lost)
+    assert h.apply(_launched()).reply == StartClients(sites=asked)
+
+    outcome = h.apply(_clients_started(ok=asked))
+
+    cause = _start_failure(h, violation)
+    assert outcome == Outcome(Unwind(UnwindPlan(cancel=lost, remove_run_dir=False)), (PersistCause(cause),))
+    assert {h.site(name).state for name in lost} == {SiteState.DEPLOYED}
+    # A site that was not asked to start the job has no job process to stop.
+    stops = [effect for effect in h.apply(CausePersisted(True)).effects if isinstance(effect, StopClients)]
+    assert stops == ([StopClients(asked, cause.reason)] if asked else [])
 
 
 @pytest.mark.parametrize(
