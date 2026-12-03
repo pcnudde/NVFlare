@@ -75,6 +75,7 @@ from nvflare.private.fed.resource_stats.message_traffic import retire_job_traffi
 from nvflare.private.fed.server.job_admission import JobAdmission, send_to_sites
 from nvflare.private.fed.server.job_archive import archive_meta, archive_workspace, remove_archive_sources
 from nvflare.private.fed.server.job_record import (
+    ARCHIVE_RETRY_BUDGET,
     CLIENT_REASON_UNSAFE_JOB,
     NOT_TRACKED,
     WATCH_RETRY_MAX,
@@ -302,8 +303,8 @@ class JobRunner(FLComponent):
     def request_stop(self, job_id: str, source: StopSource, reason: str, fl_ctx: FLContext) -> StopResult:
         """Stops a job. The stop is recorded, and stored with the job, before anything is told to stop.
 
-        The call sends no message itself, does not wait for a job process to end and does not wait for the
-        job to be closed.
+        The stop messages to the server job process and to the client sites are sent on the calling thread
+        without waiting for a reply; the call does not wait for a job process to end or for the job to be closed.
 
         Args:
             job_id: the job
@@ -777,7 +778,7 @@ class JobRunner(FLComponent):
 
     @staticmethod
     def _final_meta(view: RecordView, archive: ArchiveState) -> dict:
-        meta = {**view.end_cause.to_meta(), **archive_meta(archive)}
+        meta = {**view.end_cause.to_meta(), **archive_meta(archive, view.close_error)}
         if view.sj_exit is not None:
             meta[JobMetaKey.SJ_EXIT.value] = view.sj_exit.to_meta(view.sj_post_run_error)
         return meta
@@ -822,6 +823,7 @@ class JobRunner(FLComponent):
         """What follows the stored final status of a job. Each part is tried once."""
         job_id = view.job_id
         for what, part in (
+            ("say which step of the close was given up", self._log_given_up_step),
             ("retire the message traffic", self._retire_traffic),
             ("forget the resource statistics", self._forget_resource_stats),
             ("remove the deployed app from the sites that never ran the job", self._delete_unstarted_runs),
@@ -832,6 +834,21 @@ class JobRunner(FLComponent):
             except Exception as e:
                 self._log_failure(f"job {job_id}: cannot {what}", e)
         self.wake_admission()
+
+    def _log_given_up_step(self, view: RecordView) -> None:
+        job_id, workspace = view.job_id, self.engine.get_workspace()
+        kept_failing = f"kept failing for {ARCHIVE_RETRY_BUDGET:g} seconds"
+        if view.archive is ArchiveState.FAILED:
+            self.logger.error(
+                f"job {job_id}: archiving the workspace {kept_failing}; "
+                f"the job is published without archive, its run folder is kept: {workspace.get_run_dir(job_id)}"
+            )
+        elif view.skip_cleanup:
+            left = [path for path in dict.fromkeys(workspace.get_job_archive_dirs(job_id)) if os.path.exists(path)]
+            self.logger.error(
+                f"job {job_id}: removing the archived workspace {kept_failing}; "
+                f"the job is published with the stored archive, left on disk: {', '.join(left)}"
+            )
 
     def _retire_traffic(self, view: RecordView) -> None:
         retire_job_traffic(self.engine.get_cell(), view.job_id, view.job_clients)

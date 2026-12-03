@@ -1107,13 +1107,25 @@ def test_archive_failure_budget_then_publish_without_archive(rig, monkeypatch, c
     assert _job_events(rig, job_id) == [JOB_STARTED, JOB_COMPLETED]
     assert os.path.isdir(rig.run_dir(job_id))
     kinds = rig.timeline.kinds(job_id=job_id)
+    kept_failing = f"kept failing for {ARCHIVE_RETRY_BUDGET:g} seconds"
     if stage == "archive":
-        assert rig.meta(job_id)[ARCHIVE] == {"state": "failed", "detail": ""}
+        assert rig.meta(job_id)[ARCHIVE] == {"state": "failed", "detail": "OSError: store down"}
         assert "data:workspace" not in kinds
+        gave_up = (
+            f"job {job_id}: archiving the workspace {kept_failing}; "
+            f"the job is published without archive, its run folder is kept: {rig.run_dir(job_id)}"
+        )
     else:
-        assert rig.meta(job_id)[ARCHIVE] == {"state": "stored", "detail": ""}
+        assert rig.meta(job_id)[ARCHIVE] == {"state": "stored", "detail": "OSError: store down"}
         assert kinds.count("data:workspace") == 1
+        gave_up = (
+            f"job {job_id}: removing the archived workspace {kept_failing}; "
+            f"the job is published with the stored archive, left on disk: {os.path.realpath(rig.run_dir(job_id))}"
+        )
     assert f"job {job_id}: closing the job failed at stage '{stage}': OSError: store down" in caplog.text
+    # The close says once, when it publishes, that it stopped repeating the step and what that leaves behind.
+    errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    assert [text for text in errors if "kept failing" in text] == [gave_up]
 
 
 def test_unsupported_platform_is_skipped_without_retry(rig, monkeypatch, caplog):
@@ -1509,16 +1521,19 @@ def test_job_events_per_end_path(rig, end_path, status, events):
             rig.timeline.assert_before(f"store:{status}", f"event:{event}", job_id=job_id)
 
 
-def test_terminal_events_carry_job_id(rig, monkeypatch):
+@pytest.mark.parametrize("handler_changes_current_job", [False, True])
+def test_terminal_events_carry_job_id(rig, monkeypatch, handler_changes_current_job):
     job_id = rig.run_job()
-    seen = []
+    seen, current_jobs = [], []
     handle_event = rig.events.handle_event
 
     def record(event_type, fl_ctx):
         if event_type in (JOB_ABORTED, JOB_COMPLETED):
             seen.append((event_type, get_event_job_id(fl_ctx), dict(fl_ctx.get_prop(FLContextKey.EVENT_DATA))))
-            # A handler that changes the current job of its context does not change the event.
-            fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, "another-job", sticky=False)
+            current_jobs.append(fl_ctx.get_prop(FLContextKey.CURRENT_JOB_ID))
+            if handler_changes_current_job:
+                # A handler that changes the current job of its context does not change the event.
+                fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, "another-job", sticky=False)
         handle_event(event_type, fl_ctx)
 
     monkeypatch.setattr(rig.events, "handle_event", record)
@@ -1529,6 +1544,9 @@ def test_terminal_events_carry_job_id(rig, monkeypatch):
 
     data = {JobMetaKey.JOB_ID.value: job_id}
     assert seen == [(JOB_ABORTED, job_id, data), (JOB_COMPLETED, job_id, data)]
+    if not handler_changes_current_job:
+        # The context that the events are fired with names the job as its current job.
+        assert current_jobs == [job_id, job_id]
 
 
 def test_job_started_precedes_terminal_events(make_rig):

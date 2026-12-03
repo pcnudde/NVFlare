@@ -49,7 +49,7 @@ from nvflare.private.fed.server.job_roster import (
     roster_snapshot,
     suspect_site,
 )
-from nvflare.private.fed.utils.end_cause import EndReason
+from nvflare.private.fed.utils.end_cause import EndReason, ProcessEndCause
 from nvflare.security.logging import secure_format_exception, secure_log_traceback
 
 MAX_REASON_LENGTH = 512
@@ -258,6 +258,7 @@ class Close:
     stats_done: bool = False
     archive: ArchiveState = ArchiveState.NONE
     skip_cleanup: bool = False  # removing the archived sources kept failing
+    error: str = ""  # the last failure of the step that was given up: the archive, or the removal of its sources
     failures: int = 0
     first_failure_at: Optional[float] = None
     retry_at: Optional[float] = None  # earliest clock reading of the next attempt after a failed one
@@ -424,6 +425,7 @@ class RecordView:
     archive: ArchiveState
     stats_done: bool
     skip_cleanup: bool
+    close_error: str  # the last failure of the close step that was given up; empty when none was
     published: bool
     participants: frozenset  # names of the sites that take part in the job
     accepts_site_events: bool
@@ -454,6 +456,7 @@ def _view(s: JobRecord) -> RecordView:
         archive=close.archive if close else ArchiveState.NONE,
         stats_done=close.stats_done if close else False,
         skip_cleanup=close.skip_cleanup if close else False,
+        close_error=close.error if close else "",
         published=s.published,
         participants=frozenset(site.name for site in s.sites.values() if site.client is not None),
         accepts_site_events=s.accepts_site_events,
@@ -1443,6 +1446,9 @@ class JobRegistry:
             close.skip_cleanup = True
         elif close.archive is ArchiveState.NONE:
             close.archive = ArchiveState.FAILED
+        else:
+            return
+        close.error = event.error[: ProcessEndCause.MAX_DETAIL]
 
     def _published(self, s: JobRecord, event: Published, now: float, effects: list) -> None:
         close = _closing(s, event)

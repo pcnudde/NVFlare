@@ -19,6 +19,7 @@ Every test runs the admission pass on its own thread. What happens while a step 
 for the claim, and by the test that a step in flight holds back no stop request.
 """
 
+import logging
 import os
 import threading
 
@@ -1216,6 +1217,9 @@ def test_abort_wins_prevents_launch(rig, window):
     assert rig.events.of(job_id) == ([] if queued else [EventType.JOB_ABORTED])
     if window != "selection":
         assert _cancelled(rig) == list(rig.sites)
+    if not queued:
+        # A job that never got a server job process has no workspace: its close does not look for one to archive.
+        assert rig.meta(job_id)[JobMetaKey.ARCHIVE.value] == {"state": "none", "detail": ""}
 
 
 @pytest.mark.parametrize("step", ["deploy", "launch_sj", "start_clients"])
@@ -1554,10 +1558,13 @@ def test_start_continues_when_resource_stats_setup_fails(rig, monkeypatch, caplo
     assert discarded == [rig.run_dir(job_id)]
     assert f"Resource statistics are unavailable for job ({job_id}): OSError: unsafe path" in caplog.text
     # A job without statistics is closed without them, and without a wait for the reports of the sites.
+    caplog.clear()
     rig.sj_report(job_id)
     rig.sj_exit(job_id, 0)
     assert rig.run_close() == 1
     assert rig.status(job_id) == RunStatus.FINISHED_COMPLETED.value
+    errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+    assert [text for text in errors if "resource statistics" in text] == []
 
 
 def test_start_registers_the_scheduled_client_sites_for_resource_statistics(rig, monkeypatch):
