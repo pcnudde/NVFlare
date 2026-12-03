@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -56,6 +57,7 @@ _CLIENT_TASK_JOB_ID = "___job_id"
 _COMPLETED_CLIENT_TASK_CACHE_SIZE = 10000
 # how long finalize_run waits for the task monitor thread to exit
 _MONITOR_JOIN_TIMEOUT = 5.0
+_TENSOR_DOWNLOADER_MODULE = "nvflare.app_opt.pt.tensor_downloader"
 
 
 def _check_positive_int(name, value):
@@ -150,12 +152,12 @@ class WFCommServer(FLComponent, WFCommSpec):
         self._task_monitor.start()
 
     def _cleanup_inflight_tensor_downloads(self, fl_ctx: FLContext):
-        try:
-            from nvflare.app_opt.pt.tensor_downloader import cleanup_active_disk_tensor_downloads
-
-            cleanup_active_disk_tensor_downloads(reason="workflow finalized before tensor download completed")
-        except ImportError:
+        # A download can be in flight only in a process that has loaded the downloader; importing it loads torch.
+        cleanup = getattr(sys.modules.get(_TENSOR_DOWNLOADER_MODULE), "cleanup_active_disk_tensor_downloads", None)
+        if cleanup is None:
             return
+        try:
+            cleanup(reason="workflow finalized before tensor download completed")
         except Exception as e:
             self.log_warning(
                 fl_ctx,

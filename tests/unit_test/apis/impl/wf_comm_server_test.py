@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -1107,6 +1109,63 @@ def test_finalize_run_is_idempotent_and_joins_monitor(monitored_system):
     not_initialized.wf.finalize_run(not_initialized.new_context())
     assert pending.completion_status == TaskCompletionStatus.CANCELLED
     assert not_initialized.wf.get_num_standing_tasks() == 0
+
+
+_TENSOR_DOWNLOADER = "nvflare.app_opt.pt.tensor_downloader"
+
+
+class _RefusedImports:
+    """A meta path finder that refuses to load the given modules and records each one that was asked for."""
+
+    def __init__(self, *names):
+        self._names = names
+        self.requested = []
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in self._names:
+            self.requested.append(fullname)
+            raise ModuleNotFoundError(f"{fullname} is refused by the test", name=fullname)
+        return None
+
+
+def test_finalize_run_does_not_import_the_tensor_downloader(monkeypatch):
+    # The process of a workflow that moved no tensor to disk has not loaded the downloader, nor torch with it.
+    monkeypatch.delitem(sys.modules, _TENSOR_DOWNLOADER, raising=False)
+    refused = _RefusedImports(_TENSOR_DOWNLOADER, "nvflare.app_opt.pt")
+    monkeypatch.setattr(sys, "meta_path", [refused, *sys.meta_path])
+    wf, (c0, _, _) = _real_manager_system()
+    standing = Task("standing", Shareable())
+    wf.broadcast(standing, _job_context(), targets=[c0])
+
+    wf.finalize_run(_job_context())
+
+    assert refused.requested == []
+    assert _TENSOR_DOWNLOADER not in sys.modules
+    assert standing.completion_status == TaskCompletionStatus.CANCELLED
+
+
+def test_finalize_run_cleans_downloads_of_a_loaded_tensor_downloader(monkeypatch):
+    cleanup = Mock()
+    monkeypatch.setitem(sys.modules, _TENSOR_DOWNLOADER, SimpleNamespace(cleanup_active_disk_tensor_downloads=cleanup))
+    wf, _ = _real_manager_system()
+
+    wf.finalize_run(_job_context())
+
+    cleanup.assert_called_once_with(reason="workflow finalized before tensor download completed")
+
+
+def test_finalize_run_skips_a_tensor_downloader_that_is_still_loading(monkeypatch):
+    # While another thread imports the downloader, sys.modules holds the module before it defines its cleanup.
+    monkeypatch.setitem(sys.modules, _TENSOR_DOWNLOADER, ModuleType(_TENSOR_DOWNLOADER))
+    wf, (c0, _, _) = _real_manager_system()
+    monkeypatch.setattr(wf, "log_warning", Mock())
+    standing = Task("standing", Shareable())
+    wf.broadcast(standing, _job_context(), targets=[c0])
+
+    wf.finalize_run(_job_context())
+
+    wf.log_warning.assert_not_called()
+    assert standing.completion_status == TaskCompletionStatus.CANCELLED
 
 
 class _WatchedSignal(Signal):
