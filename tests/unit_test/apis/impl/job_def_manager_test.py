@@ -256,6 +256,23 @@ class _StorageHoldingRemovals(FilesystemStorage):
         return super().delete_object(uri)
 
 
+class _StorageHoldingTheFirstMetaWrite(FilesystemStorage):
+    """Holds the first meta write at its start until the test releases it; later writes are not held."""
+
+    def __init__(self):
+        super().__init__()
+        self.writing = threading.Event()
+        self.release = threading.Event()
+        self._first_write = threading.Lock()
+
+    def update_meta(self, uri: str, meta: dict, replace: bool):
+        if self._first_write.acquire(blocking=False):
+            self.writing.set()
+            if not self.release.wait(WAIT_TIMEOUT):
+                raise AssertionError("the meta write was never released")
+        return super().update_meta(uri, meta, replace)
+
+
 class _StorageWithoutPresenceCheck(FilesystemStorage):
     """A storage provider that cannot tell whether an object exists."""
 
@@ -596,6 +613,37 @@ def test_update_meta_rejects_status_owned_keys(manager, fl_ctx, key):
             manager.update_meta(job_id, {SCHEDULE_COUNT: 1, spelling: RunStatus.RUNNING.value}, fl_ctx)
 
     assert _stored_meta(manager, job_id, fl_ctx) == submitted
+
+
+def test_status_transition_waits_for_a_meta_write_in_flight(tmp_path, monkeypatch, fl_ctx):
+    storage = _StorageHoldingTheFirstMetaWrite()
+    manager = _manager_on(storage, tmp_path, monkeypatch)
+    job_id = _new_job(manager, fl_ctx)
+    lock = manager._meta_lock = ObservedLock(manager._meta_lock)
+    results = {}
+
+    def store_deploy_detail():
+        results["deploy_stored"] = manager.update_meta(job_id, {DEPLOY_DETAIL: ["site-1: OK"]}, fl_ctx)
+
+    def claim():
+        results["claimed"] = manager.transition_status(
+            job_id, RunStatus.SUBMITTED, RunStatus.DISPATCHED, fl_ctx, extra_meta={SCHEDULE_COUNT: 1}
+        )
+
+    with ThreadGroup(storage.release) as workers:
+        workers.start(store_deploy_detail)
+        assert storage.writing.wait(WAIT_TIMEOUT)
+        workers.start(claim)
+        wait_for(lambda: "claimed" in results or lock.blocked.is_set())
+        # A transition that went ahead read the meta that the write in flight is about to replace.
+        assert lock.blocked.is_set() and results == {}, "a status transition did not wait for the meta write"
+        storage.release.set()
+
+    assert results == {"deploy_stored": True, "claimed": True}
+    stored = _stored_meta(manager, job_id, fl_ctx)
+    assert stored[DEPLOY_DETAIL] == ["site-1: OK"]
+    assert stored[STATUS] == RunStatus.DISPATCHED.value
+    assert stored[SCHEDULE_COUNT] == 1
 
 
 def test_concurrent_meta_writers_lose_nothing(manager, fl_ctx):
