@@ -567,7 +567,7 @@ class CPTaskClient:
 
     def launch(self, request):
         if self.closed:
-            raise TaskLauncherError(f"{self.backend_name} task proxy is closed")
+            raise TaskLaunchRejected(f"{self.backend_name} task proxy is closed")
         if (request.job_id, request.site_name) != (self.job_id, self.site_name):
             raise ValueError("task request belongs to a different CJ")
         if (

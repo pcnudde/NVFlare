@@ -42,6 +42,7 @@ from nvflare.apis.task_launcher_spec import (
     TaskLauncherError,
     TaskLaunchError,
     TaskLauncherSpec,
+    TaskLaunchRejected,
     TaskLaunchRequest,
     TaskResourceRequest,
     TaskSettlementError,
@@ -237,7 +238,7 @@ class SlurmTaskManager(SlurmJobManager):
         key = _attempt_key(request)
         with self._submission_gate:
             if self._reject_launches:
-                raise TaskLauncherError("Slurm task launcher is shutting down")
+                raise TaskLaunchRejected("Slurm task launcher is shutting down")
             # The exclusive directory fences identities across launcher objects
             # and across restarts. No physical retry/adoption is implied.
             _, job_dir = self._prepare_job_dir(key, False)
@@ -836,57 +837,57 @@ class _SlurmTaskBackend(TaskLauncherSpec):
             self.manager.config = binding.config
 
     @staticmethod
-    def _check_environment(environment):
+    def _check_environment(environment, error=TaskLauncherError):
         for name in environment:
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-                raise TaskLauncherError("Slurm task environment name must be a shell identifier")
+                raise error("Slurm task environment name must be a shell identifier")
             if name in _FORBIDDEN_ENV or name.startswith(("SLURM_", "SBATCH_", "SQUEUE_", "SACCT_", "SCANCEL_")):
-                raise TaskLauncherError(f"Slurm task environment cannot override scheduler/bootstrap setting {name}")
+                raise error(f"Slurm task environment cannot override scheduler/bootstrap setting {name}")
 
     def _materialize_staged(self, request):
         binding = self._binding
         if binding is None:
-            raise TaskLauncherError("staged Slurm tasks require the owning START_RUN resource binding")
+            raise TaskLaunchRejected("staged Slurm tasks require the owning START_RUN resource binding")
         if (request.job_id, request.site_name) != (binding.job_id, binding.site_name):
-            raise TaskLauncherError("Slurm task request does not belong to the bound CJ")
+            raise TaskLaunchRejected("Slurm task request does not belong to the bound CJ")
         path = request.argv[4]
         root = self._site_config.workspace_path
         if not os.path.isabs(path) or os.path.commonpath((root, os.path.realpath(path))) != root:
-            raise TaskLauncherError("Slurm bootstrap must be inside the shared workspace")
+            raise TaskLaunchRejected("Slurm bootstrap must be inside the shared workspace")
         bootstrap = read_bootstrap(path)
         identity = bootstrap.identity
         if (identity.job_id, identity.site_name, identity.task_id, identity.attempt_id) != request.identity:
-            raise TaskLauncherError("Slurm bootstrap identity differs from the staged request")
+            raise TaskLaunchRejected("Slurm bootstrap identity differs from the staged request")
         session = bootstrap.cell_session
         if session is None:
-            raise TaskLauncherError("Slurm staged task requires its owning CJ's live Cell session")
+            raise TaskLaunchRejected("Slurm staged task requires its owning CJ's live Cell session")
         credentials = session.get("credentials", {})
         if credentials or session.get("connection_security") == "mtls":
             if set(credentials) != set(CELL_SESSION_CREDENTIALS):
-                raise TaskLauncherError("Slurm Cell session must provide the CA and both job credential pairs")
+                raise TaskLaunchRejected("Slurm Cell session must provide the CA and both job credential pairs")
             certificate, key = job_cert_paths(binding.run_dir)
             for name, credential_path in credentials.items():
                 if os.path.islink(credential_path):
-                    raise TaskLauncherError("Slurm Cell credential path cannot be a symlink file")
+                    raise TaskLaunchRejected("Slurm Cell credential path cannot be a symlink file")
                 credential_path = os.path.realpath(credential_path)
                 if os.path.commonpath((root, credential_path)) != root:
-                    raise TaskLauncherError("Slurm Cell credentials must be reachable in the shared workspace")
+                    raise TaskLaunchRejected("Slurm Cell credentials must be reachable in the shared workspace")
                 if name != "ca_cert" and credential_path != (key if name.endswith("_key") else certificate):
-                    raise TaskLauncherError("Slurm Cell credentials must use this job's certificate and key")
+                    raise TaskLaunchRejected("Slurm Cell credentials must use this job's certificate and key")
                 try:
                     with _open_regular(credential_path):
                         pass
                 except (OSError, ValueError) as error:
-                    raise TaskLauncherError("Slurm Cell credential path is not a shared regular file") from error
+                    raise TaskLaunchRejected("Slurm Cell credential path is not a shared regular file") from error
         artifact_root = os.path.realpath(bootstrap.artifact_root)
         if (
             os.path.realpath(bootstrap.workspace_root) != root
             or os.path.commonpath((root, artifact_root)) != root
             or os.stat(artifact_root).st_dev != os.stat(root).st_dev
         ):
-            raise TaskLauncherError("Slurm artifacts/checkpoints must share the canonical workspace filesystem")
+            raise TaskLaunchRejected("Slurm artifacts/checkpoints must share the canonical workspace filesystem")
         if not request.resources.is_empty() and request.resources != resource_request(binding.resources):
-            raise TaskLauncherError("Slurm staged resources differ from the owning START_RUN binding")
+            raise TaskLaunchRejected("Slurm staged resources differ from the owning START_RUN binding")
         return replace(
             request,
             argv=(binding.python_path, "-m", WORKER_MODULE, "--bootstrap", path, "--execution_scope", "native"),
@@ -905,19 +906,19 @@ class _SlurmTaskBackend(TaskLauncherSpec):
             or not request.argv[6].isdigit()
             or request.environment
         ):
-            raise TaskLauncherError("Slurm requires the common staged worker request")
+            raise TaskLaunchRejected("Slurm requires the common staged worker request")
         request = self._materialize_staged(request)
         # Native allocation ownership is required. A process launcher fallback
         # or a visible GPU on the CJ would not satisfy this contract.
         if request.cwd is None or os.path.realpath(request.cwd) != request.cwd or not os.path.isdir(request.cwd):
-            raise TaskLauncherError("Slurm task cwd must be a canonical shared directory")
+            raise TaskLaunchRejected("Slurm task cwd must be a canonical shared directory")
         if os.path.commonpath((self.manager.config.workspace_path, request.cwd)) != self.manager.config.workspace_path:
-            raise TaskLauncherError("Slurm task cwd must be inside the site workspace")
+            raise TaskLaunchRejected("Slurm task cwd must be inside the site workspace")
         if not os.path.isabs(request.argv[0]):
-            raise TaskLauncherError("Slurm task command must use an absolute executable shared with compute hosts")
+            raise TaskLaunchRejected("Slurm task command must use an absolute executable shared with compute hosts")
         if request.resources.cpu_cores is not None and not float(request.resources.cpu_cores).is_integer():
             raise UnsupportedTaskResourceError("Slurm task CPU requests must be whole cores")
-        self._check_environment(request.environment)
+        self._check_environment(request.environment, TaskLaunchRejected)
         with self._initialization_lock:
             if not self.manager._initialized:
                 self.manager.initialize()
@@ -985,5 +986,5 @@ class SlurmTaskLauncher(_SlurmTaskBackend):
     def launch_task(self, request):
         client = getattr(self, "_client", None)
         if client is None:
-            raise TaskLauncherError("Slurm task proxy has no START_RUN binding")
+            raise TaskLaunchRejected("Slurm task proxy has no START_RUN binding")
         return client.launch(request)

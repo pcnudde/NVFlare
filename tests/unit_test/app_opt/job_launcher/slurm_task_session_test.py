@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from nvflare.apis.event_type import EventType
-from nvflare.apis.task_launcher_spec import TaskLauncherError, TaskResourceRequest
+from nvflare.apis.task_launcher_spec import TaskLaunchRejected, TaskResourceRequest
 from nvflare.apis.workspace import Workspace
 from nvflare.private.fed.task_worker.protocol import write_bootstrap
 from nvflare.private.fed.utils.job_cert_utils import job_cert_paths
@@ -104,6 +104,6 @@ def test_unreachable_or_non_job_credentials_fail_before_native_submission(tmp_pa
         ),
         resources=TaskResourceRequest(),
     )
-    with pytest.raises(TaskLauncherError, match="Slurm Cell"):
+    with pytest.raises(TaskLaunchRejected, match="Slurm Cell"):
         launcher.launch_task(staged)
     adapter.submit.assert_not_called()

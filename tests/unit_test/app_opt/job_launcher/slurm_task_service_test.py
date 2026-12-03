@@ -133,11 +133,85 @@ def owned(tmp_path, monkeypatch, request):
 
 
 def test_cp_backend_rejects_unowned_cwd_and_resource_claims(owned, tmp_path):
-    with pytest.raises(TaskLauncherError, match="cwd must be inside the site workspace"):
+    with pytest.raises(TaskLaunchRejected, match="cwd must be inside the site workspace"):
         owned.backend.launch_task(replace(owned.request, cwd=str(tmp_path)))
-    with pytest.raises(TaskLauncherError, match="resources differ"):
+    with pytest.raises(TaskLaunchRejected, match="resources differ"):
         owned.backend.launch_task(replace(owned.request, resources=TaskResourceRequest(cpu_cores=1.5)))
     owned.adapter.submit.assert_not_called()
+
+
+def _other_job(case, outside):
+    return replace(case.request, job_id="job-2")
+
+
+def _bootstrap_outside_the_workspace(case, outside):
+    return replace(case.request, argv=(*case.request.argv[:4], str(outside / "bootstrap.json"), *case.request.argv[5:]))
+
+
+def _other_attempt(case, outside):
+    return replace(case.request, attempt_id="attempt-2")
+
+
+def _bootstrap_without_a_cell_session(case, outside):
+    path = os.path.join(case.request.cwd, "sessionless.json")
+    write_bootstrap(path, replace(read_bootstrap(case.request.argv[4]), cell_session=None))
+    return replace(case.request, argv=(*case.request.argv[:4], path, *case.request.argv[5:]))
+
+
+def _missing_cwd(case, outside):
+    return replace(case.request, cwd=os.path.join(case.request.cwd, "missing"))
+
+
+def _scheduler_setting_in_the_bound_environment(case, outside):
+    case.backend._binding = replace(case.backend._binding, environment=(("SLURM_JOB_ID", "1"),))
+    return case.request
+
+
+@pytest.mark.parametrize(
+    "refused,reason",
+    [
+        (_other_job, "does not belong to the bound CJ"),
+        (_bootstrap_outside_the_workspace, "bootstrap must be inside the shared workspace"),
+        (_other_attempt, "bootstrap identity differs"),
+        (_bootstrap_without_a_cell_session, "requires its owning CJ's live Cell session"),
+        (_missing_cwd, "cwd must be a canonical shared directory"),
+        (_scheduler_setting_in_the_bound_environment, "cannot override scheduler/bootstrap setting SLURM_JOB_ID"),
+    ],
+)
+def test_cp_backend_rejects_a_staged_request_it_does_not_submit(owned, tmp_path, refused, reason):
+    with pytest.raises(TaskLaunchRejected, match=reason):
+        owned.backend.launch_task(refused(owned, tmp_path))
+    owned.adapter.submit.assert_not_called()
+
+
+def _supervised_attempt(case, launcher):
+    """Another attempt of the owned job, run by a CJ task supervisor through ``launcher``."""
+    bootstrap = case.supervision["bootstrap"]
+    identity = replace(bootstrap.identity, task_id="task-2", attempt_id="attempt-2")
+    reducer = Mock(register=Mock(return_value=True))
+    arguments = dict(
+        case.supervision,
+        bootstrap=replace(bootstrap, identity=identity),
+        input_payload=Shareable({"value": 1}),
+        launcher=launcher,
+        request_factory=lambda identity, path: replace(
+            case.request,
+            task_id=identity.task_id,
+            attempt_id=identity.attempt_id,
+            argv=(*case.request.argv[:4], path, *case.request.argv[5:]),
+        ),
+    )
+    return SimpleNamespace(
+        identity=identity, reducer=reducer, supervisor=TaskSupervisor(resource_reducer=reducer), arguments=arguments
+    )
+
+
+def _proxy(case):
+    proxy = SlurmTaskLauncher(
+        workspace_path=case.backend.manager.config.workspace_path, shared_filesystem=True, cgroup_enforced=True
+    )
+    proxy._client = case.client
+    return proxy
 
 
 def _launch(case):
@@ -256,35 +330,38 @@ def test_launch_held_back_by_an_unacknowledged_completion_is_rejected_as_not_sta
         first.result_received()
     actions.clear()
 
-    proxy = SlurmTaskLauncher(
-        workspace_path=owned.backend.manager.config.workspace_path, shared_filesystem=True, cgroup_enforced=True
-    )
-    proxy._client = owned.client
-    bootstrap = owned.supervision["bootstrap"]
-    identity = replace(bootstrap.identity, task_id="task-2", attempt_id="attempt-2")
-    reducer = Mock(register=Mock(return_value=True))
-    supervisor = TaskSupervisor(resource_reducer=reducer)
-    arguments = dict(
-        owned.supervision,
-        bootstrap=replace(bootstrap, identity=identity),
-        input_payload=Shareable({"value": 1}),
-        launcher=proxy,
-        request_factory=lambda identity, path: replace(
-            owned.request,
-            task_id=identity.task_id,
-            attempt_id=identity.attempt_id,
-            argv=(*owned.request.argv[:4], path, *owned.request.argv[5:]),
-        ),
-    )
+    attempt = _supervised_attempt(owned, _proxy(owned))
     with pytest.raises(TaskLauncherError, match="no new task submitted") as held_back:
-        supervisor.run(**arguments)
+        attempt.supervisor.run(**attempt.arguments)
     assert actions == ["complete"], "the launch request must not be sent before the completion is acknowledged"
-    reducer.settle.assert_called_once_with(identity, None, started=False, settled=False)
+    attempt.reducer.settle.assert_called_once_with(attempt.identity, None, started=False, settled=False)
     assert isinstance(held_back.value, TaskLaunchRejected)
-    assert not supervisor.owns_execution
-    assert not supervisor.settlement_unconfirmed
+    assert not attempt.supervisor.owns_execution
+    assert not attempt.supervisor.settlement_unconfirmed
     assert ("task-2", "attempt-2") not in owned.owner.attempts
     assert owned.adapter.submit.call_count == 1
+
+
+def test_launch_through_a_closed_proxy_is_rejected_as_not_started(owned, monkeypatch):
+    send = owned.cell.send_request
+    actions = []
+
+    def record(**kwargs):
+        actions.append(json.loads(kwargs["request"].payload)["action"])
+        return send(**kwargs)
+
+    monkeypatch.setattr(owned.cell, "send_request", record)
+    owned.client.close()
+    attempt = _supervised_attempt(owned, _proxy(owned))
+    with pytest.raises(TaskLauncherError, match="Slurm task proxy is closed") as refused:
+        attempt.supervisor.run(**attempt.arguments)
+    assert actions == ["close"], "a closed proxy must not send a launch request"
+    attempt.reducer.settle.assert_called_once_with(attempt.identity, None, started=False, settled=False)
+    assert isinstance(refused.value, TaskLaunchRejected)
+    assert not attempt.supervisor.owns_execution
+    assert not attempt.supervisor.settlement_unconfirmed
+    assert not owned.owner.attempts
+    owned.adapter.submit.assert_not_called()
 
 
 def test_result_acknowledgement_requires_an_existing_owned_attempt(owned):

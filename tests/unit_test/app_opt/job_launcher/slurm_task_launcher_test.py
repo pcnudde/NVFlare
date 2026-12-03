@@ -30,6 +30,7 @@ from nvflare.apis.task_launcher_spec import (
     TaskExecutionPhase,
     TaskLauncherError,
     TaskLaunchError,
+    TaskLaunchRejected,
     TaskResourceRequest,
     TaskSettlementError,
 )
@@ -368,8 +369,33 @@ def test_submit_exception_and_shutdown(backend):
         launcher.launch_task(request)
     assert not error.value.handle.poll().settled
     launcher.manager.shutdown()
-    with pytest.raises(TaskLauncherError, match="shutting down"):
+    with pytest.raises(TaskLaunchRejected, match="shutting down"):
         launcher.launch_task(replace(request, attempt_id="another"))
+
+
+def test_launch_after_manager_shutdown_is_rejected_before_submission(backend):
+    launcher, adapter, request = backend
+    launcher.manager.shutdown()
+    with pytest.raises(TaskLaunchRejected, match="shutting down"):
+        launcher.launch_task(request)
+    adapter.submit.assert_not_called()
+
+
+@pytest.mark.usefixtures("isolated_fobs")
+def test_proxy_without_a_start_run_binding_rejects_launch_as_not_started(backend):
+    proxy = SlurmTaskLauncher(
+        workspace_path=backend[0].manager.config.workspace_path, shared_filesystem=True, cgroup_enforced=True
+    )
+    identity, _, arguments = _supervisor_case(backend, write_result=False)
+    reducer = Mock(register=Mock(return_value=True))
+    supervisor = TaskSupervisor(resource_reducer=reducer)
+    with pytest.raises(TaskLauncherError, match="Slurm task proxy has no START_RUN binding") as refused:
+        supervisor.run(**dict(arguments, launcher=proxy))
+    backend[1].submit.assert_not_called()
+    reducer.settle.assert_called_once_with(identity, None, started=False, settled=False)
+    assert isinstance(refused.value, TaskLaunchRejected)
+    assert not supervisor.owns_execution
+    assert not supervisor.settlement_unconfirmed
 
 
 def test_bad_query_is_unconfirmed_and_retained(backend):
@@ -419,7 +445,7 @@ def test_reject_request_environment_authority(tmp_path, monkeypatch, name):
 )
 def test_cp_backend_rejects_arbitrary_or_prematerialized_commands(tmp_path, monkeypatch, argv):
     launcher, adapter, request = _backend(tmp_path, monkeypatch, 0, cp_backend=True)
-    with pytest.raises(TaskLauncherError, match="common staged worker request"):
+    with pytest.raises(TaskLaunchRejected, match="common staged worker request"):
         launcher.launch_task(replace(request, argv=argv))
     adapter.submit.assert_not_called()
 

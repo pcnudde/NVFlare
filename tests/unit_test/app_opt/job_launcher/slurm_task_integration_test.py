@@ -27,7 +27,7 @@ from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import FLContextKey, JobConstants, ReservedKey
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_launcher_spec import JobReturnCode
-from nvflare.apis.task_launcher_spec import TaskLauncherError
+from nvflare.apis.task_launcher_spec import TaskLauncherError, TaskLaunchRejected
 from nvflare.apis.workspace import Workspace
 from nvflare.app_opt.job_launcher.slurm.batch import _submission_argv
 from nvflare.app_opt.job_launcher.slurm.launcher import ClientSlurmJobLauncher
@@ -494,7 +494,7 @@ def test_staged_request_requires_start_run_before_submission(tmp_path, monkeypat
             "1234",
         ),
     )
-    with pytest.raises(TaskLauncherError, match="START_RUN"):
+    with pytest.raises(TaskLaunchRejected, match="START_RUN"):
         launcher.launch_task(staged)
     adapter.submit.assert_not_called()
 
