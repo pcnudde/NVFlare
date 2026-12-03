@@ -53,6 +53,7 @@ from nvflare.fuel.f3.endpoint import Endpoint, EndpointState
 from nvflare.fuel.utils.admin_name_utils import new_admin_client_name
 from nvflare.lighter.utils import Identity, generate_cert, generate_keys, sign_content
 from nvflare.private.defs import (
+    ERROR_MSG_PREFIX,
     CellChannel,
     CellMessageHeaderKeys,
     ClientEndReason,
@@ -71,6 +72,7 @@ from nvflare.private.fed.server.client_manager import ClientManager
 from nvflare.private.fed.server.fed_server import DEFAULT_SERVICE_SESSION_ID, BaseServer, FederatedServer
 from nvflare.private.fed.server.job_record import LifecycleConfig, StopSource
 from nvflare.private.fed.server.job_roster import (
+    MAX_DETAIL_LENGTH,
     SUSPECT_MIN_GRACE,
     JobRoster,
     Liveness,
@@ -2357,6 +2359,25 @@ def test_job_outcome_with_a_huge_multi_line_detail_leaves_one_bounded_log_line_a
     assert _ended_log_lines(caplog) == [f"job {job_id}: site site-1 ended (crashed not a line of its own): {kept}"]
     # The report itself is taken: the site said that its client job is gone.
     assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) == [job_id]
+
+
+@RIG_WATCHDOG
+def test_start_refusal_with_a_huge_multi_line_text_is_one_bounded_line_of_the_server_job_log(
+    rig, server_job_of, caplog
+):
+    forged = "2026-01-01 00:00:00,000 - JobRunner - INFO - job x: finished"
+    rig.transport.refuse(f"cp:{TrainingTopic.START_JOB}", "site-2", f"no gpu\r\n{forged}\n" + "A" * 200_000)
+    job_id = rig.run_job()
+    caplog.set_level(logging.INFO)
+
+    server_job_of(rig, job_id)
+
+    # The server job logs the loss with the text of the site: what it is sent is one line.
+    detail = _probe(rig, job_id)[ServerCommandKey.ROSTER][RosterKey.SITES]["site-2"][RosterKey.DETAIL]
+    assert len(detail) == MAX_DETAIL_LENGTH and detail.isprintable()
+    assert detail.startswith(f"{ERROR_MSG_PREFIX}: no gpu  {forged} AAAA")
+    lost = [record.getMessage() for record in caplog.records if " is lost (" in record.getMessage()]
+    assert lost == [f"site site-2 is lost ({RosterReason.START_FAILED}): {detail}"]
 
 
 @RIG_WATCHDOG

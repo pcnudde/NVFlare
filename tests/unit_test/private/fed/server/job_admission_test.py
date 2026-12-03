@@ -34,7 +34,7 @@ from nvflare.apis.job_launcher_spec import JobReturnCode, publish_job_handle
 from nvflare.apis.job_scheduler_spec import DispatchInfo
 from nvflare.app_common.resource_managers.gpu_resource_manager import GPUResourceManager
 from nvflare.private.admin_defs import Message, MsgHeader, ReturnCode
-from nvflare.private.defs import ClientEndReason, TrainingTopic
+from nvflare.private.defs import ERROR_MSG_PREFIX, ClientEndReason, TrainingTopic
 from nvflare.private.fed.resource_stats.coordinator import RESOURCE_REPORT_NOT_EXPECTED
 from nvflare.private.fed.server import job_admission
 from nvflare.private.fed.server.job_admission import (
@@ -54,7 +54,8 @@ from nvflare.private.fed.server.job_record import (
     StopResult,
     StopSource,
 )
-from nvflare.private.fed.server.job_roster import Liveness, RosterKey, RosterReason
+from nvflare.private.fed.server.job_roster import MAX_DETAIL_LENGTH, Liveness, RosterKey, RosterReason
+from nvflare.private.fed.utils.end_cause import ProcessEndCause
 from nvflare.private.fed.utils.job_cert_utils import find_job_cert
 from tests.job_lifecycle_test_utils import FakeSJHandle, RunnerRig
 from tests.timing_utils import WAIT_TIMEOUT, ThreadGroup, wait_for
@@ -1050,6 +1051,26 @@ def test_start_reply_without_error_prefix_but_with_an_error_code_is_a_failed_sta
     assert f"start job ({job_id}): 1 of 2 client(s) did not start the job: site-2: {detail}" in caplog.text
     lost = rig.sj_probe(job_id, 0).roster[RosterKey.SITES]["site-2"]
     assert (lost[RosterKey.STATE], lost[RosterKey.DETAIL]) == (Liveness.LOST, detail)
+
+
+def test_start_refusal_with_a_huge_multi_line_text_is_kept_and_logged_as_one_bounded_line(rig, caplog):
+    # 200 kB over three lines, the second of which reads like a line of the server log.
+    forged = "2026-01-01 00:00:00,000 - JobRunner - INFO - job x: finished"
+    rig.transport.refuse(START, "site-2", f"no gpu\r\n{forged}\n" + "A" * 200_000)
+
+    job_id = rig.run_job()
+
+    assert rig.status(job_id) == RUNNING
+    # No reader of the job record shows the text of a site, so the record itself is read.
+    kept = rig.runner.registry._records[job_id].sites["site-2"].detail
+    assert len(kept) == ProcessEndCause.MAX_DETAIL and kept.isprintable()
+    assert kept.startswith(f"{ERROR_MSG_PREFIX}: no gpu  {forged} AAAA")
+    # One refusal is one line of the server log, whatever line breaks its text carries.
+    warnings = [record.getMessage() for record in caplog.records if "did not start the job" in record.getMessage()]
+    assert warnings == [f"start job ({job_id}): 1 of 2 client(s) did not start the job: site-2: {kept}"]
+    # The server job, which logs the detail of a lost site, gets the start of that line.
+    lost = rig.sj_probe(job_id, 0).roster[RosterKey.SITES]["site-2"]
+    assert (lost[RosterKey.STATE], lost[RosterKey.DETAIL]) == (Liveness.LOST, kept[:MAX_DETAIL_LENGTH])
 
 
 def test_client_report_during_start_does_not_fail_start(make_rig):

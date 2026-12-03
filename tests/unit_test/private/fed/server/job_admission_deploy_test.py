@@ -51,6 +51,7 @@ from nvflare.private.fed.server.job_record import (
     StartClients,
 )
 from nvflare.private.fed.server.job_roster import check_site_policy
+from nvflare.private.fed.utils.end_cause import ProcessEndCause
 from nvflare.private.fed.utils.job_cert_utils import (
     JOB_CERT_VALID_DAYS,
     get_cert_job_id,
@@ -327,6 +328,29 @@ class TestDeployJobTimeoutClassification:
 
         assert ok == {"site-1"}
         assert failed == {"site-2": text}
+
+    @pytest.mark.parametrize("stated_in, prefix", [("body", ""), ("return_code", "return code ")])
+    def test_huge_multi_line_refusal_is_one_bounded_line_of_the_failed_sites_and_the_deploy_detail(
+        self, stated_in, prefix
+    ):
+        """What a site sends with its refusal is cut and flattened before it is returned and kept for the job meta."""
+        # 200 kB over three lines, the second of which reads like a line of the server log.
+        forged = "2026-01-01 00:00:00,000 - JobRunner - INFO - job x: finished"
+        text = f"disk full\r\n{forged}\n" + "A" * 200_000
+        refusal = _error_reply(text if stated_in == "body" else None)
+        if stated_in == "return_code":
+            refusal.set_header(MsgHeader.RETURN_CODE, text)
+        fl_ctx, engine, job, sites = _build_fl_ctx({"token-1": _ok_reply(), "token-2": refusal}, min_sites=1)
+        captured = {}
+        fl_ctx.set_prop.side_effect = lambda key, val, **kw: captured.__setitem__(key, val)
+
+        ok, failed, _ = _run_deploy(job, sites, fl_ctx)
+
+        assert (ok, set(failed)) == ({"site-1"}, {"site-2"})
+        kept = failed["site-2"]
+        assert len(kept) == ProcessEndCause.MAX_DETAIL and kept.isprintable()
+        assert kept.startswith(f"{prefix}disk full  {forged} AAAA")
+        assert captured[FLContextKey.JOB_DEPLOY_DETAIL] == ["site-1: OK", f"site-2: {kept}"]
 
     def test_timeout_recorded_in_deploy_detail(self):
         """Timed-out clients must produce a 'deployment timeout' entry, not 'unknown'."""

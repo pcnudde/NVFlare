@@ -80,6 +80,7 @@ from nvflare.private.fed.server.job_record import (
 )
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.utils.app_deployer import AppDeployer
+from nvflare.private.fed.utils.end_cause import ProcessEndCause
 from nvflare.private.fed.utils.fed_utils import (
     extract_participants,
     get_job_launcher,
@@ -93,6 +94,7 @@ from nvflare.private.fed.utils.job_cert_utils import (
     remove_job_cert,
     write_job_cert,
 )
+from nvflare.private.fed.utils.reported_text import reported_text
 from nvflare.security.logging import secure_format_exception, secure_log_traceback
 
 logger = logging.getLogger(__name__)
@@ -405,10 +407,14 @@ def claim_meta(job: Job) -> dict:
 
 
 def _error_text(reply: Message) -> str:
+    """Returns what a site says with its refusal, as one line of at most ``ProcessEndCause.MAX_DETAIL`` characters.
+
+    The text is the site's: it is cut and flattened here, before it is logged, kept in the job record, stored
+    with the job or sent to the server job.
+    """
     body = reply.body
-    if isinstance(body, str) and body:
-        return body
-    return f"return code {reply.get_header(MsgHeader.RETURN_CODE)}"
+    text = body if isinstance(body, str) and body else f"return code {reply.get_header(MsgHeader.RETURN_CODE)}"
+    return reported_text(text, ProcessEndCause.MAX_DETAIL)
 
 
 def _sort_start_replies(
