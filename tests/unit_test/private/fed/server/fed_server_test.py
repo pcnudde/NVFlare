@@ -74,7 +74,7 @@ from nvflare.private.fed.server.server_commands import GetTaskCommand
 from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.server.server_json_config import ServerJsonConfigurator
 from nvflare.private.fed.server.server_runner import ServerRunner
-from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
+from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
 from nvflare.private.fed.utils.fed_utils import job_process_version_error
 from tests.job_lifecycle_test_utils import RIG_WATCHDOG, RunnerRig
 from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup, join_thread, wait_for
@@ -1914,6 +1914,83 @@ def test_job_outcome_that_cannot_be_taken_does_not_reach_the_job_runner(token, p
 
     assert reply.get_header(MessageHeaderKey.RETURN_CODE) == return_code
     server.engine.job_runner.on_client_report.assert_not_called()
+
+
+def _ended_log_lines(caplog):
+    return [record.getMessage() for record in caplog.records if "ended (" in record.getMessage()]
+
+
+@RIG_WATCHDOG
+def test_job_outcome_with_a_huge_multi_line_detail_leaves_one_bounded_log_line_and_site_detail(rig, caplog):
+    caplog.set_level(logging.INFO, logger=rig.server.logger.name)
+    job_id = rig.run_job()
+    detail = "Traceback (most recent call last):\r\n\tin a frame\n" * 25_000
+    assert len(detail) >= 1_000_000
+    request = _job_outcome_request(
+        rig.token("site-1"),
+        **{
+            JobOutcomeMsgKey.JOB_ID: job_id,
+            JobOutcomeMsgKey.OUTCOME: EndOutcome.EXECUTION_EXCEPTION,
+            JobOutcomeMsgKey.REASON: f"{ClientEndReason.CRASHED}\nnot a line of its own",
+            JobOutcomeMsgKey.DETAIL: detail,
+        },
+    )
+
+    reply = rig.server.process_job_outcome(request)
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    # No reader of the job record shows the text of a site uncut, so the record itself is read.
+    kept = rig.runner.registry._records[job_id].sites["site-1"].detail
+    assert len(kept) == ProcessEndCause.MAX_DETAIL and kept.isprintable()
+    assert kept.startswith("execution_exception: Traceback (most recent call last):   in a frame Traceback")
+    # One report is one line of the server log, whatever line breaks its text carries.
+    assert _ended_log_lines(caplog) == [f"job {job_id}: site site-1 ended (crashed not a line of its own): {kept}"]
+    # The report itself is taken: the site said that its client job is gone.
+    assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) == [job_id]
+
+
+@RIG_WATCHDOG
+@pytest.mark.parametrize(
+    "no_text", [lambda job_id: [job_id], lambda job_id: job_id.encode(), lambda job_id: 7], ids=["list", "bytes", "int"]
+)
+def test_job_outcome_whose_job_id_is_no_text_is_refused(rig, caplog, no_text):
+    caplog.set_level(logging.INFO, logger=rig.server.logger.name)
+    job_id = rig.run_job()
+    request = _job_outcome_request(
+        rig.token("site-1"),
+        **{
+            JobOutcomeMsgKey.JOB_ID: no_text(job_id),
+            JobOutcomeMsgKey.OUTCOME: EndOutcome.EXECUTION_EXCEPTION,
+            JobOutcomeMsgKey.REASON: ClientEndReason.CRASHED,
+        },
+    )
+
+    reply = rig.server.process_job_outcome(request)
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.INVALID_REQUEST
+    assert _ended_log_lines(caplog) == []
+    assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) is None
+
+
+def test_job_outcome_fields_reach_the_job_runner_and_the_log_as_bounded_single_line_text(caplog):
+    server = _server_with_fake_engine()
+    caplog.set_level(logging.INFO, logger=server.logger.name)
+    server.client_manager.is_from_authorized_client = MagicMock(return_value=True)
+    server.client_manager.clients = {"token-1": Client("site-1", "token-1")}
+    payload = {
+        JobOutcomeMsgKey.JOB_ID: "job-1\nx" + "j" * 1000,
+        JobOutcomeMsgKey.OUTCOME: ["no text"],
+        JobOutcomeMsgKey.REASON: "r" * 1000,
+        JobOutcomeMsgKey.DETAIL: {"no": "text"},
+    }
+
+    reply = server.process_job_outcome(_job_outcome_request("token-1", **payload))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    job_id, reason = "job-1 x" + "j" * 121, "r" * 64
+    # A field that is no text reads as empty.
+    server.engine.job_runner.on_client_report.assert_called_once_with(job_id, "site-1", reason, ": ", True, None)
+    assert _ended_log_lines(caplog) == [f"job {job_id}: site site-1 ended ({reason}): : "]
 
 
 def test_server_shutdown_stops_every_job_before_it_announces_the_end_of_the_system():

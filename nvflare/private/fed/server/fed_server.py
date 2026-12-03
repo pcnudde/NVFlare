@@ -85,6 +85,19 @@ from .server_status import ServerStatus
 
 DEFAULT_SERVICE_SESSION_ID = "NA"
 _SWEEP_INTERVAL = 5.0
+_MAX_REPORTED_JOB_ID = 128
+_MAX_REPORTED_REASON = 64
+
+
+def _reported_text(value, max_length: int) -> str:
+    """Returns a text field of a message from a client site as one line of at most ``max_length`` characters.
+
+    A value that is no text reads as empty. A character that is not printable (a line break or another control
+    character) becomes a space, so the text cannot start a line of its own in the server log.
+    """
+    if not isinstance(value, str):
+        return ""
+    return "".join(char if char.isprintable() else " " for char in value[:max_length])
 
 
 def _parse_ip_address(host: str):
@@ -934,7 +947,11 @@ class FederatedServer(BaseServer):
             return self._generate_reply(headers=headers, payload=None, fl_ctx=fl_ctx)
 
     def process_job_outcome(self, request: Message):
-        """Takes the message of a client site that the run of its job process ended."""
+        """Takes the message of a client site that the run of its job process ended.
+
+        The job id, the reason and the detail of the message are logged and handed to the job runner as
+        bounded one-line texts; a message whose job id is no text is refused.
+        """
         payload = request.payload
         client = request.get_header(key=MessageHeaderKey.ORIGIN)
 
@@ -953,7 +970,7 @@ class FederatedServer(BaseServer):
                 f"dropped bad job outcome report from {client}: expect payload to be dict but got {type(payload)}"
             )
             return make_cellnet_reply(F3ReturnCode.INVALID_REQUEST, "", None)
-        job_id = payload.get(JobOutcomeMsgKey.JOB_ID)
+        job_id = _reported_text(payload.get(JobOutcomeMsgKey.JOB_ID), _MAX_REPORTED_JOB_ID)
         if not job_id:
             self.logger.error(f"dropped bad job outcome report from {client}: no job_id")
             return make_cellnet_reply(F3ReturnCode.INVALID_REQUEST, "", None)
@@ -963,8 +980,10 @@ class FederatedServer(BaseServer):
             self.logger.warning(f"Dropped terminal outcome from unknown client token for job {job_id}")
             return make_cellnet_reply(F3ReturnCode.UNAUTHENTICATED, "", None)
         site = registered_client.name
-        reason = payload.get(JobOutcomeMsgKey.REASON)
-        detail = f"{payload.get(JobOutcomeMsgKey.OUTCOME)}: {payload.get(JobOutcomeMsgKey.DETAIL) or ''}"
+        reason = _reported_text(payload.get(JobOutcomeMsgKey.REASON), _MAX_REPORTED_REASON)
+        outcome = _reported_text(payload.get(JobOutcomeMsgKey.OUTCOME), ProcessEndCause.MAX_DETAIL)
+        detail = _reported_text(payload.get(JobOutcomeMsgKey.DETAIL), ProcessEndCause.MAX_DETAIL)
+        detail = f"{outcome}: {detail}"[: ProcessEndCause.MAX_DETAIL]
         self.logger.info(f"job {job_id}: site {site} ended ({reason}): {detail}")
         resource_report_status = self.engine.job_runner.on_client_report(
             job_id,
