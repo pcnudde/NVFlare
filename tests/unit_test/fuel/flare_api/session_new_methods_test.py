@@ -207,6 +207,33 @@ class TestCheckStatus:
         ]
 
 
+class TestGetSystemInfo:
+    def test_sends_check_status_server_and_builds_system_info(self):
+        session = _make_session()
+        meta = {
+            MetaKey.SERVER_STATUS: "started",
+            MetaKey.SERVER_START_TIME: 123.0,
+            MetaKey.CLIENTS: [{MetaKey.CLIENT_NAME: "site-1", MetaKey.CLIENT_LAST_CONNECT_TIME: 456.0}],
+            MetaKey.JOBS: [{MetaKey.APP_NAME: "app", MetaKey.JOB_ID: "job-1"}],
+        }
+        with patch.object(session, "_do_command", return_value=_ok_meta_result(meta)) as mock_cmd:
+            info = session.get_system_info()
+
+        mock_cmd.assert_called_once_with(f"{AdminCommandNames.CHECK_STATUS} {TargetType.SERVER}")
+        assert (info.server_info.status, info.server_info.start_time) == ("started", 123.0)
+        assert [(c.name, c.last_connect_time) for c in info.client_info] == [("site-1", 456.0)]
+        assert [(j.app_name, j.job_id) for j in info.job_info] == [("app", "job-1")]
+
+    def test_server_without_clients_or_jobs(self):
+        session = _make_session()
+        with patch.object(session, "_do_command", return_value=_ok_meta_result({MetaKey.SERVER_STATUS: "started"})):
+            info = session.get_system_info()
+
+        assert info.server_info.status == "started"
+        assert info.client_info == []
+        assert info.job_info == []
+
+
 class TestReportResources:
     def test_sends_report_resources_command(self):
         session = _make_session()

@@ -698,10 +698,7 @@ class Session(SessionSpec):
         Returns: a SystemInfo object
 
         """
-        return self._do_get_system_info(AdminCommandNames.CHECK_STATUS)
-
-    def _do_get_system_info(self, cmd: str):
-        result = self._do_command(f"{cmd} {TargetType.SERVER}")
+        result = self._do_command(f"{AdminCommandNames.CHECK_STATUS} {TargetType.SERVER}")
         meta = result[ResultKey.META]
         server_info = ServerInfo(status=meta.get(MetaKey.SERVER_STATUS), start_time=meta.get(MetaKey.SERVER_START_TIME))
 
