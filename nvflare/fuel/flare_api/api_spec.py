@@ -467,6 +467,10 @@ class SessionSpec(ABC):
         status - the overall status of the result.
         server_status - whether the server is restarted successfully.
 
+        Raises:
+            JobNotDone: the server refused because it has unfinished jobs that were not aborted; the
+                message lists their ids
+
         """
         pass
 
@@ -487,6 +491,10 @@ class SessionSpec(ABC):
             timeout: maximum seconds to wait for completion
 
         Returns: a dict that contains detailed info about the shutdown request.
+
+        Raises:
+            JobNotDone: the server refused because it has unfinished jobs that were not aborted; the
+                message lists their ids
         """
         pass
 

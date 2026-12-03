@@ -69,7 +69,8 @@ class TrainingCommandModule(CommandModule, CommandUtil):
                 ),
                 CommandSpec(
                     name=AdminCommandNames.DISABLE_CLIENT,
-                    description="disable a FL client from reconnecting",
+                    description="disable a FL client from reconnecting, remove it from running jobs "
+                    "and stop its client jobs",
                     usage="disable_client <client-name>",
                     handler_func=self.disable_client,
                     authz_func=self.command_authz_required,

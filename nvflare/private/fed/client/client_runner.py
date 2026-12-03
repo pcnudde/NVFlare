@@ -737,7 +737,8 @@ class ClientRunner(TBI):
         The server job ends the run of a job that a site rejected when it gets the UNSAFE_JOB result of a task
         it issued. The answer to any other task goes to a peer or parent client job, so this run ends with the
         cause unsafe_job, which reaches the server job through the end report of the client job process. A
-        simulator run sends no such report. Call it once the task is answered.
+        simulator run sends no such report: the simulator reads the cause when the run of the site has ended
+        and tells the server run itself that the site rejected the job. Call it once the task is answered.
         """
         if fl_ctx.is_job_unsafe():
             self._run_abort_requested = True

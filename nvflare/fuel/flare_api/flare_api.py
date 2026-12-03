@@ -896,6 +896,10 @@ class Session(SessionSpec):
             client_names: when target_type is ``client``, restrict to these clients (empty = all clients)
 
         Returns: a dict with detailed info about the restart request.
+
+        Raises:
+            JobNotDone: the server refused, whatever the target type, because it has unfinished jobs that
+                were not aborted; the message lists their ids
         """
         if target_type not in _VALID_TARGET_TYPES:
             raise ValueError(f"restart target_type must be one of {_VALID_TARGET_TYPES}")
@@ -951,6 +955,10 @@ class Session(SessionSpec):
             client_names: when target_type is ``client``, restrict to these clients (empty = all clients)
 
         Returns: a dict with detailed info about the shutdown request.
+
+        Raises:
+            JobNotDone: the server refused, whatever the target type, because it has unfinished jobs that
+                were not aborted; the message lists their ids
         """
         if target_type not in _VALID_TARGET_TYPES:
             raise ValueError(f"shutdown target_type must be one of {_VALID_TARGET_TYPES}")
@@ -1463,7 +1471,8 @@ class Session(SessionSpec):
         Returns: None
 
         Note:
-            This does not stop the client, revoke credentials, or prevent reconnect.
+            This does not stop the client, revoke credentials, or prevent reconnect, and it does
+            not change running jobs: the client gets its session back with its next heartbeat.
             Use disable_client to prevent a client from reconnecting.
         """
         if not client_name or not isinstance(client_name, str):
@@ -1473,6 +1482,10 @@ class Session(SessionSpec):
 
     def disable_client(self, client_name: str) -> dict:
         """Disable a client from reconnecting to the system.
+
+        The client is removed from the jobs that are running: each of these jobs loses the client at
+        once and goes on or ends by its min_clients and mandatory clients, and the client is told to
+        stop its client jobs. Enabling the client again does not bring it back into these jobs.
 
         Args:
             client_name (str): name of the client to disable
