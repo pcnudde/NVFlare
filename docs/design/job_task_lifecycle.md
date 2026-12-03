@@ -819,8 +819,9 @@ Evidence: `client_executor.py::JobExecutor.start_app`, `client_executor.py::JobE
   attempts, with waits of 2 s and 4 s. Then `JOB_COMPLETED` is fired. The job stays in the heartbeat
   list of the site until the release is over.
 - A client parent that shuts down or restarts does not adopt or stop its client jobs by a message.
-  With the process launcher, each client job notices that its parent is gone and ends its run
-  (section 8.4). With `execution_lifetime: "task"`, `SYSTEM_END` shuts down the task service of the
+  With the process launcher, each client job whose main function has started notices that its parent
+  is gone and ends its run (section 8.4); a parent that ends before that is not seen
+  (`job_launcher_and_job_handle.md` section 3.6). With `execution_lifetime: "task"`, `SYSTEM_END` shuts down the task service of the
   client parent (`client_engine.py::ClientEngine.fire_event`).
 
 ### 8.4 Client job: main-thread phases and the single stop signal
@@ -1323,7 +1324,7 @@ What a starting server does with an unfinished job (`job_record.py::boot_action`
   `job <id>: stored as <status> and not tracked by this server: published as <status> (...)` or
   `...: closing it as <status>, its stored end cause`.
 
-A job process never keeps running a job that its parent no longer owns:
+A job process does not keep running a job that its parent no longer owns:
 
 - A server job that outlives its parent ends when its parent-pid monitor fires (process launcher),
   or when a restarted server parent answers its probe or hello with `not_tracked`.
@@ -1332,6 +1333,9 @@ A job process never keeps running a job that its parent no longer owns:
 - A client parent that restarts adopts nothing. The implemented recovery on the client side is the
   replacement of a failed leaf client job by its own parent (section 8.3), see
   [client_job_recovery.md](client_job_recovery.md).
+- One exception: a job process whose parent ended before the job process read its parent pid watches
+  the process that adopted it. It ends with its run, or when a restarted parent that it reaches
+  answers `not_tracked` (`job_launcher_and_job_handle.md` section 3.6).
 
 Shutdown and restart of the server by an admin command
 (`server/training_cmds.py::TrainingCommandModule._refuse_for_unfinished_jobs`,
