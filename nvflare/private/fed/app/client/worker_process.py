@@ -54,6 +54,8 @@ from nvflare.utils.job_launcher_utils import refresh_custom_dir_import_path
 
 # The parent monitor ends as soon as it is told to stop: the bound only guards against a monitor that hangs.
 PARENT_MONITOR_JOIN_TIMEOUT = 2.0
+# How long the threads that the run left behind get to end before the process is forced to exit.
+THREAD_GRACE_TIME = 2.0
 
 # How long the end of the run may take once the client parent is gone or does not track this job process.
 # Nobody is left who could stop the process then, and the handlers and uploads of the end are not bounded.
@@ -341,5 +343,7 @@ if __name__ == "__main__":
     # main()
     args = parse_arguments()
     run_dir = os.path.join(args.workspace, args.job_id)
-    rc = mpm.run(main_func=main, run_dir=run_dir, args=args)
+    # The run has ended and its results are published when the main function returns, so the process cleanup has
+    # nothing to wait for.
+    rc = mpm.run(main_func=main, run_dir=run_dir, shutdown_grace_time=0, thread_grace_time=THREAD_GRACE_TIME, args=args)
     sys.exit(rc)

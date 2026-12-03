@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import runpy
+import sys
 import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -374,3 +376,36 @@ def test_failed_worker_still_archives_after_command_close_failure(tmp_path, capl
     assert calls == ["close", "abort", "archive", "runtime"]
     assert "command gate failed" in caplog.text
     client.terminate.assert_called_once()
+
+
+# fmt: off
+_WORKER_ARGV = [
+    "worker_process.py", "--workspace", "/ws", "--startup", "/ws/startup", "--job_id", "job-1",
+    "--client_name", "site-1", "--sp_target", "server:8002", "--sp_scheme", "grpc",
+    "--parent_url", "stcp://site-1:8004", "--fed_client", "fed_client.json",
+    "--token", "token", "--token_signature", "signature", "--ssid", "ssid",
+]
+# fmt: on
+
+
+def test_worker_entry_point_leaves_the_process_without_a_shutdown_sleep(monkeypatch):
+    runs = []
+
+    def run(**run_args):
+        runs.append(run_args)
+        return 7
+
+    monkeypatch.setattr(MainProcessMonitor, "run", staticmethod(run))
+    monkeypatch.setattr(sys, "argv", _WORKER_ARGV)
+
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(worker_process.__file__, run_name="__main__")
+
+    assert exit_info.value.code == 7
+    (run_args,) = runs
+    assert run_args["args"].job_id == "job-1"
+    # The run has ended and its results are published when the worker main function returns: the process cleanup
+    # has nothing to wait for. Threads that the run left behind get a bounded time to end instead.
+    assert run_args.get("shutdown_grace_time") == 0
+    assert run_args.get("thread_grace_time") == worker_process.THREAD_GRACE_TIME
+    assert worker_process.THREAD_GRACE_TIME > 0
