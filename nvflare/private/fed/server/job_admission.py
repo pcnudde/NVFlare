@@ -141,8 +141,6 @@ def deploy_job(
     Raises:
         RuntimeError: the server app or the job credentials could not be deployed
     """
-    fl_ctx.remove_prop(FLContextKey.JOB_RUN_NUMBER)
-    fl_ctx.remove_prop(FLContextKey.JOB_DEPLOY_DETAIL)
     engine = fl_ctx.get_engine()
     run_number = job.job_id
     fl_ctx.set_prop(FLContextKey.JOB_RUN_NUMBER, run_number)

@@ -942,9 +942,10 @@ class _AdminServer:
 
         As ``job_admission.deploy_job``, it leaves a run folder with the job
         credentials and the deploy detail on the context, and returns the
-        sites that deployed, the error text of each site that did not, and the
-        registered clients. ``error`` is raised once the requests are sent, as
-        a server app that cannot be deployed.
+        sites that deployed, the error text of each site that did not, and
+        every registered client that was asked, also one that did not deploy.
+        ``error`` is raised once the requests are sent, as a server app that
+        cannot be deployed.
         """
         self.process.at("deploy")
         asked = [site for site in sites if site != SiteType.SERVER]
@@ -968,7 +969,7 @@ class _AdminServer:
                 failed[reply.client_name] = reply.reply.body
         fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, [f"{site}: {failed.get(site, 'OK')}" for site in asked])
         ok = frozenset(site for site in asked if site not in failed)
-        return ok, failed, [client for client in clients if client.name in ok]
+        return ok, failed, list(clients)
 
 
 class _JobStore:

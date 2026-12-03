@@ -878,7 +878,7 @@ def test_rig_deploy_answers_as_the_deploy_of_a_job_does(rig):
     ok, failed, clients = rig._deploy_job(job, {"server": None, "site-1": None, "site-2": None, "site-3": None}, fl_ctx)
 
     assert (ok, failed) == ({"site-1"}, {"site-2": "no space", "site-3": "not registered"})
-    assert [client.name for client in clients] == ["site-1"]
+    assert [client.name for client in clients] == ["site-1", "site-2"]
     assert fl_ctx.get_prop(FLContextKey.JOB_DEPLOY_DETAIL) == [
         "site-1: OK",
         "site-2: no space",

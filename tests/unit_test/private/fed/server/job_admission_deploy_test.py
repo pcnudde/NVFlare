@@ -459,8 +459,7 @@ def test_deploy_timeout_excluded_from_start_run():
     registry = JobRegistry(LifecycleConfig())
     assert registry.begin_claim(JobRecord(job=job, sites={name: Site(name, sites[name]) for name in sites}))
     assert isinstance(registry.apply(JOB_ID, Claimed(True)).reply, Deploy)
-    participants = [client for client in clients if client.name in ok]
-    launch = registry.apply(JOB_ID, Deployed(frozenset(ok), failed, participants)).reply
+    launch = registry.apply(JOB_ID, Deployed(frozenset(ok), failed, clients)).reply
     start = registry.apply(JOB_ID, SJLaunched(MagicMock(), "launch-1", None, False)).reply
 
     # The reservation of the site that did not deploy is given back before the server job is launched.
