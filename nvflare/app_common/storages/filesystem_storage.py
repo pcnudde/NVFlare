@@ -315,29 +315,32 @@ class FilesystemStorage(StorageSpec):
             without_tag: if set, skip the objects with this specified tag
 
         Returns:
-            list of URIs of objects
+            list of URIs of objects; an empty list if the path does not exist
 
         Raises:
             TypeError: if invalid argument types
-            StorageException: if path does not exist or is not a valid directory.
+            StorageException: if path exists and is not a directory, or cannot be listed.
 
         """
         full_dir_path = self._object_path(path)
-        if not os.path.isdir(full_dir_path):
-            raise StorageException(f"path {full_dir_path} is not a valid directory.")
-
         result = []
 
         # Use scandir instead of listdir.
         # According to https://peps.python.org/pep-0471/#os-scandir, scandir is more memory-efficient than listdir
         # when iterating very large directories.
-        gen = os.scandir(full_dir_path)
-        for e in gen:
-            # assert isinstance(e, os.DirEntry)
-            obj_dir = os.path.join(full_dir_path, e.name)
-            if _object_exists(obj_dir):
-                if not without_tag or not os.path.exists(os.path.join(obj_dir, without_tag)):
-                    result.append(os.path.join(path, e.name))
+        try:
+            with os.scandir(full_dir_path) as entries:
+                for entry in entries:
+                    obj_dir = os.path.join(full_dir_path, entry.name)
+                    if _object_exists(obj_dir):
+                        if not without_tag or not os.path.exists(os.path.join(obj_dir, without_tag)):
+                            result.append(os.path.join(path, entry.name))
+        except FileNotFoundError:
+            return []
+        except NotADirectoryError:
+            raise StorageException(f"path {full_dir_path} is not a valid directory.")
+        except OSError as e:
+            raise StorageException(f"path {full_dir_path} cannot be listed: {secure_format_exception(e)}")
         return result
 
     def get_meta(self, uri: str) -> dict:

@@ -149,7 +149,11 @@ class StorageSpec(ABC):
             without_tag: skip the objects with this specified tag
 
         Returns:
-            list of URIs of objects
+            list of URIs of objects; an empty list if the path does not exist
+
+        Raises StorageException when:
+            - the path exists but is not a place that holds objects
+            - error listing the objects
 
         """
         pass

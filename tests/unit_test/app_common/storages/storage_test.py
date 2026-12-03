@@ -273,6 +273,42 @@ def test_write_multi_invalid_source_reports_path(tmp_path):
         _write(str(tmp_path / "archive.zip"), [str(missing_source)])
 
 
+def test_list_objects_of_a_path_that_does_not_exist_yet_is_empty(tmp_path):
+    storage = FilesystemStorage(root_dir=str(tmp_path / "store"))
+
+    assert storage.list_objects("/jobs") == []
+    assert storage.list_objects("/jobs", without_tag="scheduled") == []
+    # Listing is a read: it does not create the path.
+    assert not (tmp_path / "store" / "jobs").exists()
+
+    storage.create_object("/jobs/first", b"data", {})
+    assert storage.list_objects("/jobs") == ["/jobs/first"]
+
+
+@pytest.mark.parametrize("path", ["/jobs", "/jobs/below-a-file"])
+def test_list_objects_of_a_path_that_is_no_directory_raises(tmp_path, path):
+    storage = FilesystemStorage(root_dir=str(tmp_path / "store"))
+    (tmp_path / "store" / "jobs").write_bytes(b"not a folder of objects")
+
+    with pytest.raises(StorageException, match="jobs"):
+        storage.list_objects(path)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the superuser can search every directory")
+def test_list_objects_of_a_path_that_cannot_be_reached_raises(tmp_path):
+    storage = FilesystemStorage(root_dir=str(tmp_path / "store"))
+    storage.create_object("/studies/jobs/first", b"data", {})
+    studies = tmp_path / "store" / "studies"
+    studies.chmod(0)
+    try:
+        # Objects that cannot be listed are not reported as absent.
+        with pytest.raises(StorageException, match="jobs"):
+            storage.list_objects("/studies/jobs")
+    finally:
+        studies.chmod(0o700)
+    assert storage.list_objects("/studies/jobs") == ["/studies/jobs/first"]
+
+
 # TODO:: Add S3Storage test
 @pytest.fixture(name="storage", params=["FilesystemStorage"])
 def setup_and_teardown(request):

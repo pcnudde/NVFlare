@@ -164,6 +164,24 @@ def test_server_starts_on_a_job_store_that_holds_no_job_yet(deploy, tmp_path, mo
     assert server.status == ServerStatus.STARTED
 
 
+def test_server_starts_on_a_storage_root_that_holds_no_jobs_path_yet(deploy, tmp_path, monkeypatch):
+    monkeypatch.delenv("NVFL_JOB_STORE_ROOT", raising=False)
+    job_manager = SimpleJobDefManager(uri_root=str(tmp_path / "jobs"))
+    job_store = FilesystemStorage(root_dir=str(tmp_path / "store"))
+    # The storage keeps its objects below its own root, where no job has created the jobs path.
+    assert list((tmp_path / "store").iterdir()) == []
+
+    server = deploy(job_manager, job_store=job_store)
+
+    assert deploy.cells == [server] and len(deploy.started) == 3
+    assert server.status == ServerStatus.STARTED
+    with server.engine.new_context() as fl_ctx:
+        assert job_manager.get_all_jobs(fl_ctx) == []
+        job_id = job_manager.create({}, b"job content", fl_ctx)[JobMetaKey.JOB_ID.value]
+        assert [job.job_id for job in job_manager.get_all_jobs(fl_ctx)] == [job_id]
+    assert [stored.name for stored in (tmp_path / "store").rglob(job_id)] == [job_id]
+
+
 def test_server_does_not_start_when_it_cannot_list_its_jobs(deploy):
     job_manager = MagicMock()
     job_manager.get_jobs_by_status.side_effect = OSError("store down")
