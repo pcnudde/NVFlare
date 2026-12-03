@@ -142,6 +142,32 @@ def test_start_failure_frees_the_allocation_of_the_request():
     resource_manager.free_resources.assert_called_once_with(resources={"gpu": 1}, token="token-1", fl_ctx=ANY)
 
 
+def test_start_error_is_the_reply_when_the_allocation_cannot_be_freed():
+    resource_manager = MagicMock(spec=ResourceManagerSpec)
+    resource_manager.allocate_resources.return_value = {"gpu": 1}
+    resource_manager.free_resources.side_effect = RuntimeError("resource manager is closed")
+    engine = MagicMock(spec=ClientEngineInternalSpec)
+    engine.new_context.return_value.__enter__.return_value = FLContext()
+    engine.start_app.side_effect = RuntimeError("no runtime created")
+    request = Message(topic=TrainingTopic.START_JOB, body={"gpu": 1})
+    request.set_header(RequestHeader.JOB_ID, "job-1")
+    request.set_header(RequestHeader.JOB_META, {})
+    request.set_header(ShareableHeader.RESOURCE_RESERVE_TOKEN, "token-1")
+    with (
+        patch("nvflare.private.fed.client.scheduler_cmds._get_resource_manager", return_value=resource_manager),
+        patch("nvflare.private.fed.client.scheduler_cmds._get_resource_consumer"),
+        patch("nvflare.private.fed.client.scheduler_cmds.logger") as logger,
+    ):
+        reply = StartJobProcessor().process(request, engine)
+
+    assert reply.topic == f"reply_{TrainingTopic.START_JOB}"
+    assert reply.body.startswith(ERROR_MSG_PREFIX)
+    assert "no runtime created" in reply.body
+    resource_manager.free_resources.assert_called_once_with(resources={"gpu": 1}, token="token-1", fl_ctx=ANY)
+    logged = [call.args[0] for call in logger.error.call_args_list]
+    assert any("job-1" in text and "resource manager is closed" in text for text in logged)
+
+
 @pytest.mark.parametrize(
     "status, retained",
     [

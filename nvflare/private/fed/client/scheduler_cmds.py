@@ -27,7 +27,7 @@ from nvflare.private.defs import ERROR_MSG_PREFIX, RequestHeader, SysCommandTopi
 from nvflare.private.fed.client.admin import RequestProcessor
 from nvflare.private.fed.client.client_engine_internal_spec import ClientEngineInternalSpec
 from nvflare.private.scheduler_constants import ShareableHeader
-from nvflare.security.logging import secure_format_exception
+from nvflare.security.logging import secure_format_exception, secure_log_traceback
 
 logger = logging.getLogger(__name__)
 
@@ -143,8 +143,15 @@ class StartJobProcessor(RequestProcessor):
         except Exception as e:
             result = f"{ERROR_MSG_PREFIX}: Start job execution exception: {secure_format_exception(e)}."
             if allocated_resources:
-                with engine.new_context() as fl_ctx:
-                    resource_manager.free_resources(resources=allocated_resources, token=token, fl_ctx=fl_ctx)
+                try:
+                    with engine.new_context() as fl_ctx:
+                        resource_manager.free_resources(resources=allocated_resources, token=token, fl_ctx=fl_ctx)
+                except Exception as free_error:
+                    logger.error(
+                        f"Job {job_id}: cannot free the resources allocated for the failed start: "
+                        f"{secure_format_exception(free_error)}"
+                    )
+                    secure_log_traceback(logger)
 
         if not result:
             result = "OK"
