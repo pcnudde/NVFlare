@@ -28,7 +28,7 @@ from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import AdminCommandNames, FLContextKey, ServerCommandNames, SiteType
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import JobMetaKey, RunStatus
-from nvflare.apis.job_launcher_spec import JobReturnCode
+from nvflare.apis.job_launcher_spec import JobReturnCode, publish_job_handle
 from nvflare.apis.job_scheduler_spec import DispatchInfo
 from nvflare.app_common.resource_managers.gpu_resource_manager import GPUResourceManager
 from nvflare.private.admin_defs import Message, MsgHeader, ReturnCode
@@ -46,6 +46,7 @@ from nvflare.private.fed.server.job_record import (
     Adm,
     ArchiveState,
     CauseSource,
+    LifecycleConfig,
     Phase,
     StopKind,
     StopResult,
@@ -76,6 +77,7 @@ FAILED_TO_RUN = RunStatus.FAILED_TO_RUN.value
 ABANDONED = RunStatus.ABANDONED.value
 
 THREE_SITES = ("site-1", "site-2", "site-3")
+CFG = LifecycleConfig()
 
 
 class _EndOfTest(BaseException):
@@ -686,6 +688,198 @@ def test_completed_report_during_launch_commits_without_starting_clients(rig):
     assert rig.events.of(job_id) == [EventType.JOB_DEPLOYED, EventType.JOB_STARTED, EventType.JOB_COMPLETED]
     assert rig.told(DELETE_RUN, job_id) == list(rig.sites)
     assert rig.sent(ABORT) == []
+
+
+# Server job launch that waits for its process: the launcher makes the handle known before it waits
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["running", "stopped"])
+def test_handle_published_during_launch_starts_no_watcher(rig, stopped):
+    rig.launch_publishes_handle = True
+    job_id = rig.submit()
+    during_launch = []
+
+    def while_the_launcher_waits():
+        result = rig.stop(job_id) if stopped else None
+        view = rig.view(job_id)
+        during_launch.append((result, view.admission, view.sj_live, rig.runner.is_server_job_reachable(job_id)))
+        during_launch.append(rig.spawner.held("sj-"))
+
+    rig.during("launch_sj", while_the_launcher_waits)
+
+    rig.admit()
+
+    # The process is tracked from the moment its handle is known. The launcher still waits on that handle.
+    accepted = StopResult(StopKind.STOP_ACCEPTED, DISPATCHED, ABORTED) if stopped else None
+    assert during_launch == [(accepted, Adm.LAUNCH_SJ, True, True), []]
+    # The exit is watched once the launch call is over, on the handle that was published.
+    assert rig.spawner.started.count(f"sj-watch-{job_id}") == 1
+    assert rig.spawner.held("sj-") == [f"sj-watch-{job_id}"]
+    view = rig.view(job_id)
+    assert (view.sj_live, view.generation, view.has_workspace) == (True, "launch-1", True)
+    assert rig.status(job_id) == (DISPATCHED if stopped else RUNNING)
+    assert rig.told(START, job_id) == ([] if stopped else list(rig.sites))
+    # A stop is told to the process once, while its launch still waits.
+    assert len(rig.sent(SJ_ABORT, job_id=job_id)) == (1 if stopped else 0)
+
+    rig.sj_exit(job_id, JobReturnCode.ABORTED)
+
+    assert rig.view(job_id).sj_exit.code == JobReturnCode.ABORTED
+    if stopped:
+        rig.run_close()
+        assert rig.history(job_id) == [SUBMITTED, DISPATCHED, ABORTED]
+        assert rig.events.of(job_id) == [EventType.JOB_DEPLOYED, EventType.JOB_ABORTED]
+        assert "data:workspace" in rig.timeline.kinds(job_id=job_id)
+
+
+def test_abort_during_blocking_launch_is_stored_and_kills_at_deadline(rig):
+    rig.launch_publishes_handle = True
+    job_id = rig.submit()
+    seen = {}
+
+    def abort_and_let_the_deadline_pass():
+        seen["answer"] = rig.stop(job_id)
+        seen["stored cause"] = rig.meta(job_id)[JobMetaKey.END_CAUSE.value]["reason"]
+        seen["stop messages"] = len(rig.sent(SJ_ABORT, job_id=job_id))
+        rig.clock.advance(CFG.sj_stop_timeout - 0.1)
+        rig.run_due()
+        seen["threads before the deadline"] = rig.spawner.held("sj-")
+        rig.clock.advance(0.2)
+        rig.run_due()
+        seen["threads at the deadline"] = rig.spawner.held("sj-")
+        # The kill is what ends the wait of the launcher.
+        rig.spawner.run("sj-terminate-")
+        seen["kills"] = rig.sj(job_id).terminate_calls
+
+    rig.during("launch_sj", abort_and_let_the_deadline_pass)
+
+    rig.admit()
+
+    assert seen == {
+        "answer": StopResult(StopKind.STOP_ACCEPTED, DISPATCHED, ABORTED),
+        "stored cause": "aborted by admin",
+        "stop messages": 1,
+        "threads before the deadline": [],
+        "threads at the deadline": [f"sj-terminate-{job_id}"],
+        "kills": 1,
+    }
+    # The launch returned the handle of the killed process: its exit is read from it, and nobody has to watch it.
+    view = rig.view(job_id)
+    assert (view.sj_live, view.sj_exit.code, view.sj_exit.presumed) == (False, JobReturnCode.ABORTED, False)
+    assert rig.meta(job_id)[JobMetaKey.SJ_EXIT.value]["code"] == JobReturnCode.ABORTED
+    assert rig.spawner.held("sj-") == []
+    assert rig.sent(START) == []
+    assert _cancelled(rig) == list(rig.sites)
+    # The run folder, with whatever the server job process logged, is kept for the archive.
+    assert view.has_workspace and os.path.isdir(rig.run_dir(job_id))
+
+    rig.run_close()
+
+    assert rig.history(job_id) == [SUBMITTED, DISPATCHED, ABORTED]
+    assert rig.events.of(job_id) == [EventType.JOB_DEPLOYED, EventType.JOB_ABORTED]
+    assert "data:workspace" in rig.timeline.kinds(job_id=job_id)
+    assert rig.told(DELETE_RUN, job_id) == list(rig.sites)
+    assert rig.registry.views() == []
+    assert len(rig.sent(SJ_ABORT)) == 1 and rig.sj(job_id).terminate_calls == 1
+
+
+def test_terminate_called_once_after_abort_and_graceful_exit(rig):
+    rig.launch_publishes_handle = True
+    job_id = rig.submit()
+    during_launch = []
+
+    def abort_and_the_process_ends_by_itself():
+        rig.stop(job_id)
+        stop_messages = len(rig.sent(SJ_ABORT, job_id=job_id))
+        rig.sj(job_id).exit(JobReturnCode.ABORTED)
+        during_launch.append((stop_messages, rig.view(job_id).sj_live, rig.spawner.held("sj-")))
+
+    rig.during("launch_sj", abort_and_the_process_ends_by_itself)
+
+    rig.admit()
+
+    # The process followed the stop message. Nobody but the launcher waits on it while the launch call is in
+    # flight, so its exit is read when that call returns.
+    assert during_launch == [(1, True, [])]
+    view = rig.view(job_id)
+    assert (view.sj_live, view.sj_exit.code, view.sj_exit.presumed) == (False, JobReturnCode.ABORTED, False)
+    # For a launcher, terminate() also releases what the launch created: it is called after the exit was read.
+    assert rig.spawner.held("sj-") == [f"sj-terminate-{job_id}"]
+    assert rig.sj(job_id).terminate_calls == 0
+    rig.run_sj_threads()
+    assert rig.sj(job_id).terminate_calls == 1
+
+    rig.clock.advance(10 * CFG.sj_stop_timeout)
+    rig.run_due()
+    rig.run_sj_threads()
+    rig.run_close()
+
+    assert rig.sj(job_id).terminate_calls == 1
+    assert rig.history(job_id) == [SUBMITTED, DISPATCHED, ABORTED]
+    assert rig.sent(START) == [] and len(rig.sent(SJ_ABORT)) == 1
+
+
+@pytest.mark.parametrize("launch", ["returns", "raises"])
+def test_handle_callback_is_on_the_context_only_while_the_launch_call_is_in_flight(rig, launch):
+    rig.launch_publishes_handle = True
+    if launch == "raises":
+        rig.launch_error = RuntimeError("the process did not come up")
+    fl_ctx = rig.runner.admission._fl_ctx
+    job_id = rig.submit()
+    during_launch = []
+    rig.during("launch_sj", lambda: during_launch.append(callable(fl_ctx.get_prop(FLContextKey.JOB_HANDLE_CALLBACK))))
+
+    rig.admit()
+
+    assert during_launch == [True]
+    # The context serves every job of the admission: the next launch must not find the callback of this job.
+    assert fl_ctx.get_prop(FLContextKey.JOB_HANDLE_CALLBACK) is None
+    if launch == "returns":
+        assert rig.status(job_id) == RUNNING
+        return
+    # What a failed launch made known is killed at once, and archived with the job.
+    assert rig.view(job_id).end_cause.reason == "RuntimeError: the process did not come up"
+    assert sorted(rig.spawner.held("sj-")) == [f"sj-terminate-{job_id}", f"sj-watch-{job_id}"]
+    rig.run_sj_threads()
+    assert rig.sj(job_id).terminate_calls == 1
+    assert rig.view(job_id).sj_exit.code == JobReturnCode.ABORTED
+    rig.run_close()
+    assert rig.history(job_id) == [SUBMITTED, DISPATCHED, FAILED_TO_RUN]
+    assert "data:workspace" in rig.timeline.kinds(job_id=job_id)
+
+
+@pytest.mark.parametrize("second_handle", ["returned", "published"])
+def test_launch_that_gives_another_handle_than_it_published_fails(rig, monkeypatch, second_handle):
+    handles = []
+
+    def launch(job, fl_ctx):
+        published, other = (FakeSJHandle(rig.timeline, job.job_id) for _ in range(2))
+        handles.extend([published, other])
+        rig.server_jobs[job.job_id] = published
+        publish_job_handle(published, fl_ctx)
+        # The process of the other handle has ended: a job that took its state for the tracked one would end so.
+        other.exit(JobReturnCode.EXECUTION_ERROR)
+        if second_handle == "published":
+            publish_job_handle(other, fl_ctx)
+            return published, "launch-1"
+        return other, "launch-1"
+
+    monkeypatch.setattr(job_admission, "launch_server_job", launch)
+
+    job_id = rig.run_job()
+
+    published, other = handles
+    assert rig.sent(START) == []
+    view = rig.view(job_id)
+    assert view.end_cause.reason == "RuntimeError: launcher published a different job handle"
+    assert (view.sj_live, view.sj_exit) == (True, None)
+    # The server tracks the handle that was published first, and only that one: it is killed at once.
+    assert sorted(rig.spawner.held("sj-")) == [f"sj-terminate-{job_id}", f"sj-watch-{job_id}"]
+    rig.run_sj_threads()
+    assert (published.terminate_calls, other.terminate_calls) == (1, 0)
+    assert rig.view(job_id).sj_exit.code == JobReturnCode.ABORTED
+    rig.run_close()
+    assert rig.history(job_id) == [SUBMITTED, DISPATCHED, FAILED_TO_RUN]
 
 
 # Client start

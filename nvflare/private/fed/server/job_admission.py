@@ -70,6 +70,7 @@ from nvflare.private.fed.server.job_record import (
     JobRecord,
     LaunchSJ,
     Site,
+    SJHandlePublished,
     SJLaunched,
     StartClients,
     Started,
@@ -567,7 +568,25 @@ class JobAdmission:
         if stats:
             # A site that takes no part is known to send no report: it is not shown as missing.
             runner.resource_stats.disable_clients(job_id, deploy_failed)
-        handle, generation = launch_server_job(job, fl_ctx)
+        # A launcher that waits for the process to come up makes its handle known before that wait, so that a
+        # stop can reach the process while the launch call is in flight.
+        published = []
+
+        def publish(handle: JobHandleSpec) -> None:
+            if not published:
+                published.append(handle)
+                runner._dispatch(job_id, SJHandlePublished(handle))
+            elif handle is not published[0]:
+                raise RuntimeError("launcher published a different job handle")
+
+        fl_ctx.set_prop(FLContextKey.JOB_HANDLE_CALLBACK, publish, private=True, sticky=False)
+        try:
+            handle, generation = launch_server_job(job, fl_ctx)
+        finally:
+            fl_ctx.remove_prop(FLContextKey.JOB_HANDLE_CALLBACK)
+        if published:
+            # One launch creates one process: the handle that is tracked is the one the launch returns.
+            publish(handle)
         exit_code = self._exit_code_at_launch(job_id, handle)
         return runner._dispatch(job_id, SJLaunched(handle, generation, exit_code, stats))
 

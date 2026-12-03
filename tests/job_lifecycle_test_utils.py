@@ -43,7 +43,7 @@ from nvflare.apis.fl_constant import (
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.impl.job_def_manager import SimpleJobDefManager
 from nvflare.apis.job_def import JobMetaKey, RunStatus, is_terminal_job_status
-from nvflare.apis.job_launcher_spec import JobHandleSpec, JobReturnCode
+from nvflare.apis.job_launcher_spec import JobHandleSpec, JobReturnCode, publish_job_handle
 from nvflare.apis.shareable import Shareable
 from nvflare.apis.signal import Signal
 from nvflare.apis.storage import DATA, WORKSPACE, StorageException
@@ -1659,6 +1659,8 @@ class RunnerRig:
         self.launch_error = None
         # The exit code of a server job process that has ended when its launch returns; None: it runs.
         self.sj_exit_at_launch = None
+        # Whether the launch makes its handle known before it waits, as a launcher does that waits for its process.
+        self.launch_publishes_handle = False
         self.sj_exits_on_terminate = True
         self._actions = {}
         self._tokens = {}
@@ -1879,15 +1881,28 @@ class RunnerRig:
         return self.server.admin_server.deploy_to_sites(job, sites, fl_ctx, error=self.deploy_error)
 
     def _launch_server_job(self, job, fl_ctx):
-        """In place of ``job_admission.launch_server_job``: a fake server job; returns (handle, generation)."""
+        """In place of ``job_admission.launch_server_job``: a fake server job; returns (handle, generation).
+
+        The launch waits where the test acts during the ``launch_sj`` step. With ``launch_publishes_handle``
+        the server job exists, and its handle is published, before that wait; otherwise it is created after it.
+        """
+        handle = None
+        if self.launch_publishes_handle:
+            handle = self._new_server_job(job.job_id)
+            publish_job_handle(handle, fl_ctx)
         self._reach("launch_sj")
         if self.launch_error is not None:
             raise self.launch_error
-        handle = FakeSJHandle(self.timeline, job.job_id, exits_on_terminate=self.sj_exits_on_terminate)
-        self.server_jobs[job.job_id] = handle
+        if handle is None:
+            handle = self._new_server_job(job.job_id)
         if self.sj_exit_at_launch is not None:
             handle.exit(self.sj_exit_at_launch)
         return handle, f"launch-{len(self.server_jobs)}"
+
+    def _new_server_job(self, job_id):
+        handle = FakeSJHandle(self.timeline, job_id, exits_on_terminate=self.sj_exits_on_terminate)
+        self.server_jobs[job_id] = handle
+        return handle
 
     def _command_server_job(self, job_id, command_name, command_data, timeout=5.0, optional=False):
         """In place of ``ServerEngine.send_command_to_child_runner_process``; the server job answers nothing."""

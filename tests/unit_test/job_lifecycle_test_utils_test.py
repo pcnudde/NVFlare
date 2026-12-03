@@ -915,6 +915,30 @@ def test_rig_launch_returns_the_handle_of_an_ended_server_job_when_the_test_set_
     assert rig.timeline.kinds(job_id=job.job_id).count("sj_exit") == 1
 
 
+def test_rig_launch_publishes_its_handle_before_it_waits_only_when_the_test_asks_for_it(rig):
+    job = rig.store.get_job(rig.submit(), FLContext())
+    fl_ctx = rig.engine.new_context()
+    published, during_launch = [], []
+    fl_ctx.set_prop(FLContextKey.JOB_HANDLE_CALLBACK, published.append, private=True, sticky=False)
+
+    def launch():
+        rig.during("launch_sj", lambda: during_launch.append((list(published), rig.server_jobs.get(job.job_id))))
+        return rig._launch_server_job(job, fl_ctx)[0]
+
+    unpublished = launch()
+    rig.launch_publishes_handle = True
+    waited_for = launch()
+    rig.launch_error = RuntimeError("the process did not come up")
+    with pytest.raises(RuntimeError, match="the process did not come up"):
+        launch()
+    failed = rig.sj(job.job_id)
+
+    assert len({unpublished, waited_for, failed}) == 3
+    # What the test does during the launch finds the published handle; a launch can fail after it published.
+    assert during_launch == [([], None), ([waited_for], waited_for), ([waited_for, failed], failed)]
+    assert published == [waited_for, failed]
+
+
 def test_rig_site_that_logged_out_has_no_session_and_one_that_registered_again_a_new_one(rig):
     old_token = rig.token("site-2")
 
