@@ -404,29 +404,34 @@ The prepared kit gets:
 
 ### Step 2 — Persist job storage (server only)
 
-By default, NVFlare stores job zips, results, and snapshots under `/tmp/nvflare/` inside the container. This directory is ephemeral — it is lost when the SP container stops. To survive container restarts, redirect these paths to the workspace bind mount by creating `workspace/server/local/resources.json`:
+A provisioned server kit stores job zips and results under `/tmp/nvflare/jobs-storage`. Inside a container that
+directory is ephemeral: it is lost when the server parent container stops. `nvflare deploy prepare` therefore sets
+the `uri_root` of the `job_manager` component in `local/resources.json.default` to the workspace bind mount:
 
 ```json
 {
-  "server": {
-    "job_manager": {
-      "uri_root": "/var/tmp/nvflare/workspace/jobs-storage"
-    },
-    "snapshot_persistor": {
-      "storage": {
-        "root_dir": "/var/tmp/nvflare/workspace/snapshot-storage"
-      }
-    }
+  "id": "job_manager",
+  "path": "nvflare.apis.impl.job_def_manager.SimpleJobDefManager",
+  "args": {
+    "uri_root": "/var/tmp/nvflare/workspace/jobs-storage",
+    "job_store_id": "job_store"
   }
 }
 ```
 
-These paths resolve to `workspace/jobs-storage/` and `workspace/snapshot-storage/` on the host — both inside the bind mount and therefore persistent across container restarts.
+This path resolves to `workspace/jobs-storage/` on the host — inside the bind mount and therefore persistent
+across container restarts. A server parent that is started again on the same workspace finds its stored jobs
+there. A job that it finds stored as `DISPATCHED` or `RUNNING` is published at that start, with the end cause that
+was stored for it or as `FINISHED:ABANDONED`.
 
-For SJ containers launched by `DockerJobLauncher`, the same paths exist under the isolated tmpfs workspace root.
-They are writable so server-job startup can initialize, but they are ephemeral and are not connected to the parent
-server's host-backed storage. The tmpfs uses sticky `1777` permissions so the non-root job-container user can
-initialize these directories even when Docker owns the tmpfs root as root.
+The server takes no component snapshots. `nvflare deploy prepare` still moves the storage path of a
+`snapshot_persistor` entry to `/var/tmp/nvflare/workspace/snapshot-storage`, but the server does not build that
+component and writes nothing there.
+
+For server job containers launched by `DockerJobLauncher`, the workspace root is an isolated tmpfs that is not
+connected to the host-backed storage of the server parent: whatever a server job container writes below that
+root, outside its own job directory, is lost with the container. The tmpfs uses sticky `1777` permissions so the
+non-root job-container user can create directories in it even when Docker owns the tmpfs root as root.
 
 ### Step 3 — Start SP/CP in Docker mode
 
@@ -551,22 +556,49 @@ Consistent with process and K8s launchers — `UNKNOWN` means "not terminal yet,
 | `paused` | `UNKNOWN` | In progress |
 | `restarting` | `UNKNOWN` | In progress |
 | `exited` (code 0) | `SUCCESS` | |
-| `exited` (code != 0) | `EXECUTION_ERROR` | Read from `container.attrs["State"]["ExitCode"]` |
-| `dead` | `ABORTED` | Killed externally |
+| `exited` (code 1, 9, 101 to 104) | the same code | The codes that a job process chooses for itself pass through `normalize_exit_code()` unchanged: `EXECUTION_ERROR`, `ABORTED`, `EXCEPTION`, `UNSAFE_COMPONENT`, `CONFIG_ERROR`, `INFRASTRUCTURE_ERROR` |
+| `exited` (any other code) | `EXECUTION_ERROR` | Read from the container wait result, else from `container.attrs["State"]["ExitCode"]` |
+| `dead`, or removed before the exit code was read | `ABORTED` | Stopped or removed outside the launcher |
+| any state, after `terminate()`, when the end had not been recorded yet | `ABORTED` | `terminate()` marks the handle before it stops and removes the container |
 
 Note: Docker exposes the actual exit code (same as subprocess), so `EXECUTION_ERROR` is distinguishable from `ABORTED` — unlike K8s which only has pod phase.
+
+The exit code is a fallback. A job process reports the outcome of its run to its parent in a message; the parent
+reads `poll()` after `wait()` returned and uses the code only when no report arrived. See
+[JobLauncher and JobHandle](job_launcher_and_job_handle.md), section 3.5.
 
 ### DockerJobHandle `terminal_state` pattern
 
 Mirrors `K8sJobHandle`. Once a container exits or is removed, `terminal_state` is set and all subsequent `poll()` / `wait()` calls return immediately without querying Docker.
 
-### Known Issue: Job Container May Linger After Job Completion
+### Job Container That Does Not End
 
-There is a pre-existing NVFlare shutdown issue where non-daemon threads can keep the SJ/CJ process alive after the job has logically finished. In Docker mode this is especially visible because the job process is PID 1 in the container: if PID 1 does not exit, the container stays running.
+The job process is PID 1 in its container: the container runs until that process exits.
 
-This PR does **not** add a `shutdown_timeout` workaround because force-terminating the container on a timer is not a reliable fix and can mask the real upstream shutdown problem. If the issue occurs, the job container may remain present after job completion until it is removed manually.
+- A job process exits right after its end sequence. Non-daemon threads that job components left running get 2
+  seconds to end; then the process is forced to exit, so such threads do not keep the container.
+- A job process that does not exit is ended by its parent, which calls `terminate()` on the handle (stop and
+  remove the container). The server does so `server_job_stop_timeout` (default 30 seconds) after a stop request
+  and `server_job_end_timeout` (default 300 seconds) after the server job process reported the end of its run. A
+  client parent does so at the kill time of a stop: at the latest 10 seconds after the stop for a client job that
+  has not reported the end of its run, and no earlier than `client_job_end_timeout` (default 300 seconds) after
+  the report of one that has.
+- These calls happen only while the parent process runs. A parent that shuts down or crashes terminates no job
+  container.
 
-Operationally, the site admin can recover with `docker rm -f <container_name>`. See `docs/design/docker_container_shutdown_analysis.md` for the root-cause analysis and suggested upstream fixes.
+### Job Container That Outlives Its Parent
+
+A job container cannot watch the process that started it: the parent is outside its pid namespace. It learns that
+its parent was restarted from the answer to its next request. The restarted parent answers that it does not
+track the job process, which then stops its run. A restarted server does not archive the run folder of a job,
+and keeps the job credential in it, when the earlier server did not store that it saw the server job process
+exit: a surviving server job container can then still connect and be told to stop.
+
+The job container reaches its parent only at the address that it was started with, `tcp://<site name>:<port>`.
+The port is the `port` of `internal.resources` in `local/comm_config.json` when one is set. `nvflare deploy
+prepare` sets none for a Docker kit, so the parent listens on a free port that it picks at each start. A job
+container of the earlier parent then cannot reach the restarted parent and is never told to stop: it runs until
+its run ends. A server job container in that state must be removed by hand with `docker rm -f <container_name>`.
 
 ### PARENT_URL
 

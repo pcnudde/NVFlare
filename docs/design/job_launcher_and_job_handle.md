@@ -8,17 +8,17 @@ Slurm batch allocation. Two abstractions govern this:
 - **JobLauncherSpec** — starts a job and returns a handle.
 - **JobHandleSpec** — represents the running job and provides lifecycle control (poll, wait, terminate).
 
-The upper layers (server engine, client executor) program exclusively against these two interfaces. The concrete backend is determined entirely by **site policy**: whichever launcher is registered in the site's `resources.json` handles all jobs. The engine never inspects job metadata to pick a launcher.
+The upper layers (job admission on the server, the job executor on a client site) program exclusively against these two interfaces. The concrete backend is determined entirely by **site policy**: whichever launcher is registered in the site's `resources.json` handles all jobs. The engine never inspects job metadata to pick a launcher.
 
 ```
 ┌──────────────────────────────────────────────────────────┐
 │                    Upper Layer                           │
-│     ServerEngine  /  ClientExecutor                      │
+│     JobAdmission  /  JobExecutor                         │
 │                                                          │
 │  1. get_job_launcher(job_meta, fl_ctx) → launcher        │
 │  2. Build JOB_PROCESS_ARGS                               │
 │  3. launcher.launch_job(job_meta, fl_ctx) → job_handle   │
-│  4. job_handle.wait()  /  job_handle.terminate()         │
+│  4. job_handle.wait() / poll() / terminate()             │
 └──────────┬──────────────────────┬──────────┬─────────────┘
            │   BEFORE_JOB_LAUNCH  │          │
            │   (site's launcher   │          │
@@ -48,9 +48,25 @@ Abstract base class representing a running job (`class JobHandleSpec(ABC)`).
 
 | Method | Signature | Semantics |
 |--------|-----------|-----------|
-| `terminate()` | `() -> None` | Stop the job immediately. |
-| `poll()` | `() -> JobReturnCode` | Non-blocking query for current return code. Returns `UNKNOWN` while running. |
+| `terminate()` | `() -> None` | Stop the job immediately. It can be called on a published handle while `launch_job` still waits, more than once, and on a handle whose run has already ended; it must be safe in all three cases. |
+| `poll()` | `() -> JobReturnCode` | Report how the run ended, without blocking. Returns `UNKNOWN` while the run has not ended. |
 | `wait()` | `() -> None` | Block until the job finishes. |
+| `can_restart()` | `() -> bool` | Confirm that the execution of this handle is gone, so that a client site may start a replacement. Not abstract: the default returns `False`. |
+
+`poll()` returns `JobReturnCode.UNKNOWN` while the run has not ended. After that it returns one of:
+
+- `JobReturnCode.SUCCESS`;
+- `JobReturnCode.ABORTED`: the runtime reports that the run was stopped or removed;
+- `ProcessExitCode.EXCEPTION`, `UNSAFE_COMPONENT`, `CONFIG_ERROR` or `INFRASTRUCTURE_ERROR` (101 to 104): chosen by
+  the job process, or by the launcher for a runtime that it could not start or lost;
+- `JobReturnCode.EXECUTION_ERROR`: any other end.
+
+A handle that reads a raw exit status maps it with `normalize_exit_code()`, which keeps the codes in
+`PASS_THROUGH_CODES` (0, 1, 9 and 101 to 104) and turns any other status, such as a signal, into
+`EXECUTION_ERROR`. A run that `terminate()` killed may therefore end as `EXECUTION_ERROR` instead of `ABORTED`
+(a `ProcessHandle` whose process group was killed returns 1), so the caller keeps its own record of a stop. The job
+process reports the outcome of its run to its parent itself; the parent falls back on the code of the handle only
+when no report arrived. A value that is not an integer is read as an exit code that is not known (section 3.5).
 
 ### 2.2 JobLauncherSpec
 
@@ -58,7 +74,18 @@ Abstract base class for launching jobs (`class JobLauncherSpec(FLComponent, ABC)
 
 | Method | Signature | Semantics |
 |--------|-----------|-----------|
-| `launch_job(job_meta, fl_ctx)` | `(dict, FLContext) -> JobHandleSpec` | Start a job and return its handle. |
+| `launch_job(job_meta, fl_ctx)` | `(dict, FLContext) -> JobHandleSpec` | Start a job and return its handle. The call may block until the runtime is running. The handle that it returns is the one it gave to `publish_job_handle()`, if it published one, and may already be terminal. |
+
+A launcher that blocks gives the handle to `publish_job_handle(job_handle, fl_ctx)` once the runtime exists and
+before it blocks. The function calls the callback that the parent set as `FLContextKey.JOB_HANDLE_CALLBACK`; without
+a callback it does nothing. The server and a client site both set the callback for the duration of the
+`launch_job` call, so a run can be told to stop, and `terminate()` can be called on its handle, while the launcher
+is still waiting. One launch publishes one handle: the parent fails a launch that publishes a second handle or
+returns another handle than the published one, and calls `terminate()` on the handle that was published first.
+
+The returned handle may already be terminal, for example when the runtime failed to start or stayed pending for
+too long. The server reads `poll()` on the returned handle before it starts the client jobs (section 3.3); a client
+site finds such an end through `wait()` and `poll()` like any other (section 3.4).
 
 ### 2.3 Supporting Types
 
@@ -77,25 +104,32 @@ Abstract base class for launching jobs (`class JobLauncherSpec(FLComponent, ABC)
 | `CLIENT_NAME` | `"client_name"` | Client |
 | `ROOT_URL` | `"root_url"` | Server |
 | `PARENT_URL` | `"parent_url"` | Server, Client |
-| `PARENT_CONN_SEC` | `"parent_conn_sec"` | Client |
+| `PARENT_CONN_SEC` | `"parent_conn_sec"` | Server, Client |
 | `TARGET` | `"target"` | Client |
 | `SCHEME` | `"scheme"` | Client |
 | `STARTUP_CONFIG_FILE` | `"startup_config_file"` | Server, Client |
 | `OPTIONS` | `"options"` | Server, Client |
 
+`OPTIONS` holds the `--set` list of the job command. The parent adds the id of the launch to it
+(`resource_launch_generation` on the server, `cj_launch_id` on a client site), so a launcher must pass the list to the job
+process unchanged. A client job that is started without its launch id is not tracked by its client parent and ends
+its run at its first status notification.
+
 **JobReturnCode** — Standard exit semantics:
 
 | Code | Value | Meaning |
 |------|-------|---------|
-| `SUCCESS` | 0 | Job completed successfully. |
-| `EXECUTION_ERROR` | 1 | Job failed during execution. |
-| `ABORTED` | 9 | Job was terminated/aborted. |
-| `EXCEPTION` | 101 | Launcher or child process hit an execution exception before normal completion. |
-| `UNKNOWN` | 127 | Status cannot be determined (still running, or lost). |
+| `SUCCESS` | 0 | The job process exited with code 0. |
+| `EXECUTION_ERROR` | 1 | Any end that is none of the others, also an exit by a signal. |
+| `ABORTED` | 9 | The runtime reports that the run was stopped or removed. |
+| `EXCEPTION` | 101 | The job process, or the launcher on its behalf, hit an execution exception. |
+| `UNSAFE_COMPONENT` | 102 | A component of the job is not authorized on the site. |
+| `CONFIG_ERROR` | 103 | The job configuration cannot be used. |
+| `INFRASTRUCTURE_ERROR` | 104 | The infrastructure that ran the job process was lost. |
+| `UNKNOWN` | 127 | The run has not ended, or its end cannot be determined. |
 
-`JobReturnCode` inherits the shared `ProcessExitCode` values, so launchers can
-also return `EXCEPTION`, `CONFIG_ERROR`, or `UNSAFE_COMPONENT` when the failure
-is detected outside the child job process.
+`JobReturnCode` inherits the shared `ProcessExitCode` values 101 to 104, so launchers can
+also return them when the failure is detected outside the child job process.
 
 **`add_launcher(launcher, fl_ctx)`** — Appends a launcher to the `FLContextKey.JOB_LAUNCHER` list on `fl_ctx`. Called by launchers during the `BEFORE_JOB_LAUNCH` event to register for the current job.
 
@@ -180,64 +214,208 @@ Docker, K8s, and Slurm use flat
 requires BYOC authorization and overrides study/site image defaults. Routing, account, QOS, sandbox, setup, and raw
 Slurm flags remain site/study-owned.
 
-### 3.3 Server Side (`ServerEngine`)
+### 3.3 Server Side (`JobAdmission`, `JobRunner`)
 
-Location: `nvflare/private/fed/server/job_admission.py` (steps 1 to 4), called by
-`ServerEngine.start_app_on_server` in `nvflare/private/fed/server/server_engine.py` (steps 5 and 6)
+Location: `nvflare/private/fed/server/job_admission.py` (the launch), `nvflare/private/fed/server/job_runner.py`
+(the exit watcher and `terminate()`), `nvflare/private/fed/server/job_record.py` (the record of the job, which
+decides when each of them happens).
+
+The server admits one job at a time on the thread `job-admission`. The launch of the server job is one step of
+that admission, after the deploy and before the start of the client jobs:
 
 ```
-launch_server_job(job, fl_ctx)
+JobAdmission._launch_sj(job, sites, step, fl_ctx)             thread: job-admission
 │
-├─ 1. job_launcher = get_job_launcher(job.meta, fl_ctx)
-│     (fires BEFORE_JOB_LAUNCH; JOB_PROCESS_ARGS not yet set)
+├─ 1. fl_ctx.set_prop(FLContextKey.JOB_HANDLE_CALLBACK, publish)
+│     (removed again when step 2 returns or raises)
 │
-├─ 2. Build job_args dict with server-specific JobProcessArgs
+├─ 2. launch_server_job(job, fl_ctx)
+│     ├─ a. job_launcher = get_job_launcher(job_meta, fl_ctx)
+│     │     (fires BEFORE_JOB_LAUNCH; JOB_PROCESS_ARGS not yet set)
+│     ├─ b. Build job_args dict with server-specific JobProcessArgs
+│     ├─ c. fl_ctx.set_prop(FLContextKey.JOB_PROCESS_ARGS, job_args)
+│     └─ d. job_handle = job_launcher.launch_job(job_meta, fl_ctx)
+│           (a launcher that waits calls publish_job_handle() first:
+│            event SJHandlePublished, the record tracks the handle)
 │
-├─ 3. fl_ctx.set_prop(FLContextKey.JOB_PROCESS_ARGS, job_args)
+├─ 3. A published handle must be the returned one, else the launch fails
 │
-├─ 4. job_handle = job_launcher.launch_job(job.meta, fl_ctx)
+├─ 4. exit_code = job_handle.poll()        (no exit code: the process runs)
 │
-├─ 5. Store in run_processes[job_id]
-│
-└─ 6. Background thread → wait_for_complete → job_handle.wait()
+└─ 5. Event SJLaunched(handle, generation, exit_code, ...) → next admission step
+      └─ effect StartWatcher → thread sj-watch-<job id>:
+         job_handle.wait(), then job_handle.poll()
 ```
 
-### 3.4 Client Side (`ClientExecutor`)
+The server keeps no table of job handles and no thread per launch: the handle is a field of the job's record, and
+every call on it follows from an event that is applied to that record.
+
+| Call | Thread | When |
+|------|--------|------|
+| `launch_job()` | `job-admission` | Once per job. A launcher that blocks delays the admission of the next job, not the handling of stop requests. |
+| `poll()` | `job-admission` | Once, when `launch_job()` returned. |
+| `wait()`, then `poll()` | `sj-watch-<job id>` | Only after `launch_job()` returned or raised, and only for a handle whose run had not ended at step 4. If `wait()` or `poll()` raises, both are called again after a pause of 1 second that doubles up to 30 seconds. |
+| `terminate()` | `sj-terminate-<job id>` | See the list below. An exception is logged; nothing else follows from it. |
+
+`terminate()` is called:
+
+- at the kill deadline of a job that has an end cause and whose server job process has not exited:
+  `server_job_end_timeout` (default 300 seconds) after the server job process reported the end of its run, and
+  `server_job_stop_timeout` (default 30 seconds) after any other end cause, such as a stop request or a failed
+  start;
+- at once for a stop request (`abort_job`, a server shutdown) that reaches a job whose server job process has
+  reported the end of its run;
+- at once when `launch_job()` raised, or returned another handle, after it published a handle;
+- once, as cleanup, after the observed exit of a server job process that was stopped by request and was not
+  killed. A launcher can release there what the launch created. `terminate()` is therefore also called on a
+  handle whose process has already ended.
+
+A `terminate()` of the first three cases is not called before the end cause of the job is stored, or the write
+was given up after three attempts. A stop request first sends the server job process a stop message;
+`terminate()` follows only at the deadline. Thirty seconds after such a `terminate()` the server presumes the exit
+when the watcher has not seen it.
+
+What the launch step does with each outcome of `launch_job()`:
+
+| `launch_job()` | The job |
+|----------------|---------|
+| Returns a handle whose run has not ended | The client jobs are started, then the job is stored `RUNNING`. |
+| Returns a handle whose run has ended (`poll()` gives an exit code), for example a pod that stayed pending for too long | No client job is started and no watcher runs. Unless the server job process had reported a completed run, the job ends with the reported outcome or, without a report, with the status of that exit code (section 3.5), and is never `RUNNING`. |
+| Raises, or returns no handle, before a handle was published | The start failed (`FINISHED:FAILED_TO_RUN`). The run folder is removed: no server job process existed. |
+| Raises, or returns another handle, after a handle was published | The start failed. `terminate()` is called on the published handle at once, `wait()` and `poll()` are then called on it, and the run folder is archived with the job. |
+| Still waits when the job is stopped, and has published a handle | The stop is stored, the server job process is sent the stop message, and `terminate()` is called on the published handle when `server_job_stop_timeout` has passed. The watcher starts when `launch_job()` has returned. |
+| Still waits when the job is stopped, and has published no handle | The stop is stored. Nothing can be done to the runtime until `launch_job()` returns. Then the handle is tracked: the stop message is sent, and `terminate()` follows at the same deadline, also when it has already passed. |
+
+A job that already has an end cause when a step fails keeps that cause: the end cause of a job is set once.
+
+The server process does not terminate job handles when it shuts down. It stores the stop of every job it works on
+and sends each server job process the stop message; the calls above happen only while the server process still
+runs.
+
+### 3.4 Client Side (`JobExecutor`)
 
 Location: `nvflare/private/fed/client/client_executor.py`
 
+The handler of the start request registers the run and hands it to a monitor thread. The monitor makes the launcher
+call, for the first launch and for every replacement of a failed client job:
+
 ```
-start_app(job_id, job_meta, ...)
+JobExecutor.start_app(client, job_id, job_meta, ...)          thread: start request handler
 │
 ├─ 1. job_launcher = get_job_launcher(job_meta, fl_ctx)
+│     (fires BEFORE_JOB_LAUNCH)
 │
 ├─ 2. Build job_args dict with client-specific JobProcessArgs
 │
-├─ 3. fl_ctx.set_prop(FLContextKey.JOB_PROCESS_ARGS, job_args)
+├─ 3. Register the run, start the thread cj-monitor-<job id>
 │
-├─ 4. job_handle = job_launcher.launch_job(job_meta, fl_ctx)
+└─ 4. Wait up to 10 seconds for a published or returned handle, then reply
+
+JobExecutor._monitor(run)                                     thread: cj-monitor-<job id>
 │
-├─ 5. Fire EventType.AFTER_JOB_LAUNCH
+├─ 1. fl_ctx.set_prop(FLContextKey.JOB_PROCESS_ARGS, job_args)   (with a new cj_launch_id)
+│     fl_ctx.set_prop(FLContextKey.JOB_HANDLE_CALLBACK, attach)
 │
-└─ 6. Background thread → _wait_child_process_finish → job_handle.wait()
+├─ 2. job_handle = job_launcher.launch_job(job_meta, fl_ctx)
+│
+├─ 3. Fire EventType.AFTER_JOB_LAUNCH
+│
+├─ 4. Supervise: job_handle.wait() on the thread cj-wait-<job id>,
+│     job_handle.terminate() on the thread cj-terminate-<job id>,
+│     then job_handle.poll()
+│
+└─ 5. Replace the client job (back to step 1) or release the run
 ```
 
-### 3.5 Return Code Resolution
+| Call | Thread | When |
+|------|--------|------|
+| `launch_job()` | `cj-monitor-<job id>` | For the first launch and for every replacement; never on the thread that handles the start request. |
+| `wait()` | `cj-wait-<job id>` | One call per execution, started when a handle exists. If it raises, it is called again after the `poll_interval` of the handle (10 seconds for a handle without one). |
+| `terminate()` | `cj-terminate-<job id>` | At the kill time of a stop, and at once when the launch failed after a handle was published or the client job runs an incompatible version. While the runtime has not ended, it is called again after the same interval; a repeated stop request of the server calls it again at once. Never after `wait()` returned. |
+| `poll()` | `cj-monitor-<job id>` | After `wait()` returned and no `terminate()` is running. If it raises, it is called again after the same interval. |
+| `can_restart()` | `cj-monitor-<job id>` | Before a failed client job is replaced, when the other conditions of the restart rule hold. |
 
-`get_return_code()` in `fed_utils.py` uses a two-tier strategy:
+The start request is answered OK once a handle was published or returned, or after 10 seconds without one. An
+error that `launch_job()` raises before any handle was published fails the start request while the request still
+waits; later it is reported to the server as the outcome of the run (`launch_failed`). The kill time of a stop
+is 10 seconds after the stop for a client job that has checked in, at once for one that has not, and no earlier
+than `client_job_end_timeout` (default 300 seconds) after its own report for one that has reported the end of its
+run. A stop request is answered at once; the answer does not mean that the client job is gone.
 
-1. **File-based** — Check for `FLMetaKey.PROCESS_RC_FILE` in the job's run directory. The child writes its own return code here before exiting.
-2. **Handle-based** — Fall back to `job_handle.poll()`.
+`get_job_parent_environment(fl_ctx)` returns the environment that the client parent had when it handled the start
+request. A launcher that passes the parent environment to the job process copies it instead of `os.environ`: a
+replacement can be launched long after the start, when the parent environment holds the resource assignment of
+another job.
 
-The Slurm manager resolves and caches the scheduler-aware terminal result before waking waiters. After `wait()`,
-the generic function uses `_process_rc.txt` when the worker wrote it and otherwise polls that cached handle result.
+[Automatic client-job recovery](client_job_recovery.md) describes the run, the stop, the restart rule and what a
+client site keeps while a launcher cannot confirm that a runtime is gone.
 
-The client parent sends every terminal result, including success, to the root server on
-`CellChannelTopic.REPORT_JOB_OUTCOME`. The payload uses `JobOutcomeMsgKey` for the job ID, return code,
-and optional failure reason. `FederatedServer.process_job_outcome()` applies any actionable failure
-and resolves that client's pending outcome before the server finalizes the job. The topic retains
-the wire value `report_job_failure` for existing clients and servers. This request reports one
-client's terminal result, not whole-job completion.
+### 3.5 Exit Code and Outcome
+
+A job process reports the outcome of its run to its parent in a message, and the parent takes the exit code from
+`job_handle.poll()` after `job_handle.wait()` returned. These are the only two sources: no file in the run folder
+carries an exit code from a job process to its parent.
+
+Only an integer is an exit code. The server reads a `poll()` value that is not an integer (a `bool` counts as not
+an integer) as an exit code that is not known, and logs a warning for it; it reads `None`, and
+`JobReturnCode.UNKNOWN` after `wait()` returned, the same way without a warning. A client site puts only an integer into the `code` of its
+outcome message.
+
+**Server job.** The server job process sends its parent one acknowledged report of how its run ended. The end
+cause of a job is set once, by whichever comes first: a stop request or a failed start, the report of the server
+job process, or the exit of the process without a report. The exit code decides only in the last case:
+
+| Exit code without a report | Final status |
+|----------------------------|--------------|
+| Not known (`UNKNOWN` or no integer after `wait()` returned) | `FINISHED:ABNORMAL`, "server job process was lost" |
+| 0 | `FINISHED:ABNORMAL`, "server job exited without reporting its outcome" |
+| 104 (`INFRASTRUCTURE_ERROR`) | `FINISHED:ABNORMAL`, "server job infrastructure was lost" |
+| Any other code | `FINISHED:EXECUTION_EXCEPTION`, "server job exited with code N without reporting its outcome" |
+
+A non-zero exit code after a report of a completed run does not change the verdict; it is recorded with the job
+(`sj_exit` in the job meta).
+
+**Client job.** The client job process sends its client parent a terminal report (`outcome`, `reason`,
+`detail`). The client parent sends the outcome of the run to the root server on
+`CellChannelTopic.REPORT_JOB_OUTCOME`; the topic retains the wire value `report_job_failure`. Every released run
+sends one final message, success included; a failure that is final while the client job still exists is also
+sent before that, with `final: false`. The payload uses `JobOutcomeMsgKey`:
+
+| Key | Content |
+|-----|---------|
+| `job_id` | The job. |
+| `outcome` | `completed`, `aborted` or `execution_exception`. |
+| `reason` | A `ClientEndReason`, for example `run_ended`, `stop_requested`, `launch_failed`, `crashed`. |
+| `detail` | Text, at most 1024 characters. |
+| `final` | `false` when the client job still exists and another message follows. |
+| `code` | The exit code that the job handle returned. Informational: the server does not read it. `None` in a message that is sent before the process has ended, when no process was created, and when the handle returned no integer. |
+| `resource_report` | The resource report of the site; only in the final message. |
+
+The outcome is the report of the client job. Without a report it is the stop that the client parent recorded, and
+without either the class of the exit code: 104 and 9 are `infra_lost`, 102 is `unsafe_job`, 103 is
+`config_error`, any other code, also 0, is `crashed`. `FederatedServer.process_job_outcome()` hands the message to
+the record of the job by job and site name. This message reports the end of one client job, not whole-job
+completion: the server job decides, by the site policy of the job, whether the job goes on without that site.
+
+### 3.6 A Job Process and Its Parent
+
+A job process (`nvflare.private.fed.app.server.runner_process`,
+`nvflare.private.fed.app.client.worker_process`) watches the pid of the process that started it, once a second,
+from before its run starts until it has ended. When that process is gone, the job process stops its run. It
+watches nothing when that pid is 0: the parent is outside its pid namespace, as for the first process of a
+container. Such a job process learns that its parent is gone only from the answers to its own requests.
+
+No parent adopts a job process after a restart. Handles are held in memory, so a restarted parent calls no method
+on the handle of a job that the earlier process launched:
+
+- A restarted server publishes every job that is stored `DISPATCHED` or `RUNNING` with its stored end cause, or
+  as `FINISHED:ABANDONED`. A server job process that still runs and reaches the restarted server is answered that
+  it is not tracked, and stops its run.
+- A restarted client parent has no run. A client job that still runs and reaches it is answered `not_tracked` at
+  its next status notification, which it sends after every reconnection, and stops its run. Its end sequence is
+  cut after 10 seconds.
+- A job process that cannot reach its restarted parent, and cannot watch its pid, is not stopped by the parent.
+  It ends with its run, or when the runtime ends it (a container removed by hand, a Slurm wall-time limit).
 
 ---
 
@@ -259,15 +437,15 @@ Wraps a `ProcessAdapter` that manages a `subprocess.Popen` or a PID.
 
 | Method | Implementation |
 |--------|---------------|
-| `terminate()` | Delegates to `adapter.terminate()`. |
-| `poll()` | Maps exit code: 0 → `SUCCESS`, 1 → `EXECUTION_ERROR`, 9 → `ABORTED`, `None` → `UNKNOWN`. |
-| `wait()` | Delegates to `adapter.wait()`. |
+| `terminate()` | Kills the process group that the launcher created for the job process (`SIGKILL`); for a handle that owns no group, delegates to `adapter.terminate()`. |
+| `poll()` | `None` → `UNKNOWN` (the process runs). Otherwise `normalize_exit_code()`: 0, 1, 9 and 101 to 104 are returned as they are, any other status is `EXECUTION_ERROR`. A process that `terminate()` killed ends by a signal and therefore returns `EXECUTION_ERROR`, not `ABORTED`. |
+| `wait()` | Delegates to `adapter.wait()`. After a non-zero exit it also waits up to 10 seconds for the process group to end, kills what is left and waits up to 10 more seconds. |
 
 #### ProcessJobLauncher
 
 | Step | Action |
 |------|--------|
-| 1 | Copy `os.environ`. If `app_custom_folder` is non-empty, call `add_custom_dir_to_path()`. |
+| 1 | Copy `get_job_parent_environment(fl_ctx)`: on a client site the environment that the client parent had when it handled the start request, on the server `os.environ`. If `app_custom_folder` is non-empty, call `add_custom_dir_to_path()`. |
 | 2 | Merge `get_credential_env(JOB_PROCESS_ARGS)` into the child env — bootstrap credentials travel in the environment, never in argv (see `job_process_credential_transport_design.md`). |
 | 3 | Call `self.get_command(job_meta, fl_ctx)` (abstract). |
 | 4 | `shlex.split(command)`, spawn via `spawn_process(argv, new_env)`. |
@@ -312,8 +490,9 @@ JobLauncherSpec (FLComponent, ABC)
 |---------------|-----------------|-------|
 | `created`, `running`, `paused`, `restarting` | `UNKNOWN` | Still in progress |
 | `exited` (code 0) | `SUCCESS` | |
-| `exited` (code ≠ 0) | `EXECUTION_ERROR` | Reads `container.attrs["State"]["ExitCode"]` |
-| `dead` | `ABORTED` | Killed externally |
+| `exited` (code ≠ 0) | `normalize_exit_code(code)` | 1, 9 and 101 to 104 are returned as they are, any other status is `EXECUTION_ERROR`. The code is read from the container wait result, else from `container.attrs["State"]["ExitCode"]`. |
+| `dead`, or removed before its exit code could be read | `ABORTED` | Stopped or removed outside the launcher |
+| any, after `terminate()`, when the end had not been recorded yet | `ABORTED` | `terminate()` marks the handle before it stops the container |
 
 Mirrors the `K8sJobHandle` `terminal_state` pattern: once `terminal_state` is set it is never cleared; all subsequent `poll()`/`wait()` calls return immediately.
 
@@ -340,7 +519,8 @@ Launch sequence:
 | 4 | Resolve `num_of_gpus` from the flat `resource_spec[site]` GPU resource requirement. |
 | 5 | Merge `default_job_container_kwargs` with job-level `launcher_spec` keys (job wins). Set `device_requests` from `num_of_gpus` if not already in merged kwargs. |
 | 6 | `docker_client.containers.run(job_image, command=..., network=..., volumes=..., **merged_kwargs)`. |
-| 7 | `job_handle.enter_states([DockerStatus.RUNNING])`. Return handle. |
+| 7 | Create the `DockerJobHandle` and give it to `publish_job_handle(job_handle, fl_ctx)`, so that the parent can stop the container while the launcher waits for it. |
+| 8 | `job_handle.enter_states([DockerStatus.RUNNING])`. Return the handle, also when the container did not reach `running` (it is terminated after `timeout`): the caller detects that through `poll()`. |
 
 **Event registration** — unconditional:
 
@@ -566,7 +746,7 @@ The [Docker GPU policy table](docker_job_launcher_design.md#resource-management)
 ## 8. Sequence Diagram
 
 ```
-  Engine                  fed_utils              Launcher                Handle
+  Parent                  fed_utils              Launcher                Handle
     │                        │                      │                      │
     │  get_job_launcher()    │                      │                      │
     │───────────────────────>│                      │                      │
@@ -581,17 +761,23 @@ The [Docker GPU policy table](docker_job_launcher_design.md#resource-management)
     │─────────────────────────────────────────────->│                      │
     │                        │                      │  create exec unit    │
     │                        │                      │─────────────────────>│
-    │                        │                      │  return handle       │
-    │<─────────────────────────────────────────────────────────────────────│
-    │  store handle in run_processes                │                      │
-    │  [background thread] handle.wait()            │                      │
+    │  publish_job_handle(handle)  (a launcher that waits)                 │
+    │<──────────────────────────────────────────────│                      │
+    │  track the handle      │                      │  wait for the runtime│
+    │                        │                      │─────────────────────>│
+    │  return handle         │                      │                      │
+    │<──────────────────────────────────────────────│                      │
+    │  [helper thread] handle.wait()                │                      │
     │─────────────────────────────────────────────────────────────────────>│
     │                                               │        blocks/polls  │
-    │  (on abort) handle.terminate()                │                      │
+    │  (stop, at its kill deadline) handle.terminate()                     │
     │─────────────────────────────────────────────────────────────────────>│
-    │  get_return_code() → check RC file or handle.poll()                  │
+    │  (after wait() returned) handle.poll() → exit code                   │
     │<─────────────────────────────────────────────────────────────────────│
 ```
+
+"Parent" is the job admission of the server or the monitor thread of a run on a client site. Sections 3.3 and 3.4
+give the thread and the condition of each call.
 
 ---
 
@@ -677,5 +863,7 @@ scheduler-native strategy rather than a subclass of the Docker launcher.
 
 4. **Observability** — Add optional `get_info()` to `JobHandleSpec` so the engine can log launcher-specific details (pod name, namespace, PID, container ID, or Slurm job ID) for debugging.
 
-5. **Orphaned workload recovery** — Docker, Kubernetes, and Slurm do not terminate workloads that survive an SP/CP
-restart. A future common policy could add optional discovery and cleanup.
+5. **Orphaned workload recovery** — No launcher looks for workloads that survived a restart of their parent. A
+surviving job process ends its own run when it reaches the restarted parent and is told that it is not tracked
+(section 3.6); one that cannot reach the parent is not cleaned up. A future common policy could add optional
+discovery and cleanup.

@@ -167,8 +167,9 @@ The server derives the client name from the authenticated, registered client,
 not from the payload or an arbitrary message-origin header. It creates per-job
 state with the server and deployed client roster. Reports cannot create jobs,
 participants, filesystem paths, or role assignments. Statistics acceptance runs
-before the ordinary duplicate-outcome gate, allowing an outcome retry to obtain
-a statistics result without applying the job outcome twice.
+before the outcome message is applied to the record of the job, so a retried
+outcome message obtains a statistics result; the record ignores an outcome that
+it already has.
 
 Acceptance checks the input at the authenticated reporting boundary:
 
@@ -227,7 +228,7 @@ this indicates absent statistics rather than an outcome failure. An older archiv
 without the bundle is unavailable, not a zero measurement.
 
 Attempt markers and terminal handoffs use ordinary synchronous file I/O, like
-return-code files and workspace archival. There is no statistics deadline or
+workspace archival. There is no statistics deadline or
 shared I/O slot. Slow filesystem calls can delay launch, reporting or process
 exit; the client parent releases compute resources before reading the handoff.
 Missing or malformed handoffs remain measurement gaps.
@@ -269,14 +270,17 @@ OPEN: accept one record per trusted slot
   -> ARCHIVED: existing job archives saved
 ```
 
-After the server job exits on failure or abort, the server allows up to 20 seconds
-for outstanding client resource reports before archiving. Cancellation starts
-immediately. A shorter `client_outcome_wait_timeout` or an earlier outcome
-deadline caps the wait. On each completion check, the server proceeds once it
-has accepted reports from all expected clients except those marked disabled.
-At expiry it archives the available reports and records any gaps. Terminal status
-and scheduler-slot release follow archival. Successful jobs use the normal
-client-outcome wait.
+A job that failed or was aborted is closed without waiting for client resource
+reports: its client jobs are stopped at once and the server closes the job as
+soon as its server job process has exited. A job whose server job reported
+`COMPLETED`, and for which resource statistics are collected, waits for the
+final outcome message of each site whose client job
+can still send one, for at most `client_end_grace` seconds (default 60) after
+that report. The wait ends as soon as every such site has reported; a site that
+the job lost for another reason than the end of its client job, or that is
+suspected, is not waited for. At closure the server archives the reports that
+arrived and records a gap for every site without one. Terminal status and
+scheduler-slot release follow archival.
 
 At closure, each roster entry contains either an accepted value or a gap. An
 accepted entry contains `participant_name`, the original `reported_at`,
@@ -313,11 +317,11 @@ If publication fails, the incomplete statistics bundle is excluded or discarded
 and the normal job and archive failure policy continues. An optional statistics
 failure must not change the training result. A server crash before publication
 loses the in-memory accepted-report ledger; it is not recovered or replayed.
-An explicit job restore starts a fresh ledger. Continuing clients can still
-report their original execution window; restarted processes mark lost earlier
-observations partial. Participants without a new report remain missing.
-Status-only recovery without archive publication may leave no summary. This
-protocol does not implement automatic job recovery or durable report delivery.
+A restarted server does not continue a job of the earlier server: it publishes
+the job with its stored end cause or as `FINISHED:ABANDONED`. When it archives
+the run folder of such a job, it first removes the reserved statistics bundle
+path from it, so that archive has no summary. This protocol does not implement
+durable report delivery.
 Unpublished child files cannot replace a committed server summary.
 
 ## Authorized reads and derived totals

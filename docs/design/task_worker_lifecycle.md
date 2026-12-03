@@ -323,6 +323,19 @@ Pending CJ. CP keeps task cleanup after CJ exits. CJ end-run makes bounded clean
 calls and can exit while reconciliation continues. A ten-second independent CJ
 observer backs up normal job-handle polling.
 
+A launcher that gives a client job a task owner in the client parent creates the
+owner with `add_task_job()` (`nvflare/private/fed/client/task_runtime.py`), as
+`ClientK8sJobLauncher` and `ClientSlurmJobLauncher` do. The call registers the
+task service of the owner with the shutdown of the client parent. When the
+client parent shuts down or restarts (`SYSTEM_END`), it closes task admission
+and drains every registered task service: each owner is released, its unsettled
+attempts are canceled, and the client parent waits for the owners up to the
+largest `cleanup_timeout` that was registered for the service. This holds for
+Kubernetes and Slurm alike. Attempts that have not settled by then are named in
+the log and need operator reconciliation. Once the shutdown has begun,
+`add_task_job()` raises `RuntimeError`, so no owner is created that the drain
+could miss.
+
 Deleting a Pod does not prove execution stopped. Task deletes use UID preconditions;
 replacements are not adopted or deleted. A finalizer keeps the owned Pod observable
 until a scheduled Pod has terminal status, all admitted containers have terminated
@@ -518,6 +531,13 @@ Exceeding a deadline does not prove settlement. The supervisor has no reset or
 automatic physical retry after unconfirmed settlement. CP crash/restart, permanent
 node loss or missing finalizer evidence requires operator reconciliation after
 verifying runtime shutdown; clearing a stuck finalizer is not a substitute for proof.
+
+A worker whose execution is lost (a crash, a scheduler timeout) interrupts its
+task. The client job records the end cause `task_interrupted`, sends it to the
+client parent as its terminal report and ends with an error after its normal
+cleanup. The server assignment stays open. `task_interrupted` is one of the two
+reported reasons after which the client parent may start a replacement client
+job; the restart rule is in the recovery design.
 
 The [recovery design](client_job_recovery.md#allocation-wall-time-and-task-lifetime)
 describes confirmed worker-loss recovery and the remaining backend limits.

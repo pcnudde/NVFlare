@@ -162,8 +162,9 @@ result from the missing record.
 `RESV_DEL_HOLD`, or `SPECIAL_EXIT`. Other ordinary live states remain active. Submission disables requeue, and the
 batch script refuses a restarted allocation before starting the worker.
 
-Slurm `State` and `ExitCode` determine the scheduler fallback result. The generic NVFlare
-`_process_rc.txt` handling may refine the application result after `wait()`.
+Slurm `State` and `ExitCode` determine the code that `poll()` returns once `wait()` has returned. That code is a
+fallback: the job process reports the outcome of its run to its parent in a message, and the parent uses the code
+of the handle only when no report arrived.
 
 ## Cancellation, startup, and shutdown
 
@@ -174,17 +175,24 @@ normal completion.
 
 At startup, the manager validates the private runtime workspace and briefly retries the required accounting probe.
 
-During normal shutdown, the framework starts running-job termination before firing `SYSTEM_END`; captured handles
-are terminated through that framework abort path. The Slurm `SYSTEM_END` handler only closes launch admission after
-any in-progress submission boundary; it does not perform a second cancellation sweep.
+A parent that shuts down calls `terminate()` on no handle, so the shutdown itself cancels no allocation. Before a
+server fires `SYSTEM_END` it stores the stop of every job that it works on and sends each server job the stop
+message. It calls `terminate()` only while it still runs: `server_job_stop_timeout` after the stop of a job whose
+server job has not exited (at once when that server job had already reported the end of its run), or once as
+cleanup after an exit that it observed. The Slurm `SYSTEM_END` handler only
+closes launch admission after any in-progress submission boundary; it cancels nothing. An allocation that
+outlives its parent is bounded as described under "Accepted crash limitations".
 
 ## Accepted crash limitations
 
 - Running a second parent on an already-active workspace is unsupported. Both parents would share deterministic job
-  artifact paths and scheduler ownership markers. The launcher provides no refusal mechanism.
-- After a parent crash, surviving Slurm allocations and their job artifacts are not cleaned up by the launcher. This
-  matches the Docker and Kubernetes launchers; allocations remain bounded by their Slurm wall-time and normal
-  FL-layer rejection.
+  artifact paths and scheduler ownership markers. The launcher provides no refusal mechanism. A server process
+  holds a file lock on its workspace (`server.lock`): where the file system supports that lock, a second server
+  process on the workspace does not start. A client parent has no such check.
+- After a parent crash or shutdown, surviving Slurm allocations and their job artifacts are not cleaned up by the
+  launcher. This matches the Docker and Kubernetes launchers; allocations remain bounded by their Slurm wall-time
+  and normal FL-layer rejection: a job process that reaches the restarted parent is answered that it is not
+  tracked and stops its run.
 - An `sbatch` timeout fails the FL dispatch even if Slurm accepted the job, matching a timed-out Docker or Kubernetes
   create. Removing `secret.env` prevents a pending allocation from starting unless a later launch of the same
   job ID recreates that deterministic path first. Sites can increase `submit_timeout` to reduce this risk.
@@ -283,8 +291,8 @@ inside the container; the secret file is already deleted before any task starts,
 The fan-out uses `--kill-on-bad-exit=1 --wait=0`: any task that exits non-zero terminates the whole step,
 including rank 0, so a failed worker node ends the allocation deterministically instead of idling until wall
 time; `--wait=0` waits indefinitely after clean task exits, so a worker that finishes training never kills a
-still-running CJ. When rank 0 is killed before writing `_process_rc.txt`, the existing scheduler fallback
-attributes the failure from allocation `State` and `ExitCode`. Cancellation, monitoring, and pending-timeout
+still-running client job. When rank 0 is killed before it reported the end of its run to the client parent, the
+scheduler fallback attributes the failure from allocation `State` and `ExitCode`. Cancellation, monitoring, and pending-timeout
 handling are unchanged because the node group is one allocation with one scheduler identity. Between training
 rounds the non-zero ranks hold their nodes idle, which is inherent to a static allocation.
 

@@ -25,7 +25,7 @@ including aliases to files inside the workspace, and special files.
 
 | Step | Behavior |
 | --- | --- |
-| Job end | `JobRunner._save_workspace` archives the run, result, log and audit folders into the `workspace` job-store component. Each folder's files are stored relative to that folder, so all of them sit at the archive root. By default the four folders are the same run folder. |
+| Job end | `archive_workspace` (`nvflare/private/fed/server/job_archive.py`) archives the run, result, log and audit folders into the `workspace` job-store component. Each folder's files are stored relative to that folder, so all of them sit at the archive root. By default the four folders are the same run folder. |
 | Admin command | `download_job <job_id>` copies the `data`, `meta` and `workspace` components into a transfer folder. The admin client downloads them and unzips them into `<job_id>/job/`, `<job_id>/meta.json` and `<job_id>/workspace/`. |
 | FLARE API, Recipe API and CLI | The FLARE API's `Session.download_job_result(job_id, destination=None)` sends `download_job`. The Recipe API's `Run.get_result()` and the `nvflare job download` command call it. |
 
@@ -198,10 +198,19 @@ The option travels as a command property, not as a command argument:
 
 ### Storing the outputs at job end
 
-When a job ends, `JobRunner._save_workspace` archives the run folder (with any
-separate result, log and audit roots) into the `workspace` job-store component
-and then deletes the folder. It now stores the job's outputs as their own
-`outputs` component and the rest as `workspace`:
+When a job ends, `archive_workspace` in
+`nvflare/private/fed/server/job_archive.py` archives the run folder (with any
+separate result, log and audit roots) into the `workspace` job-store component,
+and `remove_archive_sources` then deletes the folders. The server closes one job
+at a time on the thread `job-close` (`JobRunner._close_one`): the archive is
+stored, and recorded in the job's meta (`archive`), before the final status of
+the job is stored. A close step that fails is repeated; when the archive keeps
+failing for 60 seconds, the job is published without it and its run folder is
+kept. A job that ended before a server job handle existed has no workspace
+archive: its run folder is removed when the start is unwound.
+
+`archive_workspace` stores the job's outputs as their own `outputs` component
+and the rest as `workspace`:
 
 1. **Link the outputs.** Beside each workspace folder, build a folder of hard
    links naming the output files at their relative paths. A hard link is
@@ -499,8 +508,8 @@ and the job's config, custom code and logs are absent.
 | Part | Location |
 | --- | --- |
 | Meta record and command property | `nvflare/apis/job_def.py` (`JobMetaKey.JOB_OUTPUTS_STORED`, `OUTPUTS_ONLY_PROP`) |
-| Selecting the outputs | `is_produced` and `link_job_outputs` in `nvflare/private/fed/server/job_outputs.py`; `JobRunner._deployed_files` reads the deployed server app from the stored job |
-| Outputs storage | `JobRunner._save_job_outputs`, `SplitWorkspace` in `nvflare/private/fed/server/job_outputs.py`, `JobDefManagerSpec.save_job_outputs`, storage component `outputs` |
+| Selecting the outputs | `is_produced` and `link_job_outputs` in `nvflare/private/fed/server/job_outputs.py`; `_deployed_files` in `nvflare/private/fed/server/job_archive.py` reads the deployed server app from the stored job |
+| Outputs storage | `_save_job_outputs` in `nvflare/private/fed/server/job_archive.py`, `SplitWorkspace` in `nvflare/private/fed/server/job_outputs.py`, `JobDefManagerSpec.save_job_outputs`, storage component `outputs` |
 | Full download | `JobCommandModule._get_default_job_components` (adds `outputs.zip`), reply key `unzip_into`, `FileTransferModule.pull_folder` |
 | Outputs-only download | `JobCommandModule.download_job` |
 | Admin client and APIs | Admin client: `FileTransferModule.pull_folder`. FLARE API: `Session.download_job_result`. Recipe API: `ExecEnv.get_job_result`, `Run.get_result`. CLI: `nvflare job download --outputs-only` |
