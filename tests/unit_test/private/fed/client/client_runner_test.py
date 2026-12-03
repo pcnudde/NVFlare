@@ -206,7 +206,7 @@ def test_loop_exception_reports_runner_failed():
 
 def test_system_exit_in_task_loop_is_reported_and_returns():
     runner = _started_runner()
-    runner.engine.new_context.side_effect = _context_of_task_from_server
+    runner.engine.new_context.side_effect = _context_of_job_task
     runner.engine.get_task_assignment.return_value = _task()
     executor = MagicMock()
     executor.execute.side_effect = SystemExit(1)
@@ -1128,9 +1128,11 @@ class _RejectsJobAsUnsafe(Filter):
         raise UnsafeJobError("site policy rejects this job")
 
 
-@pytest.mark.parametrize("rejected_by", ["data_filter", "executor", "result_filter"])
-def test_unsafe_job_from_data_filter_is_submitted(rejected_by):
-    runner = _runner()
+_REJECTING_STAGES = ["data_filter", "executor", "result_filter"]
+
+
+def _reject_job_as_unsafe(runner, rejected_by):
+    """Makes the site of ``runner`` reject the job at the given stage of a "train" task; returns the executor."""
     executor = MagicMock()
     executor.execute.return_value = make_reply(ReturnCode.OK)
     if rejected_by == "data_filter":
@@ -1140,10 +1142,132 @@ def test_unsafe_job_from_data_filter_is_submitted(rejected_by):
     else:
         runner.task_result_filters = {f"train{FilterKey.DELIMITER}{FilterKey.OUT}": [_RejectsJobAsUnsafe()]}
     runner.task_router.add_executor(["train"], executor)
+    return executor
+
+
+def _context_of_job_task():
+    """The context of a task whose sender runs the same job: the server job, a parent or a peer client job."""
     peer_ctx = FLContext()
     peer_ctx.set_prop(ReservedKey.RUN_NUM, "job-1", private=False, sticky=False)
     fl_ctx = FLContext()
     fl_ctx.set_peer_context(peer_ctx)
+    return fl_ctx
+
+
+def _peer_task_request():
+    """A task that another client job of the same job sends directly, the way a client-side controller does."""
+    request = Shareable()
+    request.set_header(ReservedHeaderKey.TASK_NAME, "train")
+    request.set_header(ReservedHeaderKey.TASK_ID, "peer-task")
+    return request
+
+
+def _run_until_the_server_ends_it(runner, *fetched):
+    """Runs the task loop: it fetches ``fetched``, one by fetch, and then the END_RUN of the server job.
+
+    A function in ``fetched`` is a fetch that gets no task; it is called during that fetch.
+    Returns the end cause that the run reported when it ended.
+    """
+    fetches = iter(fetched)
+
+    def fetch(*_args):
+        fetched_now = next(fetches, _task(SpecialTaskName.END_RUN))
+        return fetched_now() if callable(fetched_now) else fetched_now
+
+    runner.engine.get_task_assignment.side_effect = fetch
+    runner.run_abort_signal = _ScriptedStop()
+    causes_at_end = []
+    with patch("nvflare.private.fed.client.client_runner.delete_msg_root"):
+        _run(runner, on_end=lambda: causes_at_end.append(_cause(runner)))
+    assert len(causes_at_end) == 1
+    return causes_at_end[0]
+
+
+@pytest.mark.parametrize("rejected_by", _REJECTING_STAGES)
+def test_unsafe_rejection_of_peer_task_ends_the_run(rejected_by):
+    runner = _started_runner()
+    executor = _reject_job_as_unsafe(runner, rejected_by)
+    replies = []
+
+    def peer_task_arrives_while_the_server_has_no_task():
+        fl_ctx = _context_of_job_task()
+        replies.append(runner._handle_do_task(ReservedTopic.DO_TASK, _peer_task_request(), fl_ctx))
+
+    cause_at_end = _run_until_the_server_ends_it(runner, peer_task_arrives_while_the_server_has_no_task)
+
+    assert [reply.get_return_code() for reply in replies] == [ReturnCode.UNSAFE_JOB]
+    assert replies[0].get_header(ReservedHeaderKey.TASK_ID) == "peer-task"
+    assert executor.execute.call_count == (0 if rejected_by == "data_filter" else 1)
+    # The answer went to the peer: the server job cannot end the run for it, so the site ends its own run.
+    assert runner.engine.get_task_assignment.call_count == 1
+    runner.engine.send_task_result.assert_not_called()
+    assert cause_at_end == (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.UNSAFE_JOB)
+    assert "rejects this job" in runner.end_cause.detail
+    assert runner._run_abort_requested is True
+
+
+def test_peer_task_refused_for_a_job_already_rejected_ends_the_run():
+    runner = _runner()
+    executor = MagicMock()
+    runner.task_router.add_executor(["train"], executor)
+    fl_ctx = _context_of_job_task()
+    fl_ctx.set_job_is_unsafe()
+
+    with patch("nvflare.private.fed.client.client_runner.add_job_audit_event", return_value="audit-id"):
+        reply = runner._handle_do_task(ReservedTopic.DO_TASK, _peer_task_request(), fl_ctx)
+
+    assert reply.get_return_code() == ReturnCode.UNSAFE_JOB
+    executor.execute.assert_not_called()
+    assert runner.run_abort_signal.triggered
+    assert _cause(runner) == (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.UNSAFE_JOB)
+
+
+def test_peer_task_of_a_job_that_the_site_accepts_does_not_end_the_run():
+    runner = _runner()
+    executor = MagicMock()
+    executor.execute.return_value = make_reply(ReturnCode.OK)
+    runner.task_router.add_executor(["train"], executor)
+
+    with patch("nvflare.private.fed.client.client_runner.add_job_audit_event", return_value="audit-id"):
+        reply = runner._handle_do_task(ReservedTopic.DO_TASK, _peer_task_request(), _context_of_job_task())
+
+    assert reply.get_return_code() == ReturnCode.OK
+    assert not runner.run_abort_signal.triggered
+    assert not runner.end_cause.is_set()
+
+
+@pytest.mark.parametrize("rejected_by", _REJECTING_STAGES)
+def test_unsafe_rejection_of_task_from_parent_client_job_ends_the_run(rejected_by):
+    runner = _started_runner()
+    runner.parent_target = "site-1"
+    executor = _reject_job_as_unsafe(runner, rejected_by)
+    runner.engine.new_context.side_effect = _context_of_job_task
+    runner.engine.send_aux_request.return_value = {"site-1": make_reply(ReturnCode.OK)}
+    submitted = []
+
+    def submit(result, _fl_ctx, **_kwargs):
+        submitted.append((result.get_return_code(), result.get_header(ReservedHeaderKey.TASK_ID)))
+        return True
+
+    runner.engine.send_task_result.side_effect = submit
+
+    cause_at_end = _run_until_the_server_ends_it(runner, _task())
+
+    # The parent client job gets the answer first: a run that is stopped before that drops the result.
+    assert submitted == [(ReturnCode.UNSAFE_JOB, "task-1")]
+    assert executor.execute.call_count == (0 if rejected_by == "data_filter" else 1)
+    # The parent client job does not end the job for it, so the site ends its own run.
+    assert runner.engine.get_task_assignment.call_count == 1
+    assert cause_at_end == (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.UNSAFE_JOB)
+    assert "rejects this job" in runner.end_cause.detail
+    assert runner._run_abort_requested is True
+
+
+@pytest.mark.parametrize("rejected_by", _REJECTING_STAGES)
+def test_unsafe_job_from_data_filter_is_submitted(rejected_by):
+    runner = _runner()
+    executor = _reject_job_as_unsafe(runner, rejected_by)
+    fl_ctx = _context_of_job_task()
     runner.engine.get_task_assignment.return_value = _task()
     runner.engine.send_aux_request.return_value = {"server": make_reply(ReturnCode.OK)}
     submitted = []
@@ -1192,14 +1316,6 @@ def _issued_task(task_id):
     return _task(task_id=task_id, data=data)
 
 
-def _context_of_task_from_server():
-    peer_ctx = FLContext()
-    peer_ctx.set_prop(ReservedKey.RUN_NUM, "job-1", private=False, sticky=False)
-    fl_ctx = FLContext()
-    fl_ctx.set_peer_context(peer_ctx)
-    return fl_ctx
-
-
 class _SerializingParent:
     """Receives task results over a transport that serializes them first, as the cell does."""
 
@@ -1225,7 +1341,7 @@ def test_unpublishable_result_becomes_execution_exception_result():
     runner = _runner_executing(Shareable({"weights": threading.Lock()}), make_reply(ReturnCode.OK))
     runner.run_abort_signal = _ScriptedStop()
     runner._send_job_heartbeat = MagicMock()
-    runner.engine.new_context.side_effect = _context_of_task_from_server
+    runner.engine.new_context.side_effect = _context_of_job_task
     unpublishable_task = _issued_task("task-1")
     runner.engine.get_task_assignment.side_effect = [
         unpublishable_task,
@@ -1281,7 +1397,7 @@ def test_unpublishable_failure_result_is_raised_to_the_task_loop():
         patch("nvflare.private.fed.client.client_runner.delete_msg_root"),
         pytest.raises(OSError, match="connection to the parent is closed"),
     ):
-        runner.fetch_and_run_one_task(_context_of_task_from_server())
+        runner.fetch_and_run_one_task(_context_of_job_task())
 
     attempted = [call.args[0].get_return_code() for call in runner.engine.send_task_result.call_args_list]
     assert attempted == [ReturnCode.OK, ReturnCode.EXECUTION_EXCEPTION]

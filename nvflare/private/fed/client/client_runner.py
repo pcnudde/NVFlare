@@ -207,8 +207,9 @@ class ClientRunner(TBI):
         self.engine = engine
         self.run_abort_signal = Signal()
         self.end_cause = end_cause if end_cause is not None else ProcessEndCause()
-        # Whether an abort or a fatal error is among the things that ended the run. The signal and the end cause
-        # cannot tell: they keep only what ended the run first, which may be a normal END_RUN.
+        # Whether an abort, a fatal error or this site's rejection of the job is among the things that ended the
+        # run. The signal and the end cause cannot tell: they keep only what ended the run first, which may be a
+        # normal END_RUN.
         self._run_abort_requested = False
         self._end_run_state = threading.local()
         self.task_lock = threading.Lock()
@@ -723,12 +724,26 @@ class ClientRunner(TBI):
         return first
 
     def _record_unsafe_job(self, rejected_by: str, error: UnsafeJobError) -> None:
-        """Records that this site rejects the job. The run goes on: the server ends the run of such a job."""
+        """Records that this site rejects the job. The run goes on, so that the task is answered first."""
         self.end_cause.set(
             EndOutcome.EXECUTION_EXCEPTION,
             ClientEndReason.UNSAFE_JOB,
             f"{rejected_by}: {secure_format_exception(error)}",
         )
+
+    def _end_run_of_rejected_job(self, fl_ctx: FLContext) -> None:
+        """Ends the run if this site rejected the job; for a task that the server job did not issue.
+
+        The server job ends the run of a job that a site rejected when it gets the UNSAFE_JOB result of a task
+        it issued. The answer to any other task goes to a peer or parent client job, so this run ends with the
+        cause unsafe_job, which reaches the server job through the end report of the client job process. A
+        simulator run sends no such report. Call it once the task is answered.
+        """
+        if fl_ctx.is_job_unsafe():
+            self._run_abort_requested = True
+            self._end(
+                EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.UNSAFE_JOB, "this site rejected the job as unsafe"
+            )
 
     def _try_run(self):
         heartbeat_thread = threading.Thread(target=self._send_job_heartbeat, args=[], daemon=True)
@@ -798,6 +813,8 @@ class ClientRunner(TBI):
         self.log_debug(fl_ctx, "firing event EventType.AFTER_SEND_TASK_RESULT")
         self.fire_event(EventType.AFTER_SEND_TASK_RESULT, fl_ctx)
 
+        if self.parent_target != FQCN.ROOT_SERVER:
+            self._end_run_of_rejected_job(fl_ctx)
         return task_fetch_interval, True
 
     def _task_fetch_interval(self, task_data) -> float:
@@ -1376,6 +1393,8 @@ class ClientRunner(TBI):
         task = TaskAssignment(name=task_name, task_id=task_id, data=request)
         token = _auxiliary_task.set(True)
         try:
-            return self._process_task(task, fl_ctx)
+            reply = self._process_task(task, fl_ctx)
         finally:
             _auxiliary_task.reset(token)
+        self._end_run_of_rejected_job(fl_ctx)
+        return reply
