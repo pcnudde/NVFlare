@@ -260,7 +260,8 @@ class Close:
     stats_done: bool = False
     archive: ArchiveState = ArchiveState.NONE
     skip_cleanup: bool = False  # removing the archived sources kept failing
-    error: str = ""  # the last failure of the step that was given up: the archive, or the removal of its sources
+    given_up: str = ""  # the CloseStage that kept failing for the retry budget and is no longer repeated
+    error: str = ""  # the last failure of that stage
     failures: int = 0
     first_failure_at: Optional[float] = None
     retry_at: Optional[float] = None  # earliest clock reading of the next attempt after a failed one
@@ -427,7 +428,8 @@ class RecordView:
     archive: ArchiveState
     stats_done: bool
     skip_cleanup: bool
-    close_error: str  # the last failure of the close step that was given up; empty when none was
+    close_given_up: str  # the CloseStage that kept failing and is no longer repeated; empty when none is
+    close_error: str  # the last failure of that stage
     published: bool
     participants: frozenset  # names of the sites that take part in the job
     accepts_site_events: bool
@@ -459,6 +461,7 @@ def _view(s: JobRecord) -> RecordView:
         archive=close.archive if close else ArchiveState.NONE,
         stats_done=close.stats_done if close else False,
         skip_cleanup=close.skip_cleanup if close else False,
+        close_given_up=close.given_up if close else "",
         close_error=close.error if close else "",
         published=s.published,
         participants=frozenset(site.name for site in s.sites.values() if site.client is not None),
@@ -1456,6 +1459,7 @@ class JobRegistry:
             close.archive = ArchiveState.FAILED
         else:
             return
+        close.given_up = event.stage
         close.error = event.error[: ProcessEndCause.MAX_DETAIL]
 
     def _published(self, s: JobRecord, event: Published, now: float, effects: list) -> None:

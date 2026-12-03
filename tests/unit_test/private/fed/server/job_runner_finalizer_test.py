@@ -52,6 +52,7 @@ from nvflare.private.fed.server.job_record import (
     ArchiveState,
     CauseSource,
     CloseFailed,
+    CloseProgress,
     EndCause,
     JobRecord,
     LifecycleConfig,
@@ -1161,6 +1162,59 @@ def test_archive_failure_budget_then_publish_without_archive(rig, monkeypatch, c
     # The close says once, when it publishes, that it stopped repeating the step and what that leaves behind.
     errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
     assert [text for text in errors if "kept failing" in text] == [gave_up]
+
+
+@pytest.mark.parametrize(
+    "stage, launched, step",
+    [
+        ("prepare", True, "preparing the close"),
+        ("prepare", False, "preparing the close"),
+        ("stats", True, "finalizing the resource statistics"),
+    ],
+)
+def test_give_up_line_names_the_step_that_kept_failing(rig, monkeypatch, caplog, stage, launched, step):
+    job_id = rig.submit()
+    if not launched:
+        rig.launch_error = RuntimeError("missing image")
+    rig.admit()
+    if launched:
+        rig.sj_exit(job_id, 1)
+    new_context, apply = rig.engine.new_context, rig.registry.apply
+
+    def no_context_while_the_close_is_repeated():
+        view = rig.view(job_id)
+        if view is not None and view.archive is ArchiveState.NONE:
+            raise RuntimeError("bug")
+        return new_context()
+
+    def no_record_of_the_finalized_statistics(jid, event):
+        if isinstance(event, CloseProgress) and event.stats_done:
+            raise RuntimeError("bug")
+        return apply(jid, event)
+
+    if stage == "prepare":
+        monkeypatch.setattr(rig.engine, "new_context", no_context_while_the_close_is_repeated)
+    else:
+        monkeypatch.setattr(rig.registry, "apply", no_record_of_the_finalized_statistics)
+    failures = 0
+
+    while rig.view(job_id) is not None:
+        assert rig.run_close() == 1
+        failures += 1
+        assert failures < 20
+        rig.clock.advance(CLOSE_RETRY_CAP)
+
+    assert rig.status(job_id) == (EXECUTION_EXCEPTION if launched else FAILED_TO_RUN)
+    assert rig.meta(job_id)[ARCHIVE] == {"state": "failed", "detail": "RuntimeError: bug"}
+    assert f"job {job_id}: closing the job failed at stage '{stage}': RuntimeError: bug" in caplog.text
+    # A job that ended before its server job process was launched has no run folder that could be kept.
+    assert os.path.isdir(rig.run_dir(job_id)) == launched
+    kept = f", its run folder is kept: {rig.run_dir(job_id)}" if launched else ""
+    errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    assert [text for text in errors if "kept failing" in text] == [
+        f"job {job_id}: {step} kept failing for {ARCHIVE_RETRY_BUDGET:g} seconds; "
+        f"the job is published without archive{kept}"
+    ]
 
 
 def test_unsupported_platform_is_skipped_without_retry(rig, monkeypatch, caplog):

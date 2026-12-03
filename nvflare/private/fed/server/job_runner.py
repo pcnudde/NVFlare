@@ -909,19 +909,26 @@ class JobRunner(FLComponent):
         self.wake_admission()
 
     def _log_given_up_step(self, view: RecordView) -> None:
+        stage = view.close_given_up
+        if not stage:
+            return
         job_id, workspace = view.job_id, self.engine.get_workspace()
         kept_failing = f"kept failing for {ARCHIVE_RETRY_BUDGET:g} seconds"
-        if view.archive is ArchiveState.FAILED:
-            self.logger.error(
-                f"job {job_id}: archiving the workspace {kept_failing}; "
-                f"the job is published without archive, its run folder is kept: {workspace.get_run_dir(job_id)}"
-            )
-        elif view.skip_cleanup:
+        if stage == CloseStage.CLEANUP:
             left = [path for path in dict.fromkeys(workspace.get_job_archive_dirs(job_id)) if os.path.exists(path)]
             self.logger.error(
                 f"job {job_id}: removing the archived workspace {kept_failing}; "
                 f"the job is published with the stored archive, left on disk: {', '.join(left)}"
             )
+            return
+        step = {
+            CloseStage.PREPARE: "preparing the close",
+            CloseStage.STATS: "finalizing the resource statistics",
+            CloseStage.ARCHIVE: "archiving the workspace",
+        }[stage]
+        run_dir = workspace.get_run_dir(job_id)
+        kept = f", its run folder is kept: {run_dir}" if os.path.isdir(run_dir) else ""
+        self.logger.error(f"job {job_id}: {step} {kept_failing}; the job is published without archive{kept}")
 
     def _retire_traffic(self, view: RecordView) -> None:
         retire_job_traffic(self.engine.get_cell(), view.job_id, view.job_clients)

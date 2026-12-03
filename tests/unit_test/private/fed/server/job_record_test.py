@@ -1882,7 +1882,8 @@ def test_failing_close_step_is_given_up_after_the_retry_budget(stage, archive, e
     h.clock.advance(ARCHIVE_RETRY_BUDGET - 1.0)
     h.apply(CloseFailed(stage, "boom"))
     assert (h.record.close.archive, h.record.close.skip_cleanup) == (archive, False)
-    assert h.registry.view(JOB_ID).close_error == ""
+    view = h.registry.view(JOB_ID)
+    assert (view.close_given_up, view.close_error) == ("", "")
     h.clock.advance(1.0)
     last_failure = "store is down " * ProcessEndCause.MAX_DETAIL
     h.apply(CloseFailed(stage, last_failure))
@@ -1891,12 +1892,13 @@ def test_failing_close_step_is_given_up_after_the_retry_budget(stage, archive, e
     assert (view.archive, view.skip_cleanup) == (expected_archive, skip_cleanup)
     assert h.record.close.failures == 3
     assert h.record.close.first_failure_at == h.now - ARCHIVE_RETRY_BUDGET
-    # The step that is given up leaves its last failure, cut to what a job meta may hold.
+    # The step that is given up leaves its stage and its last failure, cut to what a job meta may hold.
     given_up = skip_cleanup or expected_archive is ArchiveState.FAILED
-    kept = last_failure[: ProcessEndCause.MAX_DETAIL] if given_up else ""
-    assert view.close_error == kept
+    kept = (stage, last_failure[: ProcessEndCause.MAX_DETAIL]) if given_up else ("", "")
+    assert (view.close_given_up, view.close_error) == kept
     h.apply(CloseFailed(CloseStage.PUBLISH, "status not written"))
-    assert h.registry.view(JOB_ID).close_error == kept
+    view = h.registry.view(JOB_ID)
+    assert (view.close_given_up, view.close_error) == kept
 
 
 class _ScriptedCondition:
