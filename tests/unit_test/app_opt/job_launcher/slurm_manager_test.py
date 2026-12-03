@@ -22,8 +22,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from nvflare.apis.event_type import EventType
-from nvflare.apis.fl_constant import FLMetaKey
+from nvflare.apis.fl_constant import AdminCommandNames, FLMetaKey
 from nvflare.apis.fl_exception import UnsafeComponentError
+from nvflare.apis.job_def import JobMetaKey, RunStatus
 from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.app_opt.job_launcher.slurm import manager as manager_module
 from nvflare.app_opt.job_launcher.slurm.config import (
@@ -40,10 +41,14 @@ from nvflare.app_opt.job_launcher.slurm.config import (
     SlurmRecord,
     SubmissionResult,
 )
+from nvflare.app_opt.job_launcher.slurm.launcher import ServerSlurmJobLauncher
 from nvflare.app_opt.job_launcher.slurm.manager import SlurmJobManager, _ensure_dir, _job_key, _job_name
 from nvflare.app_opt.job_launcher.slurm.scheduler_client import _SlurmCliAdapter
 from nvflare.fuel.common.exit_codes import ProcessExitCode
+from nvflare.private.fed.server import job_admission
 from nvflare.private.fed.server.fed_server import FederatedServer
+from nvflare.private.fed.server.job_record import LifecycleConfig, StopKind
+from tests.job_lifecycle_test_utils import RIG_WATCHDOG, RunnerRig
 from tests.timing_utils import isolate_time
 
 
@@ -720,7 +725,11 @@ def test_requeued_job_is_refused_by_batch_guard(tmp_path):
     assert handle.poll() == ProcessExitCode.EXCEPTION
 
 
-def test_framework_termination_path_handles_job_without_slurm_system_end_sweep(tmp_path):
+def _cancels(adapter):
+    return [call for call in adapter.calls if call[0] == "cancel"]
+
+
+def test_system_end_refuses_new_launches_and_cancels_no_tracked_job(tmp_path):
     adapter = Adapter()
     adapter.live = _query(LookupStatus.FOUND, _record())
     manager = _manager(tmp_path, adapter)
@@ -729,24 +738,88 @@ def test_framework_termination_path_handles_job_without_slurm_system_end_sweep(t
     server.engine = MagicMock()
     order = []
 
-    def stop_every_job(source, reason, fl_ctx):
-        handle.terminate()
-        order.append("terminate")
-
     def fire_event(event_type, _fl_ctx):
         order.append(event_type)
         manager.shutdown()
 
-    server.engine.job_runner.stop_all.side_effect = stop_every_job
+    server.engine.job_runner.stop_all.side_effect = lambda source, reason, fl_ctx: order.append("stop_all")
     server.engine.fire_event.side_effect = fire_event
     with patch("nvflare.private.fed.server.fed_server.BaseServer.fl_shutdown"):
         server.fl_shutdown()
 
-    assert order == ["terminate", EventType.SYSTEM_END]
+    assert order == ["stop_all", EventType.SYSTEM_END]
+    assert _cancels(adapter) == []
+    assert not handle.cancel_requested
     assert manager._handles[handle.nvflare_job_id] is handle
-    assert len([call for call in adapter.calls if call[0] == "cancel"]) == 1
     with pytest.raises(SlurmLauncherError, match="shutting down"):
         manager.launch(_plan(tmp_path))
+    # The job is still ended through its handle, as the server does at the stop deadline of the job.
+    handle.terminate()
+    assert len(_cancels(adapter)) == 1
+
+
+def _server_launcher(manager):
+    launcher = ServerSlurmJobLauncher(
+        workspace_path=manager.config.workspace_path,
+        sandbox=manager.config.sandbox,
+        python_path=manager.config.python_path,
+        executables=dict(manager.config.executables),
+    )
+    launcher.manager = manager
+    return launcher
+
+
+@RIG_WATCHDOG
+def test_server_stop_inside_the_stop_timeout_does_not_cancel_an_aborted_server_job(tmp_path, monkeypatch):
+    slurm_workspace = tmp_path / "slurm"
+    slurm_workspace.mkdir()
+    adapter = Adapter()
+    adapter.live = _query(LookupStatus.FOUND, _record())
+    manager = _manager(slurm_workspace, adapter)
+    stop_timeout = LifecycleConfig().sj_stop_timeout
+    rig = RunnerRig(tmp_path, monkeypatch)
+    try:
+
+        def launch(job, fl_ctx):
+            handle = manager.launch(replace(_plan(slurm_workspace), job_id=job.job_id, site_name="server"))
+            rig.server_jobs[job.job_id] = handle
+            return handle, "launch-1"
+
+        monkeypatch.setattr(job_admission, "launch_server_job", launch)
+        rig.engine.run_manager.add_handler(_server_launcher(manager))
+        job_id = rig.run_job()
+        handle = rig.sj(job_id)
+        assert manager._handles[job_id] is handle and rig.view(job_id).sj_live
+
+        assert rig.stop(job_id).kind is StopKind.STOP_ACCEPTED
+        # A job that was told to stop does not hold a server shutdown back.
+        assert rig.runner.jobs_blocking_shutdown() == []
+        rig.clock.advance(stop_timeout / 2)
+        rig.run_due()
+        rig.server.fl_shutdown()
+
+        with pytest.raises(SlurmLauncherError, match="shutting down"):
+            manager.launch(_plan(slurm_workspace))
+        # The allocation is left to the stop message: the stopping server neither kills it nor forgets it.
+        assert len(rig.sent(f"sj:{AdminCommandNames.ABORT}", job_id=job_id)) == 1
+        assert f"sj-terminate-{job_id}" not in rig.spawner.started
+        assert _cancels(adapter) == [] and not handle.cancel_requested
+        assert manager._handles[job_id] is handle and handle.poll() == JobReturnCode.UNKNOWN
+        # The stop is stored with the job, which keeps its status until a server publishes its end.
+        stored = rig.meta(job_id)
+        assert stored[JobMetaKey.STATUS.value] == RunStatus.RUNNING.value
+        assert stored[JobMetaKey.END_CAUSE.value]["status"] == RunStatus.FINISHED_ABORTED.value
+
+        # A server that still runs at the stop deadline of the job kills it then, and only then.
+        rig.clock.advance(stop_timeout / 2 - 0.1)
+        rig.run_due()
+        assert rig.spawner.held("sj-terminate-") == []
+        rig.clock.advance(0.2)
+        rig.run_due()
+        assert rig.spawner.run("sj-terminate-") == 1
+        assert len(_cancels(adapter)) == 1 and handle.user_abort
+    finally:
+        rig.close()
 
 
 def test_scheduler_outage_never_synthesizes_terminal_state(tmp_path):
