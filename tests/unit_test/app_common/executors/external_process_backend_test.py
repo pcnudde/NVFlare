@@ -28,6 +28,7 @@ import pytest
 
 from nvflare.apis.analytix import AnalyticsDataType
 from nvflare.apis.dxo import DXO, DataKind, from_shareable
+from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import (
     CellMessageAuthHeaderKey,
     ConnectionSecurity,
@@ -66,7 +67,10 @@ from nvflare.fuel.f3.drivers.driver_params import DriverParams
 from nvflare.fuel.f3.streaming.download_service import SOURCE_FAILURE_TOPIC
 from nvflare.fuel.utils.fobs import FOBSContextKey
 from nvflare.fuel.utils.fobs.decomposers.via_downloader import LazyDownloadRef
+from nvflare.private.defs import ClientEndReason
+from nvflare.private.fed.client.client_runner import ClientRunner
 from nvflare.private.fed.resource_stats.message_traffic import snapshot_message_traffic
+from nvflare.private.fed.utils.end_cause import EndOutcome, ProcessEndCause
 from tests.timing_utils import (
     WAIT_TIMEOUT,
     CheckedThread,
@@ -3259,6 +3263,31 @@ class TestResultReadyHandler:
             backend.finalize(FLContext())
 
 
+class _SignalThatEndsTheTaskLoop(Signal):
+    """Run abort signal of a client run whose task loop is left the moment the signal is triggered."""
+
+    def __init__(self, end_cause):
+        super().__init__()
+        self._end_cause = end_cause
+
+    def trigger(self, value):
+        super().trigger(value)
+        # What ClientRunner.run records for a task loop that was left without a cause.
+        self._end_cause.set(
+            EndOutcome.ABORTED, ClientEndReason.STOP_REQUESTED, "run abort signal triggered by a component"
+        )
+
+
+def _client_runner_leaving_on_its_signal():
+    runner = ClientRunner.__new__(ClientRunner)
+    runner.end_cause = ProcessEndCause()
+    runner.run_abort_signal = _SignalThatEndsTheTaskLoop(runner.end_cause)
+    runner._run_abort_requested = False
+    runner._end_run_state = threading.local()
+    runner.log_error = MagicMock()
+    return runner
+
+
 class TestAcceptedResultSourceFailure:
     @staticmethod
     def _accept_lazy_result(backend, env, receiver_ids=("server.job-1",), source_fqcn=None):
@@ -3302,7 +3331,6 @@ class TestAcceptedResultSourceFailure:
     def test_launch_once_trainer_death_notifies_exact_result_receiver(self, env, monkeypatch, client_job_exit):
         monkeypatch.setattr(ebp, "_RESULT_POLL_INTERVAL", 0.005)
         backend, _ = _initialized_backend(env, launch_once=True)
-        backend._run_abort_signal = Signal()
         try:
             task, trainer = self._accept_lazy_result(backend, env)
 
@@ -3323,7 +3351,6 @@ class TestAcceptedResultSourceFailure:
             executor = self._wait_for_job_failure(backend)
             executor.system_panic.assert_called_once()
             client_job_exit.assert_not_called()
-            assert backend._run_abort_signal.triggered
             with open(os.path.join(env.app_dir, FLMetaKey.PROCESS_RC_FILE), encoding="utf-8") as f:
                 assert int(f.read()) == ProcessExitCode.EXCEPTION
 
@@ -3331,6 +3358,53 @@ class TestAcceptedResultSourceFailure:
             backend._fail_job_for_lost_result_source("duplicate")
             assert len([message for message in env.cell.sent if message[0] == SOURCE_FAILURE_TOPIC]) == 1
             executor.system_panic.assert_called_once()
+        finally:
+            backend.finalize(FLContext())
+
+    def test_lost_result_source_ends_the_run_as_a_fatal_system_error(self, env, monkeypatch):
+        """The run must end with the panic as its cause, not as a stop that some component asked for."""
+        monkeypatch.setattr(ebp, "_RESULT_POLL_INTERVAL", 0.005)
+        backend, _ = _initialized_backend(env, launch_once=True)
+        runner = _client_runner_leaving_on_its_signal()
+        backend._run_abort_signal = runner.run_abort_signal
+        signal_seen_by_panic_handler = []
+        panic_handled = threading.Event()
+
+        def panic(reason, fl_ctx):
+            signal_seen_by_panic_handler.append(runner.run_abort_signal.triggered)
+            fl_ctx.set_prop(FLContextKey.EVENT_DATA, reason, private=True, sticky=False)
+            runner.handle_event(EventType.FATAL_SYSTEM_ERROR, fl_ctx)
+            panic_handled.set()
+
+        backend._context.executor.system_panic.side_effect = panic
+        try:
+            _, trainer = self._accept_lazy_result(backend, env)
+
+            trainer.process.exit(-signal.SIGKILL)
+
+            assert panic_handled.wait(WAIT_TIMEOUT)
+            assert (runner.end_cause.outcome, runner.end_cause.reason) == (
+                EndOutcome.EXECUTION_EXCEPTION,
+                ClientEndReason.FATAL_SYSTEM_ERROR,
+            )
+            assert "rc=-9" in runner.end_cause.detail
+            assert signal_seen_by_panic_handler == [False]
+            assert runner.run_abort_signal.triggered
+        finally:
+            backend.finalize(FLContext())
+
+    def test_lost_result_source_ends_the_run_when_the_panic_cannot_be_raised(self, env, monkeypatch):
+        monkeypatch.setattr(ebp, "_RESULT_POLL_INTERVAL", 0.005)
+        backend, _ = _initialized_backend(env, launch_once=True)
+        backend._run_abort_signal = Signal()
+        backend._context.executor.system_panic.side_effect = RuntimeError("no event dispatch")
+        try:
+            _, trainer = self._accept_lazy_result(backend, env)
+
+            trainer.process.exit(-signal.SIGKILL)
+
+            assert backend._run_abort_signal.wait(WAIT_TIMEOUT)
+            assert "rc=-9" in backend._run_abort_signal.value
         finally:
             backend.finalize(FLContext())
 

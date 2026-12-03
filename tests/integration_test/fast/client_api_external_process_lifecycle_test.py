@@ -310,7 +310,7 @@ def test_real_trainer_death_interrupts_exact_accepted_result_download(external_p
         assert download.done.is_set(), "source-loss notification did not release the exact receiver"
         assert download.errors, "materialization unexpectedly completed after its source died"
     assert _wait_until(lambda: env.executor.system_panic.call_count == 1, timeout=5.0)
-    assert env.run_abort_signal.triggered
+    assert not env.run_abort_signal.triggered, "the panic, not the backend, ends the run"
     assert trainer.process.poll() == -signal.SIGKILL
     assert not env.backend._process_group_alive(trainer)
     assert not trainer.result_source_live.is_set()

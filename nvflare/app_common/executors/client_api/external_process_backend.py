@@ -1382,16 +1382,18 @@ class ExternalProcessBackend(CellBackendBase):
         self._latch_abort(reason)
         self.logger.critical(f"{reason}; failing the client job because the lazy result cannot be recovered")
         self._write_process_exit_code(ProcessExitCode.EXCEPTION)
-        run_abort_signal = self._run_abort_signal
-        if run_abort_signal is not None and not run_abort_signal.triggered:
-            run_abort_signal.trigger(reason)
         try:
+            # The panic handler records why the run ends and then triggers the run abort signal. A signal
+            # triggered here first could end the run as a plain stop.
             with self._engine.new_context() as fl_ctx:
                 self._context.executor.system_panic(reason, fl_ctx)
         except Exception:
-            # The run signal above still releases ClientRunner so its finally path
-            # can archive workspace results and preserve the reportable RC file.
             self.logger.error(f"failed to publish fatal result-source event: {secure_format_traceback()}")
+            # Without the panic only the run signal releases ClientRunner, so that its finally path can
+            # archive workspace results and preserve the reportable RC file.
+            run_abort_signal = self._run_abort_signal
+            if run_abort_signal is not None and not run_abort_signal.triggered:
+                run_abort_signal.trigger(reason)
 
     def _write_process_exit_code(self, return_code: int) -> None:
         """Preserve a reportable code across launchers that normalize nonzero child exits."""
