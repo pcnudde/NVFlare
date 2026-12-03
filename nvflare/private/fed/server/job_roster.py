@@ -295,7 +295,11 @@ class JobRoster:
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
-        """Starts the thread that turns expired suspicions into losses and fires the events."""
+        """Starts the thread that turns expired suspicions into losses and fires the events.
+
+        The events of the steps that were taken before are fired first. A roster that is never started fires
+        none; a suspicion whose grace is over is then turned into a loss by the next query for that site.
+        """
         if self._thread is None:
             self._thread = threading.Thread(target=self._run, name="job_roster", daemon=True)
             self._thread.start()

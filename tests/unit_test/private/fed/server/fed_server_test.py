@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives import serialization
 import nvflare
 from nvflare.apis.client import Client, ClientDictKey, ClientPropKey
 from nvflare.apis.event_type import EventType
+from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
     ConfigVarName,
     ConnPropKey,
@@ -41,6 +42,8 @@ from nvflare.apis.fl_context import FLContext, FLContextManager
 from nvflare.apis.job_def import JobMetaKey, RunStatus
 from nvflare.apis.shareable import Shareable
 from nvflare.apis.utils.event import fire_event_to_components
+from nvflare.apis.utils.reliable_message import ReliableMessage
+from nvflare.app_common.widgets.job_stats_reporter import JobStatsReporter
 from nvflare.app_opt.confidential_computing.cc_manager import CC_INFO, CC_NAMESPACE, CC_TOKEN, CCManager
 from nvflare.fuel.common.excepts import ConfigError
 from nvflare.fuel.common.exit_codes import ProcessExitCode
@@ -50,6 +53,7 @@ from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.f3.cellnet.identity import ADMIN_LISTENER_KEY
 from nvflare.fuel.f3.drivers.driver_params import DriverParams
 from nvflare.fuel.f3.endpoint import Endpoint, EndpointState
+from nvflare.fuel.f3.streaming.download_service import DownloadService
 from nvflare.fuel.utils.admin_name_utils import new_admin_client_name
 from nvflare.lighter.utils import Identity, generate_cert, generate_keys, sign_content
 from nvflare.private.defs import (
@@ -66,7 +70,7 @@ from nvflare.private.defs import (
 )
 from nvflare.private.fed.authenticator import MISSING_CLIENT_FQCN
 from nvflare.private.fed.resource_stats.coordinator import RESOURCE_REPORT_NOT_PROVIDED
-from nvflare.private.fed.server import fed_server, server_engine
+from nvflare.private.fed.server import fed_server, server_engine, server_runner
 from nvflare.private.fed.server.auth_registry import NonRegularAuthRegistry
 from nvflare.private.fed.server.client_manager import ClientManager
 from nvflare.private.fed.server.fed_server import DEFAULT_SERVICE_SESSION_ID, BaseServer, FederatedServer
@@ -84,8 +88,8 @@ from nvflare.private.fed.server.parent_link import ParentLink
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_commands import GetTaskCommand, ServerCommands
 from nvflare.private.fed.server.server_engine import ServerEngine
-from nvflare.private.fed.server.server_json_config import ServerJsonConfigurator
-from nvflare.private.fed.server.server_runner import ServerRunner
+from nvflare.private.fed.server.server_json_config import ServerJsonConfigurator, WorkFlow
+from nvflare.private.fed.server.server_runner import ServerRunner, ServerRunnerConfig
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
 from nvflare.private.fed.utils.fed_utils import job_process_version_error
 from tests.job_lifecycle_test_utils import RIG_WATCHDOG, RunnerRig
@@ -907,14 +911,17 @@ def _hello_answer(job_id, **site_policy):
     }
 
 
-def _server_job(monkeypatch, job_id, run, hello=None):
-    """A server job process on its real engine, with three sites, whose runner only does what ``run`` does.
+def _server_job_process(monkeypatch, job_id, hello=None, components=()):
+    """A server job process on its real engine, with three sites, that has not created its runner yet.
 
     The sites are the participants of ``hello``, the answer of the parent process to the hello of the job
     process, and that parent goes on owning the job. Without an answer the sites are registered with the
     server of the job process itself, as in the simulator.
 
-    Returns: (server, runner, run manager, the three clients)
+    ``components`` are the components of the job. An event of the run reaches them first and then the
+    handlers that the server adds for the run, in the order in which it adds them.
+
+    Returns: (server, run manager)
     """
     monkeypatch.setattr(fed_server, "Workspace", MagicMock())
     server = FederatedServer(
@@ -926,22 +933,63 @@ def _server_job(monkeypatch, job_id, run, hello=None):
     else:
         server.parent_link = SimpleNamespace(owner_gone=Event(), probe=lambda: None, contact=lambda period: period)
         server.engine.set_job_participants(hello)
+    handlers = list(components)
     run_manager = MagicMock()
     run_manager.new_context.side_effect = FLContextManager(
         engine=server.engine, identity_name="server", job_id=job_id
     ).new_context
+    run_manager.add_handler.side_effect = handlers.append
+    run_manager.fire_event.side_effect = lambda event_type, fl_ctx: fire_event_to_components(
+        event_type, handlers, fl_ctx
+    )
     server.create_run_manager = MagicMock(return_value=run_manager)
+    return server, run_manager
+
+
+def _server_job(monkeypatch, job_id, run, hello=None):
+    """A server job process (see ``_server_job_process``) whose runner fires START_RUN and then does what ``run`` does.
+
+    Returns: (server, runner, run manager, the three clients)
+    """
+    server, run_manager = _server_job_process(monkeypatch, job_id, hello)
     runner = MagicMock(spec=ServerRunner)
-    runner.run.side_effect = lambda: run(server)
+
+    def start_and_run():
+        with server.engine.new_context() as fl_ctx:
+            server.engine.fire_event(EventType.START_RUN, fl_ctx)
+        run(server)
+
+    runner.run.side_effect = start_and_run
     monkeypatch.setattr(fed_server, "ServerRunner", MagicMock(return_value=runner))
     return server, runner, run_manager, server.engine.get_clients()
+
+
+def _run_one_workflow(monkeypatch, server, control_flow):
+    """Makes the real runner of the server job run one workflow that does ``control_flow``."""
+    monkeypatch.setattr(server_runner, "ReliableMessage", MagicMock(spec=ReliableMessage))
+    monkeypatch.setattr(server_runner, "DownloadService", MagicMock(spec=DownloadService))
+    # The real one holds the end of every run for two seconds, in case a client still sends an event.
+    monkeypatch.setattr(fed_server, "ServerFedEventRunner", FLComponent)
+    controller = MagicMock()
+    controller.control_flow.side_effect = lambda abort_signal, fl_ctx: control_flow()
+    server.runner_config = ServerRunnerConfig(
+        heartbeat_timeout=HEART_BEAT_TIMEOUT,
+        task_request_interval=0.1,
+        workflows=[WorkFlow("workflow", controller)],
+        task_data_filters={},
+        task_result_filters={},
+        handlers=[],
+        components={},
+    )
 
 
 def _start_run(server, job_id):
     """Runs the job to its end. The roster thread must end with the run; a failed test does not leave it waiting."""
     try:
         server.start_run(job_id, "run-root", MagicMock(spec=ServerJsonConfigurator), MagicMock())
-        join_thread(server.engine.job_roster._thread)
+        roster_thread = server.engine.job_roster._thread
+        if roster_thread is not None:
+            join_thread(roster_thread)
     finally:
         if server.engine.job_roster is not None:
             server.engine.job_roster.close()
@@ -1036,6 +1084,73 @@ def test_start_run_judges_a_lost_site_by_the_site_policy_of_the_hello_roster(
     ]
     assert disconnected == lost
     assert all(server.engine.get_client_disconnect_time(site) is not None for site in lost)
+
+
+class _RunEvents(FLComponent):
+    """Notes the start of the run and what the roster fires, in the order in which a component hears them."""
+
+    def __init__(self):
+        super().__init__()
+        self.heard = []
+        self.site_lost = Event()
+
+    def handle_event(self, event_type, fl_ctx):
+        if event_type in (EventType.START_RUN, EventType.FATAL_SYSTEM_ERROR):
+            self.heard.append(event_type)
+        elif event_type == EventType.CLIENT_DISCONNECTED:
+            self.heard.append((event_type, fl_ctx.get_prop(FLContextKey.DISCONNECTED_CLIENT_NAME)))
+            self.site_lost.set()
+
+
+def test_site_lost_before_the_run_is_announced_to_the_components_after_start_run(monkeypatch, tmp_path):
+    """A site that the parent states as lost with its answer to the hello is a lost site for every component.
+
+    A component may set itself up on START_RUN, as the job stats reporter does: it forgets what it heard
+    before. So the loss is announced once the components have handled START_RUN, and the reporter lists it.
+    """
+    hello = _hello_answer("job-1")
+    hello[ServerCommandKey.ROSTER] = _stated_roster(3, lost=["site-1"], min_sites=1)
+    reporter, events = JobStatsReporter(), _RunEvents()
+    server, run_manager = _server_job_process(monkeypatch, "job-1", hello, components=[reporter, events])
+    run_manager.get_workspace.return_value.get_run_dir.return_value = str(tmp_path)
+    roster = server.engine.job_roster
+    announced_during_the_run = []
+    _run_one_workflow(monkeypatch, server, lambda: announced_during_the_run.append(events.site_lost.wait(WAIT_TIMEOUT)))
+
+    def before_start_run(fl_ctx):
+        # A roster that fires events before the run has started gets the time to fire what it holds.
+        if roster._thread is not None:
+            events.site_lost.wait(WAIT_TIMEOUT)
+
+    server_runner.ReliableMessage.enable.side_effect = before_start_run
+
+    _start_run(server, "job-1")
+
+    cause = server.end_cause
+    assert (cause.outcome, cause.reason) == (EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
+    assert events.heard == [EventType.START_RUN, (EventType.CLIENT_DISCONNECTED, "site-1")]
+    assert announced_during_the_run == [True]
+    assert reporter.get_summary()["participation"]["disconnected_clients"] == ["site-1"]
+    assert server.engine.get_client_disconnect_time("site-1") is not None
+
+
+def test_run_that_the_hello_roster_stops_before_it_starts_fires_no_site_event(monkeypatch):
+    """A site policy that the hello roster violates stops the run before START_RUN: no component hears of the site."""
+    hello = _hello_answer("job-1")
+    hello[ServerCommandKey.ROSTER] = _stated_roster(3, lost=["site-2"], min_sites=1, required_sites=["site-2"])
+    events = _RunEvents()
+    server, _ = _server_job_process(monkeypatch, "job-1", hello, components=[events])
+    workflow_ran = []
+    _run_one_workflow(monkeypatch, server, lambda: workflow_ran.append(True))
+
+    _start_run(server, "job-1")
+
+    cause = server.end_cause
+    assert (cause.outcome, cause.reason, cause.detail) == _site_policy_violated("required site(s) lost: ['site-2']")
+    assert workflow_ran == []
+    assert events.heard == []
+    assert server.engine.job_roster._thread is None
+    assert server.engine.get_client_disconnect_time("site-2") is not None
 
 
 @pytest.mark.parametrize(

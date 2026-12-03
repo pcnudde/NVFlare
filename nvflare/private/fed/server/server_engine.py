@@ -580,7 +580,8 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
         holds the session token that the parent stated for it; a site without one holds an empty token. The
         roster of the job starts from the state and the site policy that the parent stated, and from then on
         it follows the state that the parent sends with the answers to the probes of this process. A site
-        policy that the stated state already violates stops the run; it is not an error of the answer.
+        policy that the stated state already violates stops the run; it is not an error of the answer. A site
+        that the parent states as lost is announced to the components of the run once the run has started.
 
         Args:
             reply: the payload of the answer

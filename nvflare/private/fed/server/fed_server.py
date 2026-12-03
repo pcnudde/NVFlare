@@ -23,6 +23,7 @@ from typing import Dict, Mapping, Optional, Set
 import nvflare
 from nvflare.apis.client import Client, ClientDictKey
 from nvflare.apis.event_type import EventType
+from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
     ConfigVarName,
     ConnPropKey,
@@ -78,6 +79,7 @@ from nvflare.widgets.fed_event import ServerFedEventRunner
 
 from .client_manager import ClientManager
 from .job_record import StopSource
+from .job_roster import JobRoster
 from .job_runner import sj_reply_content
 from .run_manager import RunManager
 from .server_engine import ServerEngine
@@ -333,6 +335,23 @@ class BaseServer:
                 self.logger.info("There are still clients connected. But shutdown the server after timeout.")
                 break
         self.close()
+
+
+class _RosterStarter(FLComponent):
+    """Starts the roster of a job once the components of its run have handled START_RUN.
+
+    The roster can hold a site as lost before the run starts. A component that sets itself up on START_RUN
+    hears of that site afterwards, as of a site that is lost during the run. A run that is stopped before
+    it starts fires no site event.
+    """
+
+    def __init__(self, roster: JobRoster):
+        super().__init__()
+        self._roster = roster
+
+    def handle_event(self, event_type: str, fl_ctx: FLContext):
+        if event_type == EventType.START_RUN:
+            self._roster.start()
 
 
 class FederatedServer(BaseServer):
@@ -1101,6 +1120,8 @@ class FederatedServer(BaseServer):
                 self.server_runner.abort()
             self.run_manager.add_handler(self.server_runner)
             self.run_manager.add_component("_Server_Runner", self.server_runner)
+            # Added last: every other handler of the run has handled START_RUN when this one starts the roster.
+            self.run_manager.add_handler(_RosterStarter(self.engine.job_roster))
 
             with self.engine.new_context() as fl_ctx:
                 fl_ctx.set_prop(FLContextKey.APP_ROOT, run_root, sticky=True)
@@ -1111,7 +1132,6 @@ class FederatedServer(BaseServer):
                 fl_ctx.set_prop(FLContextKey.SECURE_MODE, self.secure_train, private=True, sticky=True)
                 fl_ctx.set_prop(FLContextKey.RUNNER, self.server_runner, private=True, sticky=True)
 
-            self.engine.job_roster.start()
             # Before the thread starts: a run that ends at once must not have its STOPPED overwritten.
             self.engine.engine_info.status = MachineStatus.STARTED
             engine_thread = threading.Thread(target=self.run_engine, name="run_engine")
