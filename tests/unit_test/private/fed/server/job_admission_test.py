@@ -696,7 +696,12 @@ def test_exit_code_after_the_launch_that_is_no_integer_is_left_to_the_exit_watch
     assert "stage 'publish'" not in caplog.text
 
 
-def test_completed_report_during_launch_commits_without_starting_clients(rig):
+def test_completed_report_during_launch_commits_without_starting_clients(rig, monkeypatch):
+    summaries = []
+    finalize_job = rig.runner.resource_stats.finalize_job
+    monkeypatch.setattr(
+        rig.runner.resource_stats, "finalize_job", lambda job_id: summaries.append(finalize_job(job_id))
+    )
     job_id = rig.submit()
     acks = []
     rig.during("launch_sj", lambda: acks.append(rig.sj_report(job_id)))
@@ -716,6 +721,8 @@ def test_completed_report_during_launch_commits_without_starting_clients(rig):
     assert rig.events.of(job_id) == [EventType.JOB_DEPLOYED, EventType.JOB_STARTED, EventType.JOB_COMPLETED]
     assert rig.told(DELETE_RUN, job_id) == list(rig.sites)
     assert rig.sent(ABORT) == []
+    statuses = {entry["participant_name"]: entry.get("status") for entry in summaries[0]["participants"]}
+    assert [statuses[site] for site in rig.sites] == ["disabled"] * len(rig.sites)
 
 
 # Server job launch that waits for its process: the launcher makes the handle known before it waits

@@ -765,7 +765,7 @@ def test_sj_launched_with_a_completed_cause_commits_without_starting_clients(exi
 
     outcome = h.apply(_launched(exit_code=exit_code))
 
-    assert outcome.reply == Commit(disable=(), cancel=SITES)
+    assert outcome.reply == Commit(disable=SITES, cancel=SITES)
     assert h.record.admission is Adm.COMMIT
     assert [s.state for s in h.record.sites.values()] == [SiteState.DEPLOYED] * 3
     assert h.record.end_cause.status == COMPLETED

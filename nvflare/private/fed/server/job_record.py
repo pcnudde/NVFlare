@@ -793,8 +793,10 @@ def invalid_outcome_reason(outcome) -> str:
 
 
 class BootKind(Enum):
-    ABANDON = 1  # publish FINISHED:ABANDONED; the run folder is left alone
-    PUBLISH = 2  # publish the stored end cause; the run folder is left alone
+    ABANDON = 1  # publish FINISHED:ABANDONED; the run folder is kept with the job credential
+    # publish the stored end cause; the run folder is kept, without the job credential only when the stored
+    # server job exit was observed (no server job process can still need it)
+    PUBLISH = 2
     RESUME = 3  # close the job from where the earlier server parent got to, then publish the stored end cause
 
 
@@ -853,6 +855,15 @@ _NEVER = float("-inf")
 
 def _participants(s: JobRecord) -> list[Site]:
     return [site for site in s.sites.values() if site.client is not None]
+
+
+def _not_started(s: JobRecord) -> list[Site]:
+    """The participants without a job process: not asked to start the job, or the start request was refused."""
+    return [site for site in _participants(s) if site.state is SiteState.DEPLOYED]
+
+
+def _names(sites: Iterable[Site]) -> tuple:
+    return tuple(sorted(site.name for site in sites))
 
 
 def _kill_no_later_than(sj: SJProc, when: float) -> None:
@@ -1297,7 +1308,7 @@ class JobRegistry:
             return _unwind(s)
         # The server job completed while it was being launched: the job is committed without its clients.
         s.admission = Adm.COMMIT
-        return Commit(disable=(), cancel=_close_reservations(s.sites.values()))
+        return Commit(disable=_names(_not_started(s)), cancel=_close_reservations(s.sites.values()))
 
     def _clients_started(self, s: JobRecord, event: ClientsStarted, now: float, effects: list):
         _require_admission(s, event, Adm.START_CLIENTS)
@@ -1337,12 +1348,8 @@ class JobRegistry:
             if violation:
                 return self._fail_start(s, violation, now, effects)
         s.admission = Adm.COMMIT
-        # Without a job process: the site refused the start request, or was lost before it could be asked.
-        not_started = [site for site in participants if site.state is SiteState.DEPLOYED]
-        return Commit(
-            disable=tuple(sorted(site.name for site in not_started)),
-            cancel=_close_reservations(not_started + unanswered),
-        )
+        not_started = _not_started(s)
+        return Commit(disable=_names(not_started), cancel=_close_reservations(not_started + unanswered))
 
     def _started(self, s: JobRecord, event: Started, now: float, effects: list):
         _require_admission(s, event, Adm.COMMIT)
