@@ -23,6 +23,8 @@ from nvflare.apis.fl_constant import ServerCommandKey, ServerCommandNames
 from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.defs import ReturnCode
 from nvflare.fuel.f3.cellnet.utils import make_reply
+from nvflare.fuel.f3.drivers.aio_context import AioContext
+from nvflare.fuel.f3.mpm import MainProcessMonitor as mpm
 from nvflare.private.defs import CellMessageHeaderKeys, JobProcessReplyKey
 from nvflare.private.fed.app.server import runner_process
 from nvflare.private.fed.server import server_app_runner
@@ -34,6 +36,7 @@ PARTICIPANTS = {ServerCommandKey.JOB_ID: JOB_ID, ServerCommandKey.CLIENTS: {"tok
 HELLO = ServerCommandNames.GET_CLIENTS
 REPORT = ServerCommandNames.UPDATE_RUN_STATUS
 RUNTIME_SHUTDOWN = "runtime_shutdown"
+PROCESS_CLEANUP = "process_cleanup"
 COMPLETED = (EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE, "")
 PANIC = (EndOutcome.EXECUTION_EXCEPTION, EndReason.FATAL_SYSTEM_ERROR, "fatal system error reported by site-1")
 
@@ -264,6 +267,44 @@ def test_failure_on_the_main_thread_is_recorded_reported_and_raised(failed_in, r
     assert (report["outcome"], report["reason"], report["detail"]) == (outcome, reason, detail)
     assert process.steps == steps
     process.server.stop_training.assert_called_once_with()
+
+
+@pytest.fixture
+def process_monitor(monkeypatch):
+    """The monitor that runs the main function of a process, apart from what other tests left in this process."""
+    monkeypatch.setattr(mpm, "_cleanup_cbs", [])
+    monkeypatch.setattr(mpm, "_stopping", False)
+    monkeypatch.setattr(mpm, "_logger", MagicMock(name="monitor_logger"))
+    # A thread of another test that is still alive would make the monitor force this process to exit.
+    monkeypatch.setattr(mpm, "_join_threads", lambda _: [])
+    monkeypatch.setattr(AioContext, "close_global_context", MagicMock(name="close_global_context"))
+    return mpm
+
+
+@pytest.mark.parametrize("stop", [SystemExit(0), KeyboardInterrupt()], ids=lambda stop: type(stop).__name__)
+def test_main_thread_stopped_without_an_error_ends_the_process_as_failed(stop, process, process_monitor, tmp_path):
+    process.job_config.return_value.configure.side_effect = stop
+
+    def process_cleanup():
+        process.steps.append(PROCESS_CLEANUP)
+
+    process_monitor.add_cleanup_cb(process_cleanup)
+
+    try:
+        exit_code = process_monitor.run(
+            main_func=runner_process.main, run_dir=str(tmp_path), shutdown_grace_time=0, args=process.args
+        )
+    except BaseException as error:
+        pytest.fail(f"{type(error).__name__} left the process monitor: the process would exit with its code")
+
+    assert exit_code == ProcessExitCode.EXCEPTION, "the exit code must agree with the recorded failure"
+    outcome, reason, detail = process.cause()
+    assert (outcome, reason) == (EndOutcome.EXECUTION_EXCEPTION, EndReason.BOOT_FAILED)
+    assert type(stop).__name__ in detail
+    ((job_id, report),) = process.reports()
+    assert (job_id, report["outcome"], report["reason"], report["detail"]) == (JOB_ID, outcome, reason, detail)
+    assert process.steps == [REPORT, RUNTIME_SHUTDOWN, PROCESS_CLEANUP], "the process must end through its shutdown"
+    assert process_monitor.is_stopping()
 
 
 def test_failure_after_a_stop_by_the_parent_is_not_reported(process):

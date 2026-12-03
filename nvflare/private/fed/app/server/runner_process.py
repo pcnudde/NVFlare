@@ -158,7 +158,10 @@ def main(args):
                 reason = EndReason.BOOT_FAILED if server.server_runner is None else EndReason.RUNNER_FAILED
                 # A run that is still going on is stopped, not left behind.
                 server.stop_run(EndOutcome.EXECUTION_EXCEPTION, reason, detail)
-            raise
+            if isinstance(e, Exception):
+                raise
+            # The process ends through its normal exit path, as for any other failure.
+            raise RuntimeError(f"server job stopped by {type(e).__name__}") from e
         finally:
             command_agent = getattr(server, "command_agent", None)
             cell = getattr(server, "cell", None)

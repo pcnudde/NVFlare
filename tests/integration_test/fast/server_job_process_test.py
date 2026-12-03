@@ -51,6 +51,8 @@ REPORT = ServerCommandNames.UPDATE_RUN_STATUS
 
 # Far above what cleanup and interpreter exit take; a fixed wait after the cell stop exceeds it.
 EXIT_LATENCY_BOUND = 3.0
+# The last line that the process monitor logs once its shutdown is complete.
+PROCESS_SHUTDOWN_COMPLETE = "MPM: Good Bye!"
 
 
 @pytest.fixture
@@ -131,6 +133,18 @@ def test_panic_is_reported_and_the_process_exits_nonzero(tmp_path, processes):
 
     _assert_one_report(workspace, EndOutcome.EXECUTION_EXCEPTION, EndReason.FATAL_SYSTEM_ERROR, PANIC_TEXT)
     assert exit_event["code"] == ProcessExitCode.EXCEPTION, process_output(workspace)
+
+
+def test_workflow_that_exits_the_interpreter_when_built_ends_the_process_nonzero(tmp_path, processes):
+    workspace = build_server_workspace(tmp_path, ScriptedController.EXIT_WHEN_BUILT)
+
+    exit_event = _run_to_exit(processes, workspace)
+
+    assert exit_event["code"] == ProcessExitCode.EXCEPTION, process_output(workspace)
+    assert not controller_started(workspace)
+    assert parent_events(workspace, HELLO) == [], "the job is configured before the parent is asked for its sites"
+    # The process went through its shutdown instead of leaving with the exit request of the workflow.
+    assert PROCESS_SHUTDOWN_COMPLETE in job_process_output(workspace), process_output(workspace)
 
 
 def test_parent_killed_during_a_blocked_end_sequence_bounds_the_process(tmp_path, processes):

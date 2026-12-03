@@ -68,14 +68,18 @@ _EXIT_POLL_INTERVAL = 0.01
 class ScriptedController(Controller):
     """A workflow that returns at once, waits for the abort of the run, or fails the run.
 
-    It can also keep the end of the run from completing, which leaves the run thread of the job process blocked.
+    It can also keep the end of the run from completing, which leaves the run thread of the job process blocked,
+    or exit the interpreter with code 0 when the job process builds it.
     """
 
     RETURN = "return"
     WAIT_FOR_ABORT = "wait_for_abort"
     PANIC = "panic"
+    EXIT_WHEN_BUILT = "exit_when_built"
 
     def __init__(self, mode: str, marker_dir: str, block_end_run: bool = False):
+        if mode == self.EXIT_WHEN_BUILT:
+            sys.exit(0)
         super().__init__()
         self._mode = mode
         self._marker_dir = Path(marker_dir)
