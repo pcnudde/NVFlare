@@ -154,7 +154,6 @@ class SimpleJobDefManager(JobDefManagerSpec):
         if job_store_root:
             self.uri_root = job_store_root
 
-        os.makedirs(self.uri_root, exist_ok=True)
         self.job_store_id = job_store_id
         # Submit-token records are a sidecar namespace beside the job store so they are not
         # enumerated as jobs by stores that scan uri_root directly.

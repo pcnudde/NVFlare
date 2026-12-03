@@ -209,6 +209,8 @@ def test_server_starts_on_a_storage_root_that_holds_no_jobs_path_yet(deploy, tmp
         job_id = job_manager.create({}, b"job content", fl_ctx)[JobMetaKey.JOB_ID.value]
         assert [job.job_id for job in job_manager.get_all_jobs(fl_ctx)] == [job_id]
     assert [stored.name for stored in (tmp_path / "store").rglob(job_id)] == [job_id]
+    # The jobs path is a path of the storage: the host has no folder of that name.
+    assert not (tmp_path / "jobs").exists()
 
 
 def test_server_does_not_start_when_it_cannot_list_its_jobs(deploy):

@@ -345,6 +345,27 @@ def test_job_store_root_of_the_environment_can_be_listed_before_a_job_is_stored(
     assert [job.job_id for job in manager.get_all_jobs(fl_ctx)] == [job_id]
 
 
+@pytest.mark.parametrize("named_by", ["default", "argument", "environment"])
+def test_job_store_is_kept_only_where_its_storage_keeps_it(named_by, tmp_path, monkeypatch, fl_ctx):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("NVFL_JOB_STORE_ROOT", raising=False)
+    named = tmp_path / "named" / "jobs"
+    if named_by == "environment":
+        monkeypatch.setenv("NVFL_JOB_STORE_ROOT", str(named))
+    manager = SimpleJobDefManager(uri_root=str(named)) if named_by == "argument" else SimpleJobDefManager()
+    # The storage keeps its objects below its own root: the job store path names no folder of the host.
+    storage = FilesystemStorage(root_dir=str(tmp_path / "store"))
+    monkeypatch.setattr(manager, "_get_job_store", lambda fl_ctx: storage)
+
+    with manager.lock_job_store(fl_ctx):
+        assert manager.get_all_jobs(fl_ctx) == []
+        job_id = _new_job(manager, fl_ctx)
+        assert [job.job_id for job in manager.get_all_jobs(fl_ctx)] == [job_id]
+
+    assert os.listdir(tmp_path) == ["store"]
+    assert [stored.name for stored in (tmp_path / "store").rglob(job_id)] == [job_id]
+
+
 def test_job_store_is_locked_for_one_manager_at_a_time(tmp_path, monkeypatch, fl_ctx):
     # Two server processes, each with a manager and a storage of its own, are configured with one job store.
     first = _manager_on(FilesystemStorage(), tmp_path, monkeypatch)
