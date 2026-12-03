@@ -507,9 +507,71 @@ def test_job_that_cannot_be_reconciled_is_tried_by_every_admission_pass_until_it
     # Also a server that takes no job any more gives the job its end.
     assert rig.history(job_id) == [RUNNING, ABANDONED]
     # A job that got its end is not looked at again.
+    rig.store.fail_next("get_job", OSError("store gone"))
+    rig.admit()
+    assert _reconcile_failures(caplog, job_id) == ["OSError: store down"]
+
+
+def _reconcile_failures(caplog, job_id):
+    """What the error records about a job that could not be reconciled give as the error, in their order."""
+    said = f"job {job_id}: cannot reconcile the job, will try again: "
+    errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    return [error.removeprefix(said) for error in errors if error.startswith(said)]
+
+
+def _error_records(caplog):
+    return [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+def test_job_that_cannot_be_reconciled_the_same_way_in_every_pass_is_logged_once(rig, caplog):
+    job_id = rig.store.add(RunStatus.RUNNING)
+    rig.store.fail_next("get_job", OSError("store down"), times=4)
+    caplog.set_level(logging.DEBUG)
+
+    rig.boot()
+    logged_at_boot = len(_error_records(caplog))
+    for _ in range(3):
+        rig.admit()
+
+    assert rig.status(job_id) == RUNNING
+    assert _reconcile_failures(caplog, job_id) == ["OSError: store down"]
+    # A pass that fails as the one before it adds no error record, neither of the error nor of its traceback.
+    assert len(_error_records(caplog)) == logged_at_boot
+    assert caplog.messages.count(f"job {job_id}: still cannot reconcile the job: OSError: store down") == 3
+
+    with caplog.at_level(logging.INFO):
+        rig.admit()
+    assert rig.history(job_id) == [RUNNING, ABANDONED]
+    assert (
+        f"job {job_id}: stored as RUNNING and not tracked by this server: published as FINISHED:ABANDONED "
+        f"(no usable end cause); its run folder {rig.run_dir(job_id)} is kept"
+    ) in caplog.messages
+
+
+def test_job_that_cannot_be_reconciled_is_logged_again_when_the_error_changes(rig, caplog):
+    job_id = rig.store.add(RunStatus.RUNNING)
+    rig.store.fail_next("get_job", OSError("store down"), times=2)
+    rig.store.fail_next("get_job", OSError("store full"), times=2)
+    rig.store.fail_next("get_job", OSError("store down"), times=2)
+
+    rig.boot()
+    rig.admit()
+    assert _reconcile_failures(caplog, job_id) == ["OSError: store down"]
+    for _ in range(2):
+        rig.admit()
+    assert _reconcile_failures(caplog, job_id) == ["OSError: store down", "OSError: store full"]
+    # Only the last error is remembered: one that comes back is logged as a new one.
+    for _ in range(2):
+        rig.admit()
+    assert _reconcile_failures(caplog, job_id) == ["OSError: store down", "OSError: store full", "OSError: store down"]
+
+    rig.admit()
+    assert rig.history(job_id) == [RUNNING, ABANDONED]
+    # A job that fails again after it was settled starts anew.
+    rig.runner.note_unreconciled(job_id)
     rig.store.fail_next("get_job", OSError("store down"))
     rig.admit()
-    assert caplog.text.count(f"job {job_id}: cannot reconcile the job, will try again") == 3
+    assert _reconcile_failures(caplog, job_id)[3:] == ["OSError: store down"]
 
 
 def test_job_that_is_claimed_while_it_is_looked_at_is_left_to_its_claim(rig, monkeypatch):

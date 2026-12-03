@@ -243,9 +243,9 @@ class JobRunner(FLComponent):
         self._clock = clock
         self._wall = wall
         self._workspace_lock = None  # the open lock file: the lock is held until it is closed or the process ends
-        # Jobs whose stored status may be DISPATCHED or RUNNING without a record. Once the server runs, only the
-        # admission thread touches the set.
-        self._unreconciled = set()
+        # Jobs whose stored status may be DISPATCHED or RUNNING without a record, each with the error of its last
+        # failed try (None before the first one). Once the server runs, only the admission thread touches the map.
+        self._unreconciled = {}
         self._effects = {
             PersistCause: self._persist_cause,
             PersistSJExit: self._persist_sj_exit,
@@ -377,10 +377,13 @@ class JobRunner(FLComponent):
 
     def note_unreconciled(self, job_id: str) -> None:
         """Marks a job whose stored status may say that it runs although this server does not track it."""
-        self._unreconciled.add(job_id)
+        self._unreconciled.setdefault(job_id, None)
 
     def retry_unreconciled(self, fl_ctx: FLContext) -> None:
-        """Tries again every job that was noted and not handled since."""
+        """Tries again every job that was noted and not handled since.
+
+        A job that fails again is logged as an error when its error is not the one of its last try.
+        """
         for job_id in sorted(self._unreconciled):
             self._reconcile_guarded(job_id, fl_ctx)
 
@@ -388,10 +391,14 @@ class JobRunner(FLComponent):
         try:
             self._reconcile_one(job_id, fl_ctx)
         except Exception as e:
-            self._log_failure(f"job {job_id}: cannot reconcile the job, will try again", e)
-            self._unreconciled.add(job_id)
+            error = secure_format_exception(e)
+            if self._unreconciled.get(job_id) == error:
+                self.logger.debug(f"job {job_id}: still cannot reconcile the job: {error}")
+            else:
+                self._log_failure(f"job {job_id}: cannot reconcile the job, will try again", e)
+            self._unreconciled[job_id] = error
         else:
-            self._unreconciled.discard(job_id)
+            self._unreconciled.pop(job_id, None)
 
     def _reconcile_one(self, job_id: str, fl_ctx: FLContext) -> None:
         """Gives a job that is stored as dispatched or running, and that this server does not track, its end.
