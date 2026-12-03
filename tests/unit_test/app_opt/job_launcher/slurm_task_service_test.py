@@ -220,7 +220,7 @@ def test_verified_result_allows_next_assignment_while_cleanup_remains_owned(owne
     argv = (*owned.request.argv[:4], next_path, *owned.request.argv[5:])
     next_request = replace(owned.request, task_id="task-2", attempt_id="attempt-2", argv=argv)
     if loss == "retry":
-        with pytest.raises(TaskLauncherError):
+        with pytest.raises(TaskLaunchRejected, match="no new task submitted"):
             owned.client.launch(next_request)
         assert not launches, "unconfirmed completion must be retried before another launch request"
         assert ("task-2", "attempt-2") not in owned.owner.attempts
@@ -237,6 +237,54 @@ def test_verified_result_allows_next_assignment_while_cleanup_remains_owned(owne
     assert owned.owner.attempts[("task-1", "attempt-1")].completed
     _eventually(lambda: owned.adapter.cancel.called)
     assert len(completions) == {None: 1, "request": 2, "reply": 2, "retry": 3}[loss]
+
+
+def test_launch_held_back_by_an_unacknowledged_completion_is_rejected_as_not_started(owned, monkeypatch):
+    first = _launch(owned)
+    send = owned.cell.send_request
+    actions = []
+
+    def lose_completions(**kwargs):
+        action = json.loads(kwargs["request"].payload)["action"]
+        actions.append(action)
+        if action == "complete":
+            raise TimeoutError("completion request lost")
+        return send(**kwargs)
+
+    monkeypatch.setattr(owned.cell, "send_request", lose_completions)
+    with pytest.raises(TimeoutError):
+        first.result_received()
+    actions.clear()
+
+    proxy = SlurmTaskLauncher(
+        workspace_path=owned.backend.manager.config.workspace_path, shared_filesystem=True, cgroup_enforced=True
+    )
+    proxy._client = owned.client
+    bootstrap = owned.supervision["bootstrap"]
+    identity = replace(bootstrap.identity, task_id="task-2", attempt_id="attempt-2")
+    reducer = Mock(register=Mock(return_value=True))
+    supervisor = TaskSupervisor(resource_reducer=reducer)
+    arguments = dict(
+        owned.supervision,
+        bootstrap=replace(bootstrap, identity=identity),
+        input_payload=Shareable({"value": 1}),
+        launcher=proxy,
+        request_factory=lambda identity, path: replace(
+            owned.request,
+            task_id=identity.task_id,
+            attempt_id=identity.attempt_id,
+            argv=(*owned.request.argv[:4], path, *owned.request.argv[5:]),
+        ),
+    )
+    with pytest.raises(TaskLauncherError, match="no new task submitted") as held_back:
+        supervisor.run(**arguments)
+    assert actions == ["complete"], "the launch request must not be sent before the completion is acknowledged"
+    reducer.settle.assert_called_once_with(identity, None, started=False, settled=False)
+    assert isinstance(held_back.value, TaskLaunchRejected)
+    assert not supervisor.owns_execution
+    assert not supervisor.settlement_unconfirmed
+    assert ("task-2", "attempt-2") not in owned.owner.attempts
+    assert owned.adapter.submit.call_count == 1
 
 
 def test_result_acknowledgement_requires_an_existing_owned_attempt(owned):

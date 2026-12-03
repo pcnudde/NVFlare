@@ -18,7 +18,7 @@ import os
 import time
 
 from nvflare.apis.job_launcher_spec import JobReturnCode
-from nvflare.apis.task_launcher_spec import TaskLauncherError
+from nvflare.apis.task_launcher_spec import TaskLaunchRejected
 from nvflare.private.fed.task_worker.task_service import CPRemoteTaskHandle, CPTaskClient, CPTaskService
 from nvflare.private.fed.task_worker.task_service import _Job as _BaseJob
 
@@ -91,7 +91,7 @@ class SlurmTaskClient(CPTaskClient):
             try:
                 self.result_received(task_id, attempt_id)
             except Exception as error:
-                raise TaskLauncherError("CP completion acknowledgement unavailable; no new task submitted") from error
+                raise TaskLaunchRejected("CP completion acknowledgement unavailable; no new task submitted") from error
 
     def result_received(self, task_id, attempt_id):
         identity = (task_id, attempt_id)
