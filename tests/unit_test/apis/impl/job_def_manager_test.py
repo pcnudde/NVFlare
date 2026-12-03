@@ -352,6 +352,51 @@ def test_scan_skips_unreadable_meta(manager, fl_ctx, caplog):
     assert len([record for record in caplog.records if unreadable in record.getMessage()]) == 1
 
 
+@pytest.mark.parametrize("stored_meta", ["{not json", "{}", "null", "[1]", "5"])
+def test_scan_all_jobs_names_the_stored_jobs_whose_meta_cannot_be_read(manager, fl_ctx, caplog, stored_meta):
+    kept = sorted(_new_job(manager, fl_ctx) for _ in range(2))
+    unreadable = sorted(_new_job(manager, fl_ctx) for _ in range(2))
+    for job_id in unreadable:
+        with open(os.path.join(manager.job_uri(job_id), META), "w") as f:
+            f.write(stored_meta)
+
+    with caplog.at_level(logging.WARNING):
+        jobs, unreadable_job_ids = manager.scan_all_jobs(fl_ctx)
+        listed = manager.get_all_jobs(fl_ctx)
+
+    assert sorted(job.job_id for job in jobs) == kept
+    assert sorted(unreadable_job_ids) == unreadable
+    assert sorted(job.job_id for job in listed) == kept
+    for job_id in unreadable:
+        assert len([record for record in caplog.records if job_id in record.getMessage()]) == 1
+
+
+def test_scan_all_jobs_does_not_name_a_job_deleted_after_the_listing(tmp_path, monkeypatch, fl_ctx):
+    storage = _StorageLosingAJobAfterListing()
+    manager = _manager_on(storage, tmp_path, monkeypatch)
+    kept = _new_job(manager, fl_ctx)
+    storage.lost_uri = manager.job_uri(_new_job(manager, fl_ctx))
+
+    jobs, unreadable_job_ids = manager.scan_all_jobs(fl_ctx)
+
+    assert storage.lost_uri in storage.listed
+    assert [job.job_id for job in jobs] == [kept]
+    assert unreadable_job_ids == []
+
+
+def test_scan_all_jobs_names_a_job_left_out_when_the_store_cannot_tell_whether_it_exists(tmp_path, monkeypatch, fl_ctx):
+    storage = _StorageLosingAJobAfterListing()
+    monkeypatch.setattr(storage, "object_exists", lambda uri: StorageSpec.object_exists(storage, uri))
+    manager = _manager_on(storage, tmp_path, monkeypatch)
+    kept, lost = _new_job(manager, fl_ctx), _new_job(manager, fl_ctx)
+    storage.lost_uri = manager.job_uri(lost)
+
+    jobs, unreadable_job_ids = manager.scan_all_jobs(fl_ctx)
+
+    assert [job.job_id for job in jobs] == [kept]
+    assert unreadable_job_ids == [lost]
+
+
 def test_scan_survives_a_job_deleted_before_it_is_tagged(tmp_path, monkeypatch, fl_ctx):
     storage = _StorageLosingAJobAfterItsMetaIsRead()
     manager = _manager_on(storage, tmp_path, monkeypatch)

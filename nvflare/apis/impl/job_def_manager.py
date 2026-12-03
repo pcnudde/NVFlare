@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Collection, Dict, List, Optional, Union
+from typing import Any, Callable, Collection, Dict, List, Optional, Tuple, Union
 
 from nvflare.apis.client_engine_spec import ClientEngineSpec
 from nvflare.apis.fl_context import FLContext
@@ -602,6 +602,29 @@ class SimpleJobDefManager(JobDefManagerSpec):
         self._scan(job_filter, fl_ctx)
         return job_filter.result
 
+    def scan_all_jobs(self, fl_ctx: FLContext) -> Tuple[List[Job], List[str]]:
+        """Gets all jobs, and tells which stored jobs are not among them.
+
+        For a caller that must not take a stored job that cannot be read for a job that does not exist.
+
+        Args:
+            fl_ctx (FLContext): FLContext information
+
+        Returns:
+            the jobs as ``get_all_jobs`` lists them, and the ids of the jobs that the same listing of the store
+            left out because their meta cannot be read. A job that was deleted during the listing is not among
+            the ids. A job that was left out is one of them when the store cannot tell whether it still exists.
+
+        A store that fails when it is asked whether a job that was left out still exists raises its error.
+        """
+        job_filter = _AllJobsFilter()
+        skipped_uris = self._scan(job_filter, fl_ctx)
+        store = self._get_job_store(fl_ctx)
+        unreadable_job_ids = [
+            pathlib.PurePath(uri).name for uri in skipped_uris if not self._confirmed_missing(store, uri)
+        ]
+        return job_filter.result, unreadable_job_ids
+
     def get_jobs_to_schedule(self, fl_ctx: FLContext) -> List[Job]:
         store = self._get_job_store(fl_ctx)
         job_filter = _ScheduleJobFilter(lambda info: self._tag_scheduled(store, info))
@@ -638,22 +661,31 @@ class SimpleJobDefManager(JobDefManagerSpec):
                 # The tag only saves later scans a meta read; a job that is gone is not listed again.
                 pass
 
-    def _scan(self, job_filter: _JobFilter, fl_ctx: FLContext, skip_tag=None):
+    def _scan(self, job_filter: _JobFilter, fl_ctx: FLContext, skip_tag=None) -> List[str]:
+        """Passes the listed jobs to the filter, until the filter ends the scan.
+
+        Returns: the listed uris that the filter did not get because the meta of the job could not be read
+        """
         store = self._get_job_store(fl_ctx)
         obj_uris = store.list_objects(self.uri_root, without_tag=skip_tag) or []
         self.log_debug(fl_ctx, f"objects to scan: {len(obj_uris)}")
 
+        skipped_uris = []
         for uri in obj_uris:
             jid = pathlib.PurePath(uri).name
             try:
                 job_uri = self.job_uri(jid)
                 meta = store.get_meta(job_uri)
+                if not isinstance(meta, dict) or not meta:
+                    raise ValueError("the meta is not a dict with content")
             except Exception as e:
                 # The job was deleted after the listing, or its meta cannot be read: the scan goes on without it.
                 self._warn_once_about_unreadable_job(jid, e, fl_ctx)
+                skipped_uris.append(uri)
                 continue
-            if meta and not job_filter.filter_job(JobInfo(meta, jid, job_uri)):
+            if not job_filter.filter_job(JobInfo(meta, jid, job_uri)):
                 break
+        return skipped_uris
 
     def _warn_once_about_unreadable_job(self, jid: str, error: Exception, fl_ctx: FLContext):
         if jid in self._unreadable_jobs:

@@ -21,9 +21,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from nvflare.apis.client import Client, ClientPropKey
+from nvflare.apis.fl_context import FLContext
+from nvflare.apis.impl.job_def_manager import SimpleJobDefManager
 from nvflare.apis.job_def import JobMetaKey
 from nvflare.apis.job_def_manager_spec import JobDefManagerSpec
+from nvflare.apis.storage import META
 from nvflare.apis.workspace import Workspace
+from nvflare.app_common.storages.filesystem_storage import FilesystemStorage
 from nvflare.fuel.hci.server.authz import PreAuthzReturnCode
 from nvflare.fuel.hci.server.constants import ConnProps
 from nvflare.private.fed.server.study_cmds import StudyCommandModule
@@ -565,6 +569,86 @@ class TestRemoveStudy:
         job.meta = {JobMetaKey.STUDY.value: study_name}
         engine.job_def_manager.get_all_jobs.return_value = [job]
         return engine
+
+    def _engine_with_job_store(self, tmp_path, monkeypatch):
+        """An engine whose job manager is the real one on a file store, and that manager."""
+        monkeypatch.delenv("NVFL_JOB_STORE_ROOT", raising=False)
+        storage = FilesystemStorage()
+        manager = SimpleJobDefManager(uri_root=str(tmp_path / "jobs"))
+        monkeypatch.setattr(manager, "_get_job_store", lambda fl_ctx: storage)
+        engine = self._engine_no_jobs()
+        engine.job_def_manager = manager
+        engine.new_context.return_value.__enter__.return_value = FLContext()
+        return engine, manager
+
+    @staticmethod
+    def _store_job(manager, study_name):
+        return manager.create({JobMetaKey.STUDY.value: study_name}, b"job content", FLContext())[
+            JobMetaKey.JOB_ID.value
+        ]
+
+    @staticmethod
+    def _damage_meta(manager, job_id):
+        with open(os.path.join(manager.job_uri(job_id), META), "w") as f:
+            f.write("{not json")
+
+    def test_remove_study_refuses_when_a_stored_job_cannot_be_read(self, tmp_path, monkeypatch):
+        engine, manager = self._engine_with_job_store(tmp_path, monkeypatch)
+        self._store_job(manager, "study2")
+        unreadable = sorted(self._store_job(manager, study_name) for study_name in ("study1", "study2"))
+        for job_id in unreadable:
+            self._damage_meta(manager, job_id)
+        conn = _FakeConnection(role="project_admin", org="project", engine=engine)
+
+        with _mutation_ctx_with_write_tracker(_REGISTRY_WITH_STUDY) as mock_write:
+            self._module().cmd_remove_study(conn, ["remove_study", "study1"])
+
+        mock_write.assert_not_called()
+        assert conn.last_reply["error_code"] == "STUDY_JOBS_UNREADABLE"
+        assert conn.last_reply["exit_code"] == 1
+        assert "2 stored job(s) cannot be read" in conn.last_reply["message"]
+        assert conn.last_reply["hint"] == f"Repair or delete in the job store: {', '.join(unreadable)}. Then retry."
+
+    def test_remove_study_names_a_bounded_number_of_unreadable_jobs(self):
+        engine = self._engine_no_jobs()
+        engine.job_def_manager = MagicMock(spec=SimpleJobDefManager)
+        engine.job_def_manager.scan_all_jobs.return_value = ([], [f"job-{n}" for n in range(7, 0, -1)])
+        conn = _FakeConnection(role="project_admin", org="project", engine=engine)
+
+        with _mutation_ctx_with_write_tracker(_REGISTRY_WITH_STUDY) as mock_write:
+            self._module().cmd_remove_study(conn, ["remove_study", "study1"])
+
+        mock_write.assert_not_called()
+        assert "7 stored job(s) cannot be read" in conn.last_reply["message"]
+        assert conn.last_reply["hint"] == (
+            "Repair or delete in the job store: job-1, job-2, job-3, job-4, job-5 and 2 more (see the server log). "
+            "Then retry."
+        )
+
+    def test_remove_study_reports_its_readable_jobs_before_the_unreadable_ones(self, tmp_path, monkeypatch):
+        engine, manager = self._engine_with_job_store(tmp_path, monkeypatch)
+        self._store_job(manager, "study1")
+        self._damage_meta(manager, self._store_job(manager, "study1"))
+        conn = _FakeConnection(role="project_admin", org="project", engine=engine)
+
+        with _mutation_ctx_with_write_tracker(_REGISTRY_WITH_STUDY) as mock_write:
+            self._module().cmd_remove_study(conn, ["remove_study", "study1"])
+
+        mock_write.assert_not_called()
+        assert conn.last_reply["error_code"] == "STUDY_HAS_JOBS"
+        assert "has 1 associated job(s)" in conn.last_reply["message"]
+
+    def test_remove_study_whose_job_store_has_only_readable_jobs_of_other_studies(self, tmp_path, monkeypatch):
+        engine, manager = self._engine_with_job_store(tmp_path, monkeypatch)
+        self._store_job(manager, "study2")
+        conn = _FakeConnection(role="project_admin", org="project", engine=engine)
+
+        with _mutation_ctx_with_write_tracker(_REGISTRY_WITH_STUDY) as mock_write:
+            self._module().cmd_remove_study(conn, ["remove_study", "study1"])
+
+        assert conn.last_reply == {"name": "study1", "removed": True}
+        [written] = mock_write.call_args_list
+        assert "study1" not in written.args[1]["studies"]
 
     def test_project_admin_removes_existing_study(self):
         engine = self._engine_no_jobs()

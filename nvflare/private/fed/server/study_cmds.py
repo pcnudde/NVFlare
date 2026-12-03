@@ -20,7 +20,9 @@ from typing import Dict, List, Tuple
 
 from nvflare.apis.client import ClientPropKey
 from nvflare.apis.fl_constant import AdminCommandNames
-from nvflare.apis.job_def import JobMetaKey
+from nvflare.apis.fl_context import FLContext
+from nvflare.apis.impl.job_def_manager import SimpleJobDefManager
+from nvflare.apis.job_def import Job, JobMetaKey
 from nvflare.apis.job_def_manager_spec import JobDefManagerSpec
 from nvflare.apis.utils.format_check import name_check
 from nvflare.fuel.hci.conn import Connection
@@ -37,6 +39,7 @@ from nvflare.security.study_registry import StudyRegistry, StudyRegistryService
 from .cmd_utils import CommandUtil
 
 _LOCK_TIMEOUT_SECS = 30.0
+_MAX_UNREADABLE_JOBS_NAMED = 5
 
 
 class _InvalidArgsError(ValueError):
@@ -66,6 +69,16 @@ def _study_parser(
     if include_user:
         parser.add_argument("user")
     return parser
+
+
+def _stored_jobs(job_def_manager: JobDefManagerSpec, fl_ctx: FLContext) -> Tuple[List[Job], List[str]]:
+    """Gets all jobs, and the ids of the stored jobs that the manager cannot read.
+
+    The built-in manager lists the jobs it can read. Any other manager lists every job or raises.
+    """
+    if isinstance(job_def_manager, SimpleJobDefManager):
+        return job_def_manager.scan_all_jobs(fl_ctx)
+    return job_def_manager.get_all_jobs(fl_ctx) or [], []
 
 
 class StudyCommandModule(CommandModule, CommandUtil):
@@ -504,6 +517,7 @@ class StudyCommandModule(CommandModule, CommandUtil):
                     "STUDY_ALREADY_EXISTS": "study_already_exists",
                     "INVALID_SITE": "invalid_site",
                     "STUDY_HAS_JOBS": "study_has_jobs",
+                    "STUDY_JOBS_UNREADABLE": "study_jobs_unreadable",
                 }.get(code, "mutation_rejected")
                 self._reply(conn, payload)
                 return
@@ -764,17 +778,29 @@ class StudyCommandModule(CommandModule, CommandUtil):
                 }
 
             job_def_manager = engine.job_def_manager
-            count = 0
+            jobs, unreadable_job_ids = [], []
             if isinstance(job_def_manager, JobDefManagerSpec):
                 with engine.new_context() as fl_ctx:
-                    for job in job_def_manager.get_all_jobs(fl_ctx) or []:
-                        if job.meta.get(JobMetaKey.STUDY.value) == parsed.study:
-                            count += 1
+                    jobs, unreadable_job_ids = _stored_jobs(job_def_manager, fl_ctx)
+            count = sum(1 for job in jobs if job.meta.get(JobMetaKey.STUDY.value) == parsed.study)
             if count > 0:
                 return {
                     "error_code": "STUDY_HAS_JOBS",
                     "message": f"Study '{parsed.study}' has {count} associated job(s) and cannot be removed.",
                     "hint": "Archive or delete the associated jobs before retrying.",
+                    "exit_code": 1,
+                }
+            if unreadable_job_ids:
+                named = sorted(unreadable_job_ids)[:_MAX_UNREADABLE_JOBS_NAMED]
+                others = len(unreadable_job_ids) - len(named)
+                more = f" and {others} more (see the server log)" if others else ""
+                return {
+                    "error_code": "STUDY_JOBS_UNREADABLE",
+                    "message": (
+                        f"Study '{parsed.study}' cannot be removed: {len(unreadable_job_ids)} stored job(s) cannot "
+                        "be read, so it is not known whether the study has associated jobs."
+                    ),
+                    "hint": f"Repair or delete in the job store: {', '.join(named)}{more}. Then retry.",
                     "exit_code": 1,
                 }
             del studies[parsed.study]

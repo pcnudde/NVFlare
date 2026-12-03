@@ -369,6 +369,19 @@ def test_remove_study_rejected_while_associated_jobs_exist(study_audit):
     assert "reason=study_has_jobs" in case.records()[0]["message"]
 
 
+def test_remove_study_rejected_while_a_stored_job_cannot_be_read(study_audit):
+    from nvflare.apis.impl.job_def_manager import SimpleJobDefManager
+
+    case = study_audit
+    manager = MagicMock(spec=SimpleJobDefManager)
+    manager.scan_all_jobs.return_value = ([], ["2f9c1f0a-6a53-4f0e-9d5b-0c3e7a1b8d42"])
+    case.engine.job_def_manager = manager
+    case.module.cmd_remove_study(case.connection, ["remove_study", "study1"])
+    assert "study1" in json.loads(case.registry_path.read_text())["studies"]
+    assert _actions(case.records()) == ["study.remove.rejected"]
+    assert "reason=study_jobs_unreadable" in case.records()[0]["message"]
+
+
 def test_remove_study_applied_after_registry_write_and_reload(study_audit):
     case = study_audit
     case.module.cmd_remove_study(case.connection, ["remove_study", "study1"])
