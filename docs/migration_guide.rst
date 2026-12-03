@@ -129,10 +129,14 @@ Constants removed from ``nvflare.apis.fl_constant``:
 - ``ServerCommandKey`` loses ``COMMAND``, ``FL_CONTEXT``, ``TASK_ID``,
   ``AUX_REPLY``, ``COLLECTOR`` and ``TURN_TO_COLD``.
 - ``ReservedTopic`` loses ``ABORT_ASK``.
-- ``RunProcessKey`` loses ``LISTEN_PORT`` and ``CONNECTION``.
+- The class ``RunProcessKey`` is removed. Its members were the keys of the
+  job tables of the server and client parent processes, which are removed as
+  well.
 - ``FLContextKey`` loses ``SNAPSHOT``.
-- ``ConfigVarName`` loses ``DEAD_CLIENT_CHECK_LEAD_TIME``. The job setting
-  ``dead_client_check_lead_time`` is ignored (see
+- ``ConfigVarName`` loses ``DEAD_CLIENT_CHECK_LEAD_TIME``,
+  ``STRICT_START_JOB_REPLY_CHECK`` and ``CLIENT_OUTCOME_WAIT_TIMEOUT``. The
+  settings ``dead_client_check_lead_time``, ``strict_start_job_reply_check``
+  and ``client_outcome_wait_timeout`` are ignored (see
   :ref:`job_lifecycle_behavior_changes`).
 
 The ``delete_workspace`` admin command was disabled: the server never
@@ -144,6 +148,18 @@ is kept.
 
 ``RunStatus`` (``nvflare.apis.job_def``) loses ``APPROVED``. No FLARE code
 set or read this status.
+
+``Job`` (``nvflare.apis.job_def``) loses the attributes ``run_aborted``,
+``dispatcher_id``, ``dispatch_time``, ``submit_time`` and ``run_record``.
+The server set ``run_aborted`` on its own copy of a running job that was
+told to stop; the reason a run ended is now stored in the job meta under
+``JobMetaKey.END_CAUSE``. The other four were always ``None``; the submit
+time of a job is in its meta (``JobMetaKey.SUBMIT_TIME``).
+
+``JobMetaKey`` no longer has the member ``RESOURCE_PARTICIPANTS`` of
+pre-release 2.10 versions, and the server no longer writes the
+``resource_participants`` key to the job meta. The clients that deployed the
+app of a job are stored under ``JobMetaKey.JOB_CLIENTS``.
 
 ``nvflare.apis.job_def`` gains ``is_terminal_job_status(status)``, the one rule
 for "this job has ended": the status starts with ``FINISHED`` or is one of the
@@ -367,6 +383,14 @@ could reach:
   ``snapshot_location``. Each was assigned once and never read.
 - ``BaseServer`` loses the attribute ``executor``. It was always ``None``, and
   ``BaseServer.fl_shutdown`` no longer shuts it down.
+- ``BaseServer`` loses the attribute ``lock``. Nothing in the server takes
+  it any more; a subclass that used it creates its own lock.
+- ``nvflare.private.fed.server.admin.check_client_replies`` loses the
+  ``strict`` argument and always checks the way ``strict=True`` did: it
+  returns the names of the sites that did not answer, and raises for a site
+  whose reply is missing from the list, has a return code other than OK or
+  has a body that starts with the error prefix (was, without ``strict``: an
+  empty list, and only an error-prefix body raised).
 - The ``BaseServer.shutdown`` flag is replaced by the event
   ``BaseServer._stop_event``. Code that set the flag to stop the server calls
   ``fl_shutdown()`` or ``FederatedServer.close()``.
@@ -407,6 +431,12 @@ could reach:
   in 2.10) no longer has the class attribute ``closed_unknown_cancel_ok``
   of pre-release versions. Every task service settles a cancel of an unknown
   attempt of a job whose task admission is closed.
+- ``ResourceStatsCoordinator``
+  (``nvflare.private.fed.resource_stats.coordinator``, new in 2.10) no
+  longer has ``has_job``, ``has_missing_client_reports`` and the
+  ``reset_existing`` argument of ``start_job`` of pre-release versions.
+  ``start_job`` for a job that is already registered returns when the client
+  names and the run folder are the same, and raises otherwise.
 
 .. _job_lifecycle_behavior_changes:
 

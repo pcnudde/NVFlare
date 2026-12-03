@@ -379,16 +379,6 @@ class SnapshotKey:
     JOB_CLIENTS = "_job_clients"
 
 
-class RunProcessKey:
-    JOB_HANDLE = "_job_launcher"
-    STATUS = "_status"
-    JOB_ID = "_job_id"
-    PARTICIPANTS = "_participants"
-    PROCESS_FINISHED = "_process_finished"
-    PROCESS_EXE_ERROR = "_process_exe_error"
-    PROCESS_RETURN_CODE = "_process_return_code"
-
-
 class SystemComponents:
 
     JOB_SCHEDULER = "job_scheduler"
@@ -569,14 +559,8 @@ class ConfigVarName:
     # server: wait this long since client death report before treating the client as dead/disconnected
     DEAD_CLIENT_GRACE_PERIOD = "dead_client_grace_period"
 
-    # server: require all start-job replies to be non-timeout and OK before considering the run started
-    STRICT_START_JOB_REPLY_CHECK = "strict_start_job_reply_check"
-
     # server: require prior positive job observation before reporting "missing job on client" as dead-job
     SYNC_CLIENT_JOBS_REQUIRE_PREVIOUS_REPORT = "sync_client_jobs_require_previous_report"
-
-    # server: max time to wait for client terminal outcomes after the server process exits
-    CLIENT_OUTCOME_WAIT_TIMEOUT = "client_outcome_wait_timeout"
 
     # server: validity in days of the per-job certificates issued at job deploy
     JOB_CERT_VALID_DAYS = "job_cert_valid_days"

@@ -83,7 +83,6 @@ class JobMetaKey(str, Enum):
     CUSTOM_PROPS = "custom_props"
     EDGE_METHOD = "edge_method"
     JOB_CLIENTS = "job_clients"  # clients that participated the job
-    RESOURCE_PARTICIPANTS = "resource_participants"  # server-owned expected client names for resource coverage
     STUDY = "study"
     JOB_LAUNCHER_SPEC = "launcher_spec"
     JOB_OUTPUTS_STORED = "job_outputs_stored"  # set by the server: the outputs are stored apart from the workspace
@@ -217,14 +216,6 @@ class Job:
         self.required_sites = required_sites
         if not self.required_sites:
             self.required_sites = []
-
-        self.dispatcher_id = None
-        self.dispatch_time = None
-
-        self.submit_time = None
-
-        self.run_record = None  # job id, dispatched time/UUID, finished time, completion code (normal, aborted)
-        self.run_aborted = False
 
     def get_deployment(self) -> dict[str, list[str]]:
         """Returns the deployment configuration.

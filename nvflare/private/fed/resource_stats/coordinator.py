@@ -136,31 +136,11 @@ class ResourceStatsCoordinator:
         # for one job never blocks reports for an unrelated job.
         self._jobs_lock = threading.Lock()
 
-    def has_job(self, job_id: str) -> bool:
-        with self._jobs_lock:
-            return job_id in self._jobs
-
-    def has_missing_client_reports(self, job_id: str) -> bool:
-        state = self._get_job_state(job_id)
-        if state is None:
-            return False
-        with state.lock:
-            return not state.closed and any(
-                role == "client" and name not in state.disabled and name not in state.accepted
-                for name, role in state.expected.items()
-            )
-
     def _get_job_state(self, job_id: str) -> _JobState | None:
         with self._jobs_lock:
             return self._jobs.get(job_id)
 
-    def start_job(
-        self,
-        job_id: str,
-        client_names: Iterable[str],
-        run_dir: str | Path,
-        reset_existing: bool = False,
-    ) -> None:
+    def start_job(self, job_id: str, client_names: Iterable[str], run_dir: str | Path) -> None:
         if not isinstance(job_id, str) or not JOB_ID_PATTERN.fullmatch(job_id):
             raise ValueError("job_id has invalid resource-statistics syntax")
         expected = {"server": "server"}
@@ -192,7 +172,7 @@ class ResourceStatsCoordinator:
 
             if created:
                 try:
-                    self._prepare_job_directory(run_dir, reset_existing)
+                    self._prepare_job_directory(run_dir)
                 except Exception:
                     state.closed = True
                     with self._jobs_lock:
@@ -210,35 +190,13 @@ class ResourceStatsCoordinator:
                 with self._jobs_lock:
                     if self._jobs.get(job_id) is not state:
                         continue
-                if not reset_existing:
-                    if state.expected != expected or state.run_dir != run_dir:
-                        raise RuntimeError(f"resource participants already registered differently for job {job_id}")
-                    return
-
-                state.closed = True
-                try:
-                    self._prepare_job_directory(run_dir, reset_existing=True)
-                except Exception:
-                    with self._jobs_lock:
-                        if self._jobs.get(job_id) is state:
-                            self._jobs.pop(job_id, None)
-                    raise
-                state.run_dir = run_dir
-                state.expected = expected
-                state.disabled.clear()
-                state.accepted.clear()
-                state.accepted_bytes = 0
-                state.summary_bytes = summary_bytes
-                state.invalid_at.clear()
-                state.finalized = False
-                state.closed = False
+                if state.expected != expected or state.run_dir != run_dir:
+                    raise RuntimeError(f"resource participants already registered differently for job {job_id}")
                 return
 
     @classmethod
-    def _prepare_job_directory(cls, run_dir: Path, reset_existing: bool) -> None:
+    def _prepare_job_directory(cls, run_dir: Path) -> None:
         run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if reset_existing:
-            cls._reset_resource_directory(run_dir)
         directory_fd = cls._open_resource_directory(run_dir)
         os.close(directory_fd)
 

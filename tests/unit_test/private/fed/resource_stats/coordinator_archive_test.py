@@ -122,7 +122,8 @@ def test_accept_is_idempotent_and_finalized_bundle_reads_from_workspace(started_
     assert reader.read_resource_summary() == summary
     assert reader.read_participant_summary("site-1") == _participant()
     coordinator.forget_job("job-1")
-    assert not coordinator.has_job("job-1")
+    # A job that is still registered refuses other participant names.
+    coordinator.start_job("job-1", ["site-2"], run_dir)
 
 
 def test_summary_write_failure_occurs_at_finalization_not_acceptance(started_job):
@@ -183,36 +184,6 @@ def test_disable_clients_marks_participant_disabled_and_rejects_later_reports(tm
     statuses = {entry["participant_name"]: entry["status"] for entry in summary["participants"]}
     assert statuses["site-2"] == "disabled"
     assert statuses["site-1"] == "missing"
-
-
-def test_restore_registration_purges_untrusted_pre_restart_reports(tmp_path):
-    run_dir = tmp_path / "run_job-1"
-    stale = run_dir / "resource_stats" / "participants" / "site-1.json"
-    stale.parent.mkdir(parents=True)
-    stale.write_bytes(canonical_json_bytes(_participant()))
-
-    coordinator = ResourceStatsCoordinator()
-    coordinator.start_job("job-1", ["site-1"], run_dir, reset_existing=True)
-
-    assert not stale.exists()
-    summary = coordinator.finalize_job("job-1")
-    site = next(entry for entry in summary["participants"] if entry["participant_name"] == "site-1")
-    assert site["status"] == "missing"
-
-
-def test_restore_registration_replaces_existing_in_memory_ledger(started_job):
-    coordinator, run_dir = started_job
-    report = canonical_json_bytes(_participant())
-    assert (
-        coordinator.accept_resource_report("job-1", "site-1", {"participant_summary": report})
-        == RESOURCE_REPORT_ACCEPTED
-    )
-
-    coordinator.start_job("job-1", ["site-1"], run_dir, reset_existing=True)
-    summary = coordinator.finalize_job("job-1")
-
-    site = next(entry for entry in summary["participants"] if entry["participant_name"] == "site-1")
-    assert site["status"] == "missing"
 
 
 def test_duplicate_registration_rejects_different_expected_participants(started_job):
@@ -390,8 +361,6 @@ def test_summary_budget_preserves_accepted_reports_and_roster(tmp_path, monkeypa
     assert reader.read_participant_summary("site-1") == reports[0]
     if spare == 0:
         assert reader.read_participant_summary("site-2") == reports[1]
-    coordinator.start_job("job-1", names, tmp_path, reset_existing=True)
-    assert accept("job-1", "site-1", {"participant_summary": payloads[0]}) == RESOURCE_REPORT_ACCEPTED
 
 
 def test_finalizing_one_job_does_not_block_report_for_another_job(tmp_path):

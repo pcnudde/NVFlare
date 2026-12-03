@@ -570,7 +570,7 @@ def test_transport_logs_the_reason_that_a_request_to_a_site_states(timeline):
 
 
 def all_answered_without_error(replies):
-    return check_client_replies(replies, list(SITES), "send the request", strict=True) == []
+    return check_client_replies(replies, list(SITES), "send the request") == []
 
 
 def test_transport_sites_answer_what_the_server_takes_as_success(timeline):
@@ -633,7 +633,7 @@ def test_transport_silent_site_sends_no_reply_which_the_server_takes_as_a_timeou
     replies = site_replies(transport, TrainingTopic.START_JOB)
 
     assert [reply.reply is None for reply in replies] == [False, True]
-    assert check_client_replies(replies, list(SITES), "start the job", strict=True) == ["site-2"]
+    assert check_client_replies(replies, list(SITES), "start the job") == ["site-2"]
     assert [sent["site"] for sent in transport.sent(f"cp:{TrainingTopic.START_JOB}")] == list(SITES)
     # Only that kind of request is not answered.
     assert all_answered_without_error(site_replies(transport, TrainingTopic.ABORT))

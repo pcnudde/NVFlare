@@ -18,7 +18,6 @@ import os
 import socket
 import threading
 import time
-from threading import Lock
 from typing import Dict, Optional
 
 import nvflare
@@ -163,7 +162,6 @@ class BaseServer:
 
         self.cell = None
         self.admin_server = None
-        self.lock = Lock()
         self.shutdown_period = shutdown_period
 
         self._stop_event = threading.Event()

@@ -496,27 +496,12 @@ def test_parent_rejects_unknown_command(parent_command_server):
     assert parent_command_server.engine.job_runner.mock_calls == []
 
 
-@pytest.mark.parametrize("held_by_another_thread", [False, True])
-def test_base_server_close_leaves_lock_alone(held_by_another_thread, caplog):
+def test_base_server_close_only_logs_server_off(caplog):
     server = BaseServer()
     caplog.set_level(logging.INFO, logger=server.logger.name)
-    holding = Event()
-    release = Event()
 
-    def hold_lock():
-        with server.lock:
-            holding.set()
-            assert release.wait(WAIT_TIMEOUT), "holder was never released"
+    assert server.close() == 0
 
-    with ThreadGroup(release) as threads:
-        if held_by_another_thread:
-            threads.start(hold_lock)
-            assert holding.wait(WAIT_TIMEOUT), "holder did not take the server lock"
-
-        assert server.close() == 0
-        assert server.lock.locked() == held_by_another_thread
-
-    assert not server.lock.locked()
     assert [record.getMessage() for record in caplog.records if record.name == server.logger.name] == ["server off"]
 
 
@@ -1258,7 +1243,6 @@ class TestFederatedServer:
     @pytest.mark.parametrize("secure", [False, True])
     def test_server_registers_auth_or_transit_filter_and_secure_disconnect_cleanup(self, secure):
         server = object.__new__(FederatedServer)
-        server.lock = MagicMock()
         server.cell = MagicMock()
         server.engine = MagicMock()
         server._register_cellnet_cbs = MagicMock()

@@ -409,7 +409,7 @@ def _sort_start_replies(
             silent.add(site)
             continue
         try:
-            unanswered = check_client_replies([reply], [site], f"start job ({job_id})", strict=True)
+            unanswered = check_client_replies([reply], [site], f"start job ({job_id})")
         except RuntimeError:
             refused[site] = _error_text(reply.reply)
             continue

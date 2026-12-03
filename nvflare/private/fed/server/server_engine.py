@@ -804,7 +804,7 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             client_reply = replies_by_site.get(site_name)
             try:
                 timed_out = check_client_replies(
-                    [client_reply] if client_reply else [], [site_name], "cancel resources", strict=True
+                    [client_reply] if client_reply else [], [site_name], "cancel resources"
                 )
             except RuntimeError as e:
                 self.logger.error(f"resource cancellation for {site_name} was not acknowledged: {e}")
