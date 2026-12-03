@@ -83,6 +83,7 @@ ABORTED = RunStatus.FINISHED_ABORTED.value
 EXECUTION_EXCEPTION = RunStatus.FINISHED_EXECUTION_EXCEPTION.value
 ABNORMAL = RunStatus.FINISHED_ABNORMAL.value
 FAILED_TO_RUN = RunStatus.FAILED_TO_RUN.value
+ABANDONED = RunStatus.ABANDONED.value
 
 END_CAUSE = JobMetaKey.END_CAUSE.value
 SJ_EXIT = JobMetaKey.SJ_EXIT.value
@@ -260,15 +261,35 @@ def test_abort_of_a_reported_server_job_kills_it_and_keeps_the_verdict(rig):
     assert rig.meta(job_id)[END_CAUSE]["reason"] == "runner_failed: workflow failed"
 
 
-def test_stop_of_a_stored_running_job_without_record_is_an_error(rig):
-    orphans = [rig.store.add(RunStatus.RUNNING), rig.store.add(RunStatus.DISPATCHED)]
+def test_request_stop_reconciles_untracked_job(rig):
+    # Jobs that an earlier server parent left: stored as running or dispatched, tracked by nobody.
+    orphans = {rig.store.add(RunStatus.RUNNING): RUNNING, rig.store.add(RunStatus.DISPATCHED): DISPATCHED}
 
-    for job_id, status in zip(orphans, (RUNNING, DISPATCHED)):
-        with pytest.raises(RuntimeError, match=f"job {job_id} is stored {status} but not tracked by this server"):
-            rig.stop(job_id)
+    for job_id, left_as in orphans.items():
+        assert rig.stop(job_id) == StopResult(StopKind.ALREADY_FINISHED, ABANDONED, ABANDONED)
 
-    assert [rig.status(job_id) for job_id in orphans] == [RUNNING, DISPATCHED]
-    assert rig.registry.views() == []
+        assert rig.history(job_id) == [left_as, ABANDONED]
+        # The stop is not the end cause of a job that nobody was there to stop.
+        assert rig.meta(job_id)[END_CAUSE] == {
+            "status": ABANDONED,
+            "reason": f"server restarted while the job was {left_as}",
+            "source": CauseSource.BOOT.value,
+            "time": rig.wall(),
+        }
+    assert rig.registry.views() == [] and rig.events.fired == [] and rig.transport.sent() == []
+
+
+def test_request_stop_of_an_untracked_job_with_a_stored_archive_answers_from_its_stored_end_cause(rig):
+    cause = EndCause(RunStatus.FINISHED_COMPLETED, "workflows_done", CauseSource.SJ_REPORT, rig.wall())
+    job_id = rig.store.add(RunStatus.RUNNING, **cause.to_meta(), **archive_meta(ArchiveState.STORED))
+
+    # The job is taken over to be closed: its outcome is the stored one, and the stop does not change it.
+    assert rig.stop(job_id) == StopResult(StopKind.ALREADY_ENDING, RUNNING, COMPLETED)
+    assert rig.view(job_id).boot and rig.view(job_id).stop_requested
+
+    assert rig.run_close() == 1
+    assert rig.history(job_id) == [RUNNING, COMPLETED]
+    assert rig.stop(job_id) == StopResult(StopKind.ALREADY_FINISHED, COMPLETED, COMPLETED)
 
 
 def test_stop_request_whose_store_fails_changes_nothing(rig):

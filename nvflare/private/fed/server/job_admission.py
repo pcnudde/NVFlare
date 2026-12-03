@@ -66,6 +66,7 @@ from nvflare.private.fed.server.job_record import (
     Deployed,
     Done,
     Drop,
+    EndCause,
     JobRecord,
     LaunchSJ,
     Site,
@@ -483,6 +484,8 @@ class JobAdmission:
         """Admits at most one job."""
         runner, fl_ctx = self._runner, self._fl_ctx
         engine, scheduler = runner.engine, runner.scheduler
+        # First, whatever ends the pass: no site is connected when a server starts, and admission can be closed.
+        runner.retry_unreconciled(fl_ctx)
         if not runner.registry.accepts_claims() or scheduler is None or not engine.get_clients():
             return PassResult.IDLE
         job_manager = self._job_manager()
@@ -514,11 +517,18 @@ class JobAdmission:
             claimed = self._job_manager().transition_status(
                 job_id, RunStatus.SUBMITTED, RunStatus.DISPATCHED, fl_ctx, extra_meta=claim_meta(job)
             )
+        except Exception:
+            # The status may be written all the same: then nothing tracks a job that is stored as dispatched.
+            runner.note_unreconciled(job_id)
+            raise
         finally:
             step = runner._dispatch(job_id, Claimed(claimed))
             if isinstance(step, Drop):
                 logger.info(f"Job: {job_id} is no longer waiting to be run. It won't be deployed.")
                 self._cancel_reservations(job_id, sites, client_sites, fl_ctx)
+                if step.stop is not None:
+                    # The stop was accepted on the record that is gone now: it is carried out on the queued job.
+                    self._guarded(job_id, "stop the queued job", self._stop_queued_job, job_id, step.stop, fl_ctx)
 
         while not isinstance(step, (Done, Drop)):
             try:
@@ -597,6 +607,14 @@ class JobAdmission:
             self._guarded(job_id, "remove the run folder", self._remove_run_dir, job_id)
         self._guarded(job_id, "store the deploy detail", self._store_deploy_detail, job_id, fl_ctx)
         return self._runner._dispatch(job_id, Unwound())
+
+    def _stop_queued_job(self, job_id: str, stop: EndCause, fl_ctx: FLContext) -> None:
+        """Ends a job that is still queued with the cause of a stop request. Any other job is left as it is."""
+        stopped = self._job_manager().transition_status(
+            job_id, RunStatus.SUBMITTED, stop.status, fl_ctx, extra_meta=stop.to_meta()
+        )
+        if stopped:
+            logger.info(f"Job: {job_id} ends as {stop.status.value} ({stop.source.value}): {stop.reason}")
 
     def _register_resource_stats(self, job_id: str, client_sites: List[str]) -> bool:
         """Returns whether resource statistics are collected for the job. They are optional: never raises."""

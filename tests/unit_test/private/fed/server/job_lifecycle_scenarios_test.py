@@ -244,7 +244,6 @@ def test_delete_during_admission_keeps_admission_alive(sp, step):
     assert sp.status(follower) == RUNNING
 
 
-@pytest.mark.xfail(strict=True, reason="C6")
 def test_abort_then_shutdown_then_boot_publishes_aborted(sp):
     job = run_job(sp)
 
@@ -259,7 +258,6 @@ def test_abort_then_shutdown_then_boot_publishes_aborted(sp):
     assert sp.status(job) is None
 
 
-@pytest.mark.xfail(strict=True, reason="A7")
 def test_boot_marks_untracked_jobs_abandoned(sp):
     running = run_job(sp, "running")
     sp.hold("start_clients")
@@ -416,7 +414,6 @@ def test_client_loss_after_a_completed_report_keeps_completed(sp, lose):
     assert sp.events(job) == [STARTED, ENDED]
 
 
-@pytest.mark.xfail(strict=True, reason="I7")
 def test_cc_shutdown_then_boot_publishes_aborted(sp):
     job = run_job(sp)
 
@@ -426,14 +423,7 @@ def test_cc_shutdown_then_boot_publishes_aborted(sp):
     assert sp.history(job) == [SUBMITTED, DISPATCHED, RUNNING, FINISHED_ABORTED]
 
 
-@pytest.mark.parametrize(
-    "stage",
-    [
-        pytest.param("report_wait", marks=pytest.mark.xfail(strict=True, reason="M5")),
-        pytest.param("archive", marks=pytest.mark.xfail(strict=True, reason="M5")),
-        pytest.param("publish", marks=pytest.mark.xfail(strict=True, reason="M5")),
-    ],
-)
+@pytest.mark.parametrize("stage", ["report_wait", "archive", "publish"])
 def test_shutdown_during_finalization_is_recovered(sp, stage):
     job = run_job(sp)
     sp.sj_report(job, COMPLETED)

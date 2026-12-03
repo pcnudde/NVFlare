@@ -72,6 +72,7 @@ DISPATCHED = RunStatus.DISPATCHED.value
 RUNNING = RunStatus.RUNNING.value
 ABORTED = RunStatus.FINISHED_ABORTED.value
 FAILED_TO_RUN = RunStatus.FAILED_TO_RUN.value
+ABANDONED = RunStatus.ABANDONED.value
 
 THREE_SITES = ("site-1", "site-2", "site-3")
 
@@ -384,6 +385,74 @@ def test_job_stopped_during_its_claim_gets_no_deploy_detail_of_the_job_before_it
     assert rig.history(job_id) == [SUBMITTED, DISPATCHED, ABORTED]
     assert rig.told(DEPLOY, job_id) == []
     assert JobMetaKey.JOB_DEPLOY_DETAIL.value not in rig.meta(job_id)
+
+
+def _pass_whose_claim_write_raises(rig, monkeypatch, written, during=lambda: None):
+    """Run an admission pass in which the status write of the claim raises, after the write when ``written``."""
+    transition_status = rig.store._manager.transition_status
+
+    def write_and_raise(jid, expected, new, fl_ctx, extra_meta=None):
+        if new != RunStatus.DISPATCHED:
+            return transition_status(jid, expected, new, fl_ctx, extra_meta=extra_meta)
+        if written:
+            assert transition_status(jid, expected, new, fl_ctx, extra_meta=extra_meta)
+        during()
+        raise OSError("store down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.store._manager, "transition_status", write_and_raise)
+        # A wait for something that does not happen ends when its time is over.
+        patch.setattr(rig.registry, "_wait_until", lambda deadline: rig.clock.advance(deadline - rig.clock.monotonic()))
+        return rig.runner.admission._guarded_pass()
+
+
+@pytest.mark.parametrize("written", [False, True], ids=["not_written", "written"])
+def test_claim_whose_status_write_raises_is_settled_by_the_next_pass(rig, monkeypatch, caplog, written):
+    job_id = rig.submit()
+
+    assert _pass_whose_claim_write_raises(rig, monkeypatch, written) is PassResult.PENDING
+
+    # Nothing tracks the job, whatever its stored status is now, and its sites got their resources back.
+    assert "job admission pass failed: OSError: store down" in caplog.text
+    assert rig.registry.views() == [] and _cancelled(rig) == list(rig.sites)
+    assert rig.status(job_id) == (DISPATCHED if written else SUBMITTED)
+
+    if written:
+        # A job that is stored as dispatched and that no server tracks would stay so for good.
+        assert rig.admit() is PassResult.IDLE
+        assert rig.history(job_id) == [SUBMITTED, DISPATCHED, ABANDONED]
+        assert rig.meta(job_id)[JobMetaKey.END_CAUSE.value]["source"] == CauseSource.BOOT.value
+        assert rig.sent(DEPLOY) == [] and rig.server_jobs == {}
+    else:
+        assert rig.admit() is PassResult.ADMITTED
+        assert rig.history(job_id) == [SUBMITTED, DISPATCHED, RUNNING]
+
+
+@pytest.mark.parametrize("written", [False, True], ids=["not_written", "written"])
+def test_stop_accepted_during_a_claim_whose_status_write_raises_is_carried_out(rig, monkeypatch, written):
+    job_id = rig.submit()
+    asked_at, accepted = rig.wall(), []
+
+    # The write takes longer than a stop request waits for the outcome of the claim.
+    result = _pass_whose_claim_write_raises(rig, monkeypatch, written, lambda: accepted.append(rig.stop(job_id)))
+
+    assert result is PassResult.PENDING
+    assert accepted == [StopResult(StopKind.STOP_ACCEPTED, SUBMITTED, ABORTED)]
+    assert rig.registry.views() == [] and _cancelled(rig) == list(rig.sites)
+    assert rig.admit() is PassResult.IDLE
+    if written:
+        assert rig.history(job_id) == [SUBMITTED, DISPATCHED, ABANDONED]
+    else:
+        # The job is still queued: it is stopped as a queued job is, with the cause of the request.
+        assert rig.history(job_id) == [SUBMITTED, ABORTED]
+        assert rig.meta(job_id)[JobMetaKey.END_CAUSE.value] == {
+            "status": ABORTED,
+            "reason": "aborted by admin",
+            "source": CauseSource.ADMIN_ABORT.value,
+            "time": asked_at,
+        }
+    assert rig.sent(DEPLOY) == [] and rig.server_jobs == {}
+    assert [event for event, jid, _ in rig.events.fired if jid == job_id] == []
 
 
 # Deploy

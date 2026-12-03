@@ -316,6 +316,17 @@ def _race(*calls):
     return results
 
 
+def test_job_store_root_of_the_environment_can_be_listed_before_a_job_is_stored(tmp_path, monkeypatch, fl_ctx):
+    monkeypatch.setenv("NVFL_JOB_STORE_ROOT", str(tmp_path / "store" / "jobs"))
+    manager = SimpleJobDefManager(uri_root=str(tmp_path / "configured"))
+    monkeypatch.setattr(manager, "_get_job_store", lambda fl_ctx: FilesystemStorage())
+
+    assert manager.get_all_jobs(fl_ctx) == []
+    job_id = _new_job(manager, fl_ctx)
+    assert manager.job_uri(job_id) == str(tmp_path / "store" / "jobs" / job_id)
+    assert [job.job_id for job in manager.get_all_jobs(fl_ctx)] == [job_id]
+
+
 def test_scan_skips_job_deleted_after_listing(tmp_path, monkeypatch, fl_ctx):
     storage = _StorageLosingAJobAfterListing()
     manager = _manager_on(storage, tmp_path, monkeypatch)

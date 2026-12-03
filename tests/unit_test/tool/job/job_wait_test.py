@@ -243,6 +243,22 @@ class TestJobWait:
         assert data["error_code"] == "JOB_FAILED"
         assert data["data"]["status"] == "FAILED"
 
+    def test_job_abandoned_by_a_server_restart_exits_1(self, capsys):
+        from nvflare.tool.job.job_cli import cmd_job_wait
+
+        mock_sess = MagicMock()
+        mock_sess.wait_for_job.return_value = _make_meta("FINISHED:ABANDONED")
+
+        with _session_ctx(mock_sess):
+            with pytest.raises(SystemExit) as exc_info:
+                cmd_job_wait(_make_args())
+
+        assert exc_info.value.code == 1
+        data = json.loads(capsys.readouterr().out)
+        assert data["status"] == "error"
+        assert data["error_code"] == "JOB_ABANDONED"
+        assert data["data"]["status"] == "FINISHED:ABANDONED"
+
     def test_forwards_study_and_wait_options_to_session(self):
         from nvflare.tool.job.job_cli import cmd_job_wait
 

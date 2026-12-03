@@ -14,10 +14,13 @@
 
 """The job lifecycle fakes must behave as the tests built on them assume."""
 
+import io
+import logging
 import os
 import threading
 import time
 import uuid
+import zipfile
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -54,6 +57,7 @@ from tests.job_lifecycle_test_utils import (
     SPScenario,
     StoreProbe,
     Timeline,
+    job_content,
     run_close,
     run_due,
 )
@@ -303,6 +307,22 @@ def test_store_probe_adds_a_job_in_the_given_status_that_the_real_manager_reads(
     assert [job.job_id for job in store.get_jobs_by_status(RunStatus.RUNNING, fl_ctx)] == [running]
     assert store.history(queued) == ["SUBMITTED"]
     assert store.history(running) == ["RUNNING"]
+
+
+def test_store_probe_adds_a_job_whose_content_the_real_manager_reads(store):
+    fl_ctx = FLContext()
+    content = job_content({"app/config/config_fed_server.json": "{}", "app/custom/trainer.py": "pass"}, folder="demo")
+
+    job_id = store.add(RunStatus.RUNNING, content=content, **{JobMetaKey.JOB_FOLDER_NAME.value: "demo"})
+    unreadable = store.add(RunStatus.RUNNING, **{JobMetaKey.JOB_FOLDER_NAME.value: "demo"})
+
+    app = store.get_app(store.get_job(job_id, fl_ctx), "app", fl_ctx)
+    with zipfile.ZipFile(io.BytesIO(app)) as archive:
+        files = sorted(info.filename for info in archive.infolist() if not info.is_dir())
+    assert files == ["config/config_fed_server.json", "custom/trainer.py"]
+    # The default content is no job definition.
+    with pytest.raises(Exception):
+        store.get_app(store.get_job(unreadable, fl_ctx), "app", fl_ctx)
 
 
 def test_store_probe_records_each_status_the_real_manager_stores(store, timeline):
@@ -793,6 +813,26 @@ def rig(tmp_path, monkeypatch):
         rig.close()
 
 
+def test_rig_holds_the_workspace_from_its_boot_until_it_is_closed(tmp_path, monkeypatch):
+    first = RunnerRig(tmp_path, monkeypatch, sites=SITES)
+    later = []
+    try:
+        first.boot()
+        left_running = first.run_job()
+        # A rig on the same folder is the next server parent on that job store and workspace.
+        later.append(RunnerRig(tmp_path, monkeypatch, sites=SITES))
+        with pytest.raises(RuntimeError, match="another server process is using workspace"):
+            later[0].boot()
+        assert later[0].status(left_running) == RunStatus.RUNNING
+
+        first.close()
+        later[0].boot()
+        assert later[0].status(left_running) == RunStatus.ABANDONED
+    finally:
+        for rig in (first, *later):
+            rig.close()
+
+
 def test_rig_does_nothing_and_moves_no_time_until_the_test_acts(rig):
     job_id = rig.submit()
     started = time.monotonic()
@@ -993,16 +1033,20 @@ def test_scenario_holds_the_server_stop_of_an_accepted_shutdown(scenario):
     assert [sent["job_id"] for sent in scenario.sent(SJ_ABORT)] == [job_id]
 
 
-def test_scenario_reboot_ends_the_server_process_before_it_does_anything_more(scenario):
+def test_scenario_reboot_ends_the_server_process_before_it_does_anything_more(scenario, caplog):
     job_id = run_job(scenario)
     gate = scenario.hold("publish")
     end_job(scenario, job_id)
     assert gate.entered.is_set()
 
-    scenario.reboot()
+    with caplog.at_level(logging.INFO):
+        scenario.reboot()
 
     assert gate.release.is_set()
-    assert scenario.history(job_id)[-1] == RunStatus.RUNNING
+    # The old process wrote nothing more: the new one found the job as it was held, and gave it its final status.
+    assert f"job {job_id}: stored as RUNNING and not tracked by this server: closing it as" in caplog.text
+    assert scenario.history(job_id)[-2:] == [RunStatus.RUNNING, RunStatus.FINISHED_COMPLETED]
+    assert scenario.timeline.kinds(job_id=job_id).count(WORKSPACE_STORED) == 1
     assert scenario.events(job_id) == [EventType.JOB_STARTED]
     assert scenario.tracked() == set()
     assert scenario.thread_alive("admission") and scenario.thread_alive("finalizer")

@@ -449,8 +449,9 @@ class TestJobMonitorOutput:
         assert "job meta" in data["hint"]
         assert data["data"]["status"] == "ABORTED"
 
-    def test_abandoned_exits_1(self, capsys):
-        meta = _make_meta("ABANDONED")
+    @pytest.mark.parametrize("status", ["ABANDONED", "FINISHED:ABANDONED"])
+    def test_abandoned_exits_1(self, capsys, status):
+        meta = _make_meta(status)
         ctx, _ = _mock_session(MonitorReturnCode.JOB_FINISHED, meta)
         with ctx:
             from nvflare.tool.job.job_cli import cmd_job_monitor
@@ -462,7 +463,7 @@ class TestJobMonitorOutput:
         data = json.loads(capsys.readouterr().out)
         assert data["status"] == "error"
         assert data["error_code"] == "JOB_ABANDONED"
-        assert data["data"]["status"] == "ABANDONED"
+        assert data["data"]["status"] == status
 
     def test_finished_exception_exits_1(self, capsys):
         meta = _make_meta("FINISHED_EXCEPTION")

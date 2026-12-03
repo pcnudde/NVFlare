@@ -681,6 +681,8 @@ class Done:
 class Drop:
     """The claim failed: the record is gone."""
 
+    stop: Optional[EndCause] = None  # the stop request that reached the record: the job still has to be stopped
+
 
 @dataclass(frozen=True)
 class SJAnswer:
@@ -1212,7 +1214,8 @@ class JobRegistry:
         _require_admission(s, event, Adm.CLAIM)
         if not event.ok:
             self._remove(s)
-            return Drop()
+            # Before the claim nothing but a stop request gives a job an end cause.
+            return Drop(s.end_cause)
         s.stored_status = RunStatus.DISPATCHED
         if s.end_cause is not None:
             effects.append(PersistCause(s.end_cause))

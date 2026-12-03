@@ -22,8 +22,12 @@ the record returned: the write of the end cause, stop messages, the kill of the 
 Three workers do the rest. Job admission (``job_admission``) takes queued jobs to a running server job process.
 The finalizer applies the deadlines of the records. The close worker closes one job after the other: resource
 statistics, workspace archive, the write of the final status, the job events.
+
+A server parent that starts publishes or takes over, before anything else, the jobs that an earlier server
+parent left unfinished in the job store.
 """
 
+import fcntl
 import glob
 import os
 import shutil
@@ -45,7 +49,7 @@ from nvflare.apis.fl_constant import (
     SystemConfigs,
 )
 from nvflare.apis.fl_context import FLContext
-from nvflare.apis.job_def import JobMetaKey, RunStatus
+from nvflare.apis.job_def import JobMetaKey, RunStatus, is_valid_job_id
 from nvflare.apis.job_launcher_spec import JobHandleSpec, JobReturnCode
 from nvflare.apis.shareable import Shareable
 from nvflare.app_common.utils.tensor_disk_offload_context import server_root_dir_prefix
@@ -75,6 +79,8 @@ from nvflare.private.fed.server.job_record import (
     NOT_TRACKED,
     WATCH_RETRY_MAX,
     ArchiveState,
+    BootAction,
+    BootKind,
     CausePersisted,
     CauseSource,
     ClientReport,
@@ -82,6 +88,7 @@ from nvflare.private.fed.server.job_record import (
     CloseProgress,
     CloseStage,
     EndCause,
+    JobRecord,
     JobRegistry,
     LifecycleConfig,
     PersistCause,
@@ -108,11 +115,12 @@ from nvflare.private.fed.server.job_record import (
     TerminateSJ,
     Tick,
     WatchFailed,
+    boot_action,
 )
 from nvflare.private.fed.server.job_roster import Liveness, RosterReason
 from nvflare.private.fed.utils.end_cause import EndOutcome
 from nvflare.private.fed.utils.fed_utils import job_process_version_error
-from nvflare.private.fed.utils.job_cert_utils import JOB_CERT_VALID_DAYS
+from nvflare.private.fed.utils.job_cert_utils import JOB_CERT_VALID_DAYS, remove_job_cert
 from nvflare.security.logging import secure_format_exception, secure_log_traceback
 
 # Seconds
@@ -124,6 +132,11 @@ WATCH_RETRY_START = 1.0  # first pause after a failed wait for the exit of a ser
 WORKER_ERROR_PAUSE = 0.5  # after a worker failed to wait for its next piece of work
 
 CAUSE_PERSIST_ATTEMPTS = 3
+
+# Held, in the root folder of the server workspace, by the one server process that may change the stored jobs
+WORKSPACE_LOCK_FILE = "server.lock"
+
+_LEFT_UNFINISHED = (RunStatus.DISPATCHED, RunStatus.RUNNING)
 
 _SITE_EVENTS = (SiteHeartbeat, SiteSuspected, SiteLost, ClientReport)
 
@@ -226,7 +239,12 @@ class JobRunner(FLComponent):
             raise ValueError(f"{ConfigVarName.JOB_CERT_VALID_DAYS} must be positive, got {self.job_cert_valid_days}")
         self.registry = JobRegistry(_lifecycle_config(), clock, wall)
         self.admission = JobAdmission(self)
+        self._clock = clock
         self._wall = wall
+        self._workspace_lock = None  # the open lock file: the lock is held until it is closed or the process ends
+        # Jobs whose stored status may be DISPATCHED or RUNNING without a record. Once the server runs, only the
+        # admission thread touches the set.
+        self._unreconciled = set()
         self._effects = {
             PersistCause: self._persist_cause,
             PersistSJExit: self._persist_sj_exit,
@@ -241,6 +259,29 @@ class JobRunner(FLComponent):
         if event_type == EventType.SYSTEM_START:
             self.scheduler = fl_ctx.get_engine().get_component(SystemComponents.JOB_SCHEDULER)
             self.wake_admission()
+
+    def reconcile_at_boot(self, fl_ctx: FLContext) -> None:
+        """Publishes or takes over every job that an earlier server parent left as dispatched or running.
+
+        To be called once, before the server takes a message or an admin command and before ``start``. A job
+        is published with the end cause that is stored for it, or as abandoned when there is none; a job whose
+        workspace archive is still to be finished is taken over and closed by the close worker. A job that
+        cannot be handled now is tried again by every admission pass.
+
+        Args:
+            fl_ctx: FLContext
+
+        Raises:
+            RuntimeError: another server process uses the workspace
+            Exception: the job store cannot list its jobs
+        """
+        self.engine = fl_ctx.get_engine()
+        self._lock_workspace()
+        job_manager = self._job_manager()
+        if not job_manager:
+            return
+        for job in job_manager.get_jobs_by_status(list(_LEFT_UNFINISHED), fl_ctx):
+            self._reconcile_guarded(job.job_id, fl_ctx)
 
     def start(self, fl_ctx: FLContext) -> None:
         """Starts job admission, the finalizer and the close worker. They run until the process ends."""
@@ -271,9 +312,6 @@ class JobRunner(FLComponent):
             fl_ctx: FLContext
 
         Returns: what the request did, with the status that the job has or will get
-
-        Raises:
-            RuntimeError: the job is stored as dispatched or running but this server does not track it
         """
         cause = EndCause(RunStatus.FINISHED_ABORTED, reason, CauseSource(source.value), self._wall())
         job_manager = self._job_manager()
@@ -303,8 +341,10 @@ class JobRunner(FLComponent):
             status = job.meta.get(JobMetaKey.STATUS.value) if job else None
             if status is None or status == RunStatus.SUBMITTED:
                 return StopResult(StopKind.NO_SUCH_JOB, None, None)
-            if status in (RunStatus.DISPATCHED, RunStatus.RUNNING):
-                raise RuntimeError(f"job {job_id} is stored {status} but not tracked by this server")
+            if status in _LEFT_UNFINISHED:
+                # Published now, or tracked from now on to be closed: the next round answers from that.
+                self._reconcile_one(job_id, fl_ctx)
+                continue
             return StopResult(StopKind.ALREADY_FINISHED, status, status)
 
     def stop_all(self, source: StopSource, reason: str, fl_ctx: FLContext) -> list:
@@ -331,6 +371,107 @@ class JobRunner(FLComponent):
     def jobs_blocking_shutdown(self) -> list:
         """Returns the ids of the jobs that a shutdown or restart has to wait for."""
         return self.registry.blocking_shutdown()
+
+    # Jobs that are stored as dispatched or running and that this server does not track
+
+    def note_unreconciled(self, job_id: str) -> None:
+        """Marks a job whose stored status may say that it runs although this server does not track it."""
+        self._unreconciled.add(job_id)
+
+    def retry_unreconciled(self, fl_ctx: FLContext) -> None:
+        """Tries again every job that was noted and not handled since."""
+        for job_id in sorted(self._unreconciled):
+            self._reconcile_guarded(job_id, fl_ctx)
+
+    def _reconcile_guarded(self, job_id: str, fl_ctx: FLContext) -> None:
+        try:
+            self._reconcile_one(job_id, fl_ctx)
+        except Exception as e:
+            self._log_failure(f"job {job_id}: cannot reconcile the job, will try again", e)
+            self._unreconciled.add(job_id)
+        else:
+            self._unreconciled.discard(job_id)
+
+    def _reconcile_one(self, job_id: str, fl_ctx: FLContext) -> None:
+        """Gives a job that is stored as dispatched or running, and that this server does not track, its end.
+
+        The one rule for such a job, whoever finds it. It leaves the job with its final status stored, or
+        tracked by a record that the close worker closes. Nothing is done for any other job, nor for a job
+        that is not stored.
+
+        Raises:
+            RuntimeError: the job is stored but cannot be read
+        """
+        registry, job_manager = self.registry, self._job_manager()
+        if registry.has(job_id):
+            return
+        job = job_manager.get_job(job_id, fl_ctx)
+        if job is None and self._is_stored(job_id, fl_ctx):
+            raise RuntimeError("the job is stored but cannot be read")
+        stored = job.meta.get(JobMetaKey.STATUS.value) if job else None
+        if stored not in _LEFT_UNFINISHED or registry.has(job_id):
+            # A claim tracks its job before it writes the status that was just read.
+            return
+
+        found = f"job {job_id}: stored as {stored} and not tracked by this server"
+        if is_valid_job_id(job_id):
+            action, run_dir = boot_action(job.meta), self.engine.get_workspace().get_run_dir(job_id)
+        else:
+            # No folder of this server belongs to an id that none of its jobs can have: only the status is set.
+            action, run_dir = BootAction(BootKind.ABANDON), None
+
+        if action.kind is BootKind.RESUME:
+            record = JobRecord.at_boot(job, RunStatus(stored), action.cause, action.archive, self._clock())
+            if registry.insert_boot(record):
+                self.logger.info(f"{found}: closing it as {action.cause.status.value}, its stored end cause")
+            return
+        if action.kind is BootKind.PUBLISH:
+            cause, why = action.cause, "its stored end cause"
+            meta = archive_meta(action.archive, action.detail) if action.archive is not None else {}
+        else:
+            reason = f"server restarted while the job was {stored}"
+            cause, why = EndCause(RunStatus.ABANDONED, reason, CauseSource.BOOT, self._wall()), "no usable end cause"
+            meta = cause.to_meta()
+        if not job_manager.transition_status(job_id, _LEFT_UNFINISHED, cause.status, fl_ctx, extra_meta=meta):
+            return
+        kept = f"; its run folder {run_dir} is kept" if run_dir else ""
+        self.logger.info(f"{found}: published as {cause.status.value} ({why}){kept}")
+        if run_dir:
+            try:
+                # No job process that this server owns needs the credential of the job.
+                remove_job_cert(run_dir)
+            except Exception as e:
+                self._log_failure(f"job {job_id}: cannot remove the job credential from {run_dir}", e)
+
+    def _is_stored(self, job_id: str, fl_ctx: FLContext) -> bool:
+        try:
+            return self._job_manager().job_exists(job_id, fl_ctx)
+        except NotImplementedError:
+            # This job store cannot tell: a job that it does not return is taken as not stored.
+            return False
+
+    def _lock_workspace(self) -> None:
+        """Makes this process the one server process of the workspace, until the process ends.
+
+        Raises:
+            RuntimeError: another server process holds the workspace
+        """
+        try:
+            lock_file = open(os.path.join(self.workspace_root, WORKSPACE_LOCK_FILE), "a")
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BaseException:
+                lock_file.close()
+                raise
+        except BlockingIOError:
+            raise RuntimeError(f"another server process is using workspace {self.workspace_root}") from None
+        except OSError as e:
+            self.logger.warning(
+                f"cannot lock workspace {self.workspace_root}: {secure_format_exception(e)}. "
+                "Nothing keeps a second server process from using it."
+            )
+            return
+        self._workspace_lock = lock_file
 
     # Queries
 

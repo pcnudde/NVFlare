@@ -298,6 +298,14 @@ def _claim_is_dropped(h, before, outcome):
     assert h.registry.wait_cause_resolved(JOB_ID, 0.0) is Resolved.GONE
 
 
+def _stopped_claim_is_dropped_with_its_stop(h, before, outcome):
+    # The stop was accepted: whoever drops the job is told that the job still has to be stopped.
+    assert outcome == Outcome(Drop(STOP_CAUSE))
+    assert outcome.reply.stop is STOP_CAUSE
+    assert not h.registry.has(JOB_ID)
+    assert h.registry.wait_cause_resolved(JOB_ID, 0.0) is Resolved.GONE
+
+
 def _stopped_claim_unwinds(h, before, outcome):
     # The stop was kept in memory while the claim was in flight: it is written now that the job is claimed.
     assert outcome == Outcome(Unwind(UnwindPlan(cancel=SITES, remove_run_dir=True)), (PersistCause(STOP_CAUSE),))
@@ -468,7 +476,7 @@ def _admission_is_over(h, before, outcome):
 
 ADMISSION_ROWS = [
     Row("Claimed[lost]", (), Claimed(False), _claim_is_dropped),
-    Row("Claimed[lost, stopped meanwhile]", (STOP,), Claimed(False), _claim_is_dropped),
+    Row("Claimed[lost, stopped meanwhile]", (STOP,), Claimed(False), _stopped_claim_is_dropped_with_its_stop),
     Row("Claimed[won, stopped meanwhile]", (STOP,), Claimed(True), _stopped_claim_unwinds),
     Row("Claimed[won]", (), Claimed(True), _claim_goes_on_to_deploy),
     Row(
@@ -2112,7 +2120,7 @@ def test_begin_claim_is_refused_after_close_admission_and_claimed_false_drops_th
     assert not h.registry.has("job-4")
     # A claim that began before stays tracked until its outcome is known.
     assert h.apply(STOP).reply.kind is StopKind.STOP_ACCEPTED
-    assert h.apply(Claimed(False)).reply == Drop()
+    assert h.apply(Claimed(False)).reply == Drop(STOP_CAUSE)
     assert h.registry.close_admission() == ["job-2"]
     assert [view.job_id for view in h.registry.views()] == ["job-2", "job-3"]
 

@@ -2611,7 +2611,7 @@ def test_abort_of_a_job_that_was_deleted_meanwhile_is_an_invalid_job_id(audit_ev
 
 def test_abort_that_the_job_runner_cannot_take_is_an_internal_error(audit_events):
     engine = _FakeEngine()
-    engine.job_runner.request_stop.side_effect = RuntimeError("job job-123 is stored RUNNING but not tracked")
+    engine.job_runner.request_stop.side_effect = RuntimeError("the job store cannot be read")
     conn = _MockConnection(app_ctx=engine, props={JobCommandModule.JOB_ID: "job-123"})
 
     JobCommandModule().abort_job(conn, ["abort_job", "job-123"])

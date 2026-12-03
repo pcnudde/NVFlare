@@ -98,7 +98,6 @@ class ServerDeployer:
 
         """
         first_server, services = self.create_fl_server(args, secure_train=self.secure_train)
-        services.deploy(args, grpc_args=first_server, secure_train=self.secure_train)
 
         job_runner = JobRunner(workspace_root=args.workspace)
         workspace = Workspace(args.workspace, SiteType.SERVER, args.config_folder)
@@ -125,6 +124,12 @@ class ServerDeployer:
             fl_ctx.set_prop(FLContextKey.WORKSPACE_OBJECT, workspace, private=True)
             fl_ctx.set_prop(FLContextKey.ARGS, args, private=True, sticky=True)
             fl_ctx.set_prop(FLContextKey.SITE_OBJ, services, private=True, sticky=True)
+
+            # The jobs that an earlier server process left unfinished are settled before the server can be reached:
+            # every message and every admin command finds each job either tracked or with its final status.
+            job_runner.reconcile_at_boot(fl_ctx)
+            services.deploy(args, grpc_args=first_server, secure_train=self.secure_train)
+
             services.engine.fire_event(EventType.SYSTEM_BOOTSTRAP, fl_ctx)
 
             component_security_check(fl_ctx)

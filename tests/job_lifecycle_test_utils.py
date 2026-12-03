@@ -15,11 +15,13 @@
 """Fakes and recorders for tests of the server-side job lifecycle."""
 
 import functools
+import io
 import os
 import pathlib
 import threading
 import time
 import uuid
+import zipfile
 from contextlib import contextmanager
 from enum import Enum
 from types import SimpleNamespace
@@ -369,11 +371,14 @@ class StoreProbe:
 
         return operation
 
-    def add(self, status=RunStatus.SUBMITTED, **meta):
-        """Store a new job that is already in ``status``, with a uuid4 id; its history starts there."""
+    def add(self, status=RunStatus.SUBMITTED, content=b"", **meta):
+        """Store a new job that is already in ``status``, with a uuid4 id; its history starts there.
+
+        ``content`` is the stored job definition (see ``job_content``); the default is one that cannot be read.
+        """
         job_id = str(uuid.uuid4())
         with self.storage.unrecorded():
-            self._manager.create({_JOB_ID: job_id}, b"", self._fl_ctx)
+            self._manager.create({_JOB_ID: job_id}, content, self._fl_ctx)
             self.storage.update_meta(self._manager.job_uri(job_id), {**meta, _JOB_ID: job_id, _STATUS: status}, False)
         self.storage.record_status(job_id, status)
         return job_id
@@ -417,6 +422,26 @@ class StoreProbe:
             error = failures.pop(0) if failures else None
         if error is not None:
             raise error
+
+
+def job_content(files, folder="job"):
+    """The definition of a job as the job store holds it: a zip of the job folder with ``files``.
+
+    ``files`` maps a path in the job folder, ``<app>/<path in the app>``, to its text. A job stored with this
+    content is read by the server when its meta names ``folder`` as its job folder and deploys the app.
+    """
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for path, text in files.items():
+            archive.writestr(f"{folder}/{path}", text)
+    return data.getvalue()
+
+
+def release_workspace(runner):
+    """Give up the server workspace that the job runner holds, as the exit of its server process does."""
+    lock_file = runner._workspace_lock
+    if lock_file is not None:
+        lock_file.close()
 
 
 class HarnessClock(ManualClock):
@@ -1092,6 +1117,7 @@ class _ServerProcess:
             fl_ctx.set_prop(FLContextKey.WORKSPACE_OBJECT, self.workspace, private=True)
             fl_ctx.set_prop(FLContextKey.ARGS, self.args, private=True, sticky=True)
             fl_ctx.set_prop(FLContextKey.SITE_OBJ, self.server, private=True, sticky=True)
+            self.runner.reconcile_at_boot(fl_ctx)
             self.engine.fire_event(EventType.SYSTEM_BOOTSTRAP, fl_ctx)
             self.runner.start(fl_ctx)
             self._threads.spawn("sweep", self.server.client_cleanup, self, loop=self.sweep)
@@ -1105,6 +1131,7 @@ class _ServerProcess:
     def end(self):
         """The process is gone: its threads end without reaching the store, a site or a server job again."""
         self.alive = False
+        release_workspace(self.runner)
         self.server._stop_event.set()
         for loop in self.loops.values():
             loop.wake()
@@ -1441,11 +1468,13 @@ class SPScenario:
         """End the server process and start a new one on the same job store and workspace.
 
         Everything held is released and nothing the old process had in memory
-        survives; the sites keep their sessions.
+        survives; the sites keep their sessions. Returns when the new process
+        has done what it does by itself with the jobs that the old one left.
         """
         self._end_server()
         self._server = self._new_server()
         self._server.start()
+        self.settle()
 
     def close(self):
         """End the server process; fails when one of its threads could not be ended."""
@@ -1593,7 +1622,8 @@ class RunnerRig:
     (``FakeTransport``), the app deployment and the server job launch
     (``FakeSJHandle``). Every thread start of the runner is held by ``spawner``.
 
-    Nothing runs unless the test asks for it: ``admit`` runs one admission
+    Nothing runs unless the test asks for it: ``boot`` does what a server
+    parent does at its start with the stored jobs, ``admit`` runs one admission
     pass, ``run_due`` the deadlines that have passed, ``run_close`` the close
     worker, ``sj_exit`` and ``run_sj_threads`` the threads of a server job.
     Policy time moves only by ``clock.advance``. ``during`` names what the
@@ -1630,10 +1660,12 @@ class RunnerRig:
         self.sj_exits_on_terminate = True
         self._actions = {}
         self._tokens = {}
+        self.runner = None
 
         workspace_root = os.fspath(tmp_path / "workspace")
         for folder in ("startup", "local"):
-            os.makedirs(os.path.join(workspace_root, folder))
+            # A rig on the folder of an earlier one is a server parent on the job store and workspace that it left.
+            os.makedirs(os.path.join(workspace_root, folder), exist_ok=True)
         self.args = SimpleNamespace(workspace=workspace_root, set=[], config_folder="config")
         self.workspace = Workspace(workspace_root, SiteType.SERVER, self.args.config_folder)
         isolate_time(monkeypatch, self.runner_module).sleep = self.clock.sleep
@@ -1684,9 +1716,16 @@ class RunnerRig:
         return self.clock.time() + self.WALL_AHEAD
 
     def close(self):
+        if self.runner is not None:
+            release_workspace(self.runner)
         self.engine.close()
 
     # stimuli
+
+    def boot(self):
+        """What a server parent does at its start with the jobs that an earlier one left in the job store."""
+        with self.engine.new_context() as fl_ctx:
+            self.runner.reconcile_at_boot(fl_ctx)
 
     def submit(self, **meta):
         """Store a new job for the rig's sites; returns its id."""
