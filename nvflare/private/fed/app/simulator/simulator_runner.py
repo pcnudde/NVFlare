@@ -24,6 +24,7 @@ from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import Manager, Process
 from multiprocessing.connection import Client
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 from nvflare.apis.client import Client as FLClient
@@ -60,10 +61,11 @@ from nvflare.fuel.utils.gpu_utils import get_host_gpu_ids
 from nvflare.fuel.utils.log_utils import FL_LOG_LEVEL, dynamic_log_config
 from nvflare.fuel.utils.network_utils import get_open_ports
 from nvflare.fuel.utils.zip_utils import split_path, unzip_all_from_bytes, zip_directory_to_bytes
-from nvflare.private.defs import AppFolderConstants
+from nvflare.private.defs import AppFolderConstants, ClientEndReason
 from nvflare.private.fed.app.deployer.simulator_deployer import SimulatorDeployer
 from nvflare.private.fed.app.utils import init_security_content_service, kill_child_processes
 from nvflare.private.fed.server.job_meta_validator import JobMetaValidator
+from nvflare.private.fed.server.job_roster import RosterReason
 from nvflare.private.fed.server.server_app_runner import ServerAppRunner
 from nvflare.private.fed.simulator.simulator_audit import SimulatorAuditor
 from nvflare.private.fed.simulator.simulator_const import SimulatorConstants
@@ -609,11 +611,34 @@ class SimulatorRunner(FLComponent):
 
     def client_run(self, server_custom_folder, clients, gpu):
         client_runner = SimulatorClientRunner(
-            server_custom_folder, self.args, clients, self.client_config, self.deploy_args, self.build_ctx
+            server_custom_folder,
+            self.args,
+            clients,
+            self.client_config,
+            self.deploy_args,
+            self.build_ctx,
+            self._report_failed_client,
         )
         client_runner.run(gpu)
         if client_runner.fatal_clients:
             self.client_fatal_error = True
+
+    def _report_failed_client(self, client_name: str, end_reason: Optional[str]) -> None:
+        """Tells the server run that the run of a client ended with a failure, so the client is gone for good.
+
+        A deployed client job reports its end through its parent process, and the server states the site as lost
+        in the roster of the server job. A simulated client has no parent process and the server job runs in
+        this process, so its roster is told here. The roster ends the run of a job that a site rejected as
+        unsafe, and a run that has lost every site. Any other lost site only ends the tasks that wait for it
+        alone, and the workflow decides: the roster of a simulated run does not hold the minimum number of
+        sites or the mandatory sites of the job.
+
+        Args:
+            client_name: the client
+            end_reason: the ``ClientEndReason`` of its run, None when the worker could not say
+        """
+        reason = RosterReason.UNSAFE_JOB if end_reason == ClientEndReason.UNSAFE_JOB else RosterReason.CJ_ENDED
+        self.server.engine.job_roster.report_suspect(client_name, reason)
 
     def start_server_app(self, args):
         app_server_root = os.path.join(self.simulator_root, "server", SimulatorConstants.JOB_NAME, "app_server")
@@ -675,7 +700,22 @@ class SimulatorRunner(FLComponent):
 
 
 class SimulatorClientRunner(FLComponent):
-    def __init__(self, server_custom_folder, args, clients: [], client_config, deploy_args, build_ctx):
+    def __init__(
+        self,
+        server_custom_folder,
+        args,
+        clients: [],
+        client_config,
+        deploy_args,
+        build_ctx,
+        report_failed_client: Callable[[str, Optional[str]], None],
+    ):
+        """Runs the client workers of one GPU group.
+
+        Args:
+            report_failed_client: called once with (client name, ``ClientEndReason`` or None) when the run of a
+                client ended with a failure, while the pool lock is held. Must not block.
+        """
         super().__init__()
         self.server_custom_folder = server_custom_folder
         self.args = args
@@ -686,6 +726,7 @@ class SimulatorClientRunner(FLComponent):
         self.client_config = client_config
         self.deploy_args = deploy_args
         self.build_ctx = build_ctx
+        self.report_failed_client = report_failed_client
         self.kv_list = parse_vars(args.set)
         self.logging_config = os.path.join(self.args.workspace, "local", WorkspaceConstants.LOGGING_CONFIG)
 
@@ -755,7 +796,7 @@ class SimulatorClientRunner(FLComponent):
                             if end_run_client == client.client_name:
                                 self.clients_finished_end_run.add(client.client_name)
                             elif stop_run:
-                                self.fatal_clients.add(client.client_name)
+                                self._record_failed_client(client.client_name)
                                 if (
                                     task_name == RunnerTask.END_RUN
                                     and client.client_name not in self.clients_finished_end_run
@@ -774,10 +815,22 @@ class SimulatorClientRunner(FLComponent):
             self.logger.error(f"run_client_thread error: {secure_format_exception(e)}")
             if client is not None:
                 with lock:
-                    self.fatal_clients.add(client.client_name)
+                    self._record_failed_client(client.client_name)
                     if task_name == RunnerTask.END_RUN and client.client_name not in self.clients_finished_end_run:
                         self.clients_failed_end_run.add(client.client_name)
                     client.simulate_running = False
+
+    def _record_failed_client(self, client_name: str, end_reason: Optional[str] = None) -> None:
+        """Records that the run of a client ended with a failure and reports it the first time.
+
+        The caller holds the pool lock.
+        """
+        if client_name not in self.fatal_clients:
+            try:
+                self.report_failed_client(client_name, end_reason)
+            except Exception as e:
+                self.logger.error(f"Could not report the failure of client {client_name}: {secure_format_exception(e)}")
+        self.fatal_clients.add(client_name)
 
     def _client_pending(self, client, task_name):
         name = client.client_name
@@ -884,12 +937,13 @@ class SimulatorClientRunner(FLComponent):
                     # the child process is in nvflare/private/fed/app/simulator/simulator_worker.py
                     reported_end_run_client = conn.recv()
                     fatal_error = conn.recv()
+                    end_reason = conn.recv()
                     if fatal_error:
                         self.logger.error(
                             f"Client {client.client_name} reported a worker execution or shutdown failure"
                         )
                         with lock:
-                            self.fatal_clients.add(client.client_name)
+                            self._record_failed_client(client.client_name, end_reason)
                             if reported_end_run_client == client.client_name:
                                 # Preserve shutdown success without triggering the
                                 # healthy scheduler's transition to END_RUN.
@@ -927,7 +981,7 @@ class SimulatorClientRunner(FLComponent):
                 with lock:
                     self.unreaped_clients.add(client.client_name)
                     if end_run_client != client.client_name:
-                        self.fatal_clients.add(client.client_name)
+                        self._record_failed_client(client.client_name)
 
     def _cleanup_process(self, process, timeout=5.0) -> bool:
         """Terminate and reap the worker; report an unconfirmed exit after kill without masking its reply."""

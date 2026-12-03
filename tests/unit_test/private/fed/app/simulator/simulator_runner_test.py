@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from argparse import Namespace
 from pathlib import Path
@@ -29,6 +30,7 @@ from unittest.mock import MagicMock, Mock, create_autospec, patch
 import pytest
 
 from nvflare.apis.client import Client as FLClient
+from nvflare.apis.controller_spec import Task, TaskCompletionStatus
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
@@ -41,7 +43,10 @@ from nvflare.apis.fl_constant import (
 )
 from nvflare.apis.fl_context import FLContextManager
 from nvflare.apis.fl_exception import NotReadyToEndRun
+from nvflare.apis.impl.controller import Controller
+from nvflare.apis.impl.wf_comm_server import WFCommServer
 from nvflare.apis.job_def import JobMetaKey
+from nvflare.apis.shareable import Shareable
 from nvflare.apis.signal import Signal
 from nvflare.apis.simulation_plan import SIMULATION_PLAN_PROP
 from nvflare.apis.utils.event import fire_event_to_components
@@ -50,15 +55,18 @@ from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellReturnCode
 from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.f3.endpoint import Endpoint
 from nvflare.fuel.utils import gpu_utils
-from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, new_cell_message
+from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, ClientEndReason, new_cell_message
 from nvflare.private.fed import tbi as tbi_module
 from nvflare.private.fed.app.simulator import simulator_runner as simulator_runner_module
 from nvflare.private.fed.app.simulator import simulator_worker
 from nvflare.private.fed.app.simulator.simulator_runner import SimulatorClientRunner, SimulatorRunner
 from nvflare.private.fed.client import client_runner as client_runner_module
 from nvflare.private.fed.client.client_runner import ClientRunner
+from nvflare.private.fed.server import server_runner as server_runner_module
 from nvflare.private.fed.server.fed_server import BaseServer
+from nvflare.private.fed.server.job_roster import RosterReason, SiteStatus
 from nvflare.private.fed.server.server_app_runner import ServerAppRunner
+from nvflare.private.fed.server.server_json_config import WorkFlow
 from nvflare.private.fed.simulator.simulator_const import SimulatorConstants
 from nvflare.private.fed.simulator.simulator_server import SimulatorServer
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
@@ -76,6 +84,7 @@ from tests.timing_utils import (
 _VALID_JOB = os.path.join(os.path.dirname(__file__), "../../../../data/jobs/valid_job")
 _SITE = "site-1"
 _SITE_TOKEN = "site-1-token"
+_OTHER_SITE = "site-2"
 
 
 class MockCell:
@@ -107,7 +116,9 @@ def client_scheduler(tmp_path, monkeypatch):
     for client in clients:
         for directory in ("startup", "local"):
             (tmp_path / client.client_name / directory).mkdir(parents=True)
-    runner = SimulatorClientRunner(str(tmp_path / "custom"), args, clients, {}, args, {})
+    runner = SimulatorClientRunner(
+        str(tmp_path / "custom"), args, clients, {}, args, {}, Mock(name="report_failed_client")
+    )
     select = runner.get_next_run_client
 
     def bounded_selection(gpu, **kwargs):
@@ -168,7 +179,7 @@ def test_scheduler_selects_replacement_only_after_worker_cleanup(client_task_bou
     runner, clients, lock, client, process, conn = client_task_boundary
     client.simulate_running = False
     runner.run_client_index = -1
-    conn.recv.side_effect = [False, True, "site-2", False]
+    conn.recv.side_effect = [False, True, "site-2", False, None]
     cleaning, release = threading.Event(), threading.Event()
     cleanups = []
 
@@ -198,7 +209,7 @@ def test_parallel_workers_receive_independent_startup_identities(client_schedule
     process.poll.return_value = None
     connections = [Mock(), Mock()]
     for client, conn in zip(clients, connections):
-        conn.recv.side_effect = [True, client.client_name, False]
+        conn.recv.side_effect = [True, client.client_name, False, None]
     sending, second_sent, release = threading.Event(), threading.Event(), threading.Event()
     identities = {}
 
@@ -298,7 +309,7 @@ def test_startup_failure_is_failed_not_completed_and_other_clients_end(client_ta
     runner.run_client_index = -1
     remaining = [Mock(), Mock()]
     for candidate, connection in zip(clients[1:], remaining):
-        connection.recv.side_effect = [True, candidate.client_name, False]
+        connection.recv.side_effect = [True, candidate.client_name, False, None]
     if failure == "connection":
         runner._create_connection.side_effect = [RuntimeError("handshake failed"), *remaining]
     else:
@@ -311,6 +322,8 @@ def test_startup_failure_is_failed_not_completed_and_other_clients_end(client_ta
     runner.run_client_thread(2, None, lock, True)
     assert runner.clients_finished_end_run == {"site-2", "site-3"}
     assert runner.fatal_clients == {"site-1"}
+    # A worker that is gone before it said anything leaves no reason.
+    runner.report_failed_client.assert_called_once_with("site-1", None)
     conn.recv.assert_not_called()
     assert not any(c.simulate_running for c in clients)
 
@@ -372,7 +385,7 @@ def test_failed_site_gets_one_end_run_attempt_after_worker_exit(client_task_boun
     for name, connection in zip(("site-2", "site-3", "site-1"), connections):
         shutdown_failed = finalizer_outcome == "error" and name == "site-1"
         fatal_error = finalizer_outcome != "success" and name == "site-1"
-        connection.recv.side_effect = [True, None if shutdown_failed else name, fatal_error]
+        connection.recv.side_effect = [True, None if shutdown_failed else name, fatal_error, None]
     runner._create_connection.side_effect = [conn, *connections]
 
     runner.run_client_thread(1, None, lock, True)
@@ -401,10 +414,10 @@ def test_failed_worker_end_run_ack_is_not_finalized_again(client_task_boundary):
     runner, clients, lock, client, process, conn = client_task_boundary
     client.simulate_running = False
     runner.run_client_index = -1
-    conn.recv.side_effect = [True, "site-1", True]
+    conn.recv.side_effect = [True, "site-1", True, None]
     connections = [Mock(), Mock(), Mock()]
     for name, connection in zip(("site-2", "site-3", "site-1"), connections):
-        connection.recv.side_effect = [True, name, False]
+        connection.recv.side_effect = [True, name, False, None]
     # The last connection makes a duplicate launch complete on the buggy code,
     # so the regression fails on the launch sequence rather than timing out.
     runner._create_connection.side_effect = [conn, *connections]
@@ -434,7 +447,7 @@ def test_failed_worker_requires_complete_matching_end_run_ack(client_task_bounda
     runner.federated_clients = clients[:1]
     client.simulate_running = False
     runner.run_client_index = -1
-    conn.recv.side_effect = [True, reported_client, True]
+    conn.recv.side_effect = [True, reported_client, True, None]
 
     runner.run_client_thread(2, None, lock, False)
 
@@ -443,18 +456,64 @@ def test_failed_worker_requires_complete_matching_end_run_ack(client_task_bounda
     assert not client.simulate_running
 
 
-@pytest.mark.parametrize("final_reply", [EOFError("truncated outcome"), True])
-def test_worker_end_run_ack_requires_complete_reply(client_task_boundary, final_reply):
+@pytest.mark.parametrize(
+    "reply_end", [[EOFError("truncated outcome")], [True, EOFError("truncated outcome")], [True, None]]
+)
+def test_worker_end_run_ack_requires_complete_reply(client_task_boundary, reply_end):
     runner, clients, lock, client, process, conn = client_task_boundary
     runner.federated_clients = clients[:1]
     client.simulate_running = False
     runner.run_client_index = -1
-    conn.recv.side_effect = [True, "site-1", final_reply]
+    conn.recv.side_effect = [True, "site-1", *reply_end]
 
     runner.run_client_thread(2, None, lock, False)
 
-    assert runner.clients_finished_end_run == ({"site-1"} if final_reply is True else set())
+    assert runner.clients_finished_end_run == ({"site-1"} if reply_end == [True, None] else set())
     assert runner.fatal_clients == {"site-1"}
+    assert not client.simulate_running
+
+
+@pytest.mark.parametrize("end_reason", [ClientEndReason.UNSAFE_JOB, ClientEndReason.FATAL_SYSTEM_ERROR, None])
+def test_failure_that_a_worker_reports_is_reported_once_with_its_reason(client_task_boundary, end_reason):
+    runner, clients, lock, client, process, conn = client_task_boundary
+    runner.federated_clients = clients[:1]
+    client.simulate_running = False
+    runner.run_client_index = -1
+    conn.recv.side_effect = [True, "site-1", True, end_reason]
+
+    runner.run_client_thread(2, None, lock, False)
+
+    # The worker's reply and the scheduler both record the failure; the server run is told once.
+    runner.report_failed_client.assert_called_once_with("site-1", end_reason)
+    assert runner.fatal_clients == {"site-1"}
+
+
+def test_client_whose_run_ended_without_a_failure_is_not_reported(client_task_boundary):
+    runner, clients, lock, client, process, conn = client_task_boundary
+    runner.federated_clients = clients[:1]
+    client.simulate_running = False
+    runner.run_client_index = -1
+    conn.recv.side_effect = [True, "site-1", False, None]
+
+    runner.run_client_thread(2, None, lock, False)
+
+    assert runner.clients_finished_end_run == {"site-1"}
+    runner.report_failed_client.assert_not_called()
+
+
+def test_failure_that_cannot_be_reported_is_still_recorded(client_task_boundary, caplog):
+    runner, clients, lock, client, process, conn = client_task_boundary
+    runner.federated_clients = clients[:1]
+    client.simulate_running = False
+    runner.run_client_index = -1
+    conn.recv.side_effect = [True, "site-1", True, None]
+    runner.report_failed_client.side_effect = RuntimeError("the server run is gone")
+
+    runner.run_client_thread(2, None, lock, False)
+
+    assert "Could not report the failure of client site-1: RuntimeError: the server run is gone" in caplog.text
+    assert runner.fatal_clients == {"site-1"}
+    assert runner.clients_finished_end_run == {"site-1"}
     assert not client.simulate_running
 
 
@@ -532,7 +591,7 @@ def test_busy_pool_keeps_current_worker_without_spinning(client_task_boundary):
     runner, clients, lock, client, process, conn = client_task_boundary
     for candidate in clients:
         candidate.simulate_running = True
-    conn.recv.side_effect = [False, True, client.client_name, False]
+    conn.recv.side_effect = [False, True, client.client_name, False, None]
     assert runner.do_one_task(client, 2, None, lock) == (True, client.client_name)
     assert [call.args[0] for call in conn.send.call_args_list[1:]] == [True, False]
 
@@ -589,10 +648,10 @@ def test_post_kill_timeout_preserves_reply_and_does_not_reuse_client(client_task
     runner, clients, lock, client, process, conn = client_task_boundary
     client.simulate_running = False
     runner.run_client_index = -1
-    conn.recv.side_effect = [True, "site-1", False] if shutdown_confirmed else [False]
+    conn.recv.side_effect = [True, "site-1", False, None] if shutdown_confirmed else [False]
     remaining = [Mock(), Mock()]
     for candidate, connection in zip(clients[1:], remaining):
-        connection.recv.side_effect = [True, candidate.client_name, False]
+        connection.recv.side_effect = [True, candidate.client_name, False, None]
     runner._create_connection.side_effect = [conn, *remaining]
     process.wait.side_effect = [
         subprocess.TimeoutExpired("worker", 5),
@@ -882,13 +941,10 @@ def _clients_answer_to_worker(server):
     return reply.payload[ServerCommandKey.CLIENTS]
 
 
-@pytest.fixture
-def run_simulator(tmp_path, monkeypatch):
-    """Returns ``run(client_side)``: one ``simulator_run_main`` in this process.
+def _simulator_workspace_without_cells(tmp_path, monkeypatch):
+    """Prepares a workspace for a ``simulator_run_main`` in this process whose server has stand-ins for its cells.
 
-    The server, its server app and the supervision of the run are real. Stand-ins: the cells, the workflows
-    (they complete once the client side has run) and the client workers, which are ``client_side(server)``,
-    called while the job runs. ``run`` returns the simulator runner, its run status and the server job cell.
+    Returns the workspace and the stand-in for the server job cell.
     """
     monkeypatch.chdir(tmp_path)  # the server app changes the working directory
     workspace = str(tmp_path / "workspace")
@@ -898,6 +954,18 @@ def run_simulator(tmp_path, monkeypatch):
     monkeypatch.setattr(SimulatorServer, "create_job_cell", Mock(return_value=job_cell))
     monkeypatch.setattr(BaseServer, "get_cell", Mock(return_value=MockCell()))
     monkeypatch.setattr("nvflare.private.fed.app.utils.FedAdminServer", MagicMock())
+    return workspace, job_cell
+
+
+@pytest.fixture
+def run_simulator(tmp_path, monkeypatch):
+    """Returns ``run(client_side)``: one ``simulator_run_main`` in this process.
+
+    The server, its server app and the supervision of the run are real. Stand-ins: the cells, the workflows
+    (they complete once the client side has run) and the client workers, which are ``client_side(server)``,
+    called while the job runs. ``run`` returns the simulator runner, its run status and the server job cell.
+    """
+    workspace, job_cell = _simulator_workspace_without_cells(tmp_path, monkeypatch)
     clients_ran, workflows_done = threading.Event(), threading.Event()
 
     def run_workflows(server):
@@ -1028,7 +1096,7 @@ def test_simulator_late_worker_learns_job_ended(run_simulator, monkeypatch):
         run_manager=None,
     )
 
-    _, stop_run, end_run_client, fatal_error = simulator_worker.ClientTaskWorker().do_one_task(
+    _, stop_run, end_run_client, fatal_error, _ = simulator_worker.ClientTaskWorker().do_one_task(
         client, Namespace(task_name=RunnerTask.TASK_EXEC)
     )
 
@@ -1040,6 +1108,179 @@ def test_simulator_late_worker_learns_job_ended(run_simulator, monkeypatch):
     assert run_events == []
     engine.get_task_assignment.assert_not_called()
     assert (stop_run, end_run_client, fatal_error) == (True, _SITE, False)
+
+
+class _OneTaskWorkflow(Controller):
+    """A workflow of one task, which needs a result of every one of ``sites``."""
+
+    def __init__(self, sites):
+        super().__init__()
+        self.sites = list(sites)
+        self.task = Task("train", Shareable())
+
+    def start_controller(self, fl_ctx):
+        pass
+
+    def stop_controller(self, fl_ctx):
+        pass
+
+    def process_result_of_unknown_task(self, client, task_name, client_task_id, result, fl_ctx):
+        pass
+
+    def control_flow(self, abort_signal, fl_ctx):
+        self.broadcast_and_wait(
+            self.task, fl_ctx, targets=self.sites, min_responses=len(self.sites), abort_signal=abort_signal
+        )
+
+
+class _WorkerConnection:
+    """The simulator's end of the connection to the worker process of a site.
+
+    The worker stays in its turn until ``run_ends()`` returns what it reports about the end of the site's run.
+    """
+
+    def __init__(self, run_ends):
+        self._run_ends = run_ends
+        self._reply = None
+
+    def send(self, _message):
+        pass
+
+    def recv(self):
+        if self._reply is None:
+            self._reply = [True, *self._run_ends()]
+        return self._reply.pop(0)
+
+
+@pytest.fixture
+def run_two_site_simulator(tmp_path, monkeypatch):
+    """Returns ``run(workflow, site_runs)``: one ``simulator_run_main`` in this process with two sites.
+
+    The server, its server app, its run and the scheduling of the client workers are real. Stand-ins: the
+    cells, the workflows of the job (``workflow`` runs in their place) and the worker processes. The worker of a
+    site stays in its turn until ``site_runs[site](server)`` returns the ``(fatal_error, end_reason)`` that it
+    reports with the end of the site's run. ``run`` returns the simulator runner and its run status.
+    """
+    workspace, _ = _simulator_workspace_without_cells(tmp_path, monkeypatch)
+    # Both keep process-wide state across the tests of a test process.
+    monkeypatch.setattr(server_runner_module, "ReliableMessage", Mock(spec=server_runner_module.ReliableMessage))
+    monkeypatch.setattr(server_runner_module, "DownloadService", Mock(spec=server_runner_module.DownloadService))
+    # The pool of client workers polls once a second.
+    pool_clock = isolate_time(monkeypatch, simulator_runner_module)
+    pool_clock.sleep = lambda seconds: time.sleep(min(seconds, 0.005))
+
+    def run(workflow, site_runs):
+        runner = SimulatorRunner(job_folder=_VALID_JOB, workspace=workspace, threads=len(site_runs))
+        site_run_errors = []
+        server_threads = []
+        connections = {}
+
+        def create_sites():
+            for name in site_runs:
+                site = FLClient(name, f"{name}-token")
+                site.set_fqcn(name)
+                runner.server.client_manager.clients[site.token] = site
+                runner.federated_clients.append(
+                    Mock(client_name=name, token=site.token, simulate_running=False, cell=MockCell())
+                )
+            runner.client_config, runner.build_ctx = {}, {}
+            runner.deploy_args = Namespace(workspace=workspace)
+
+        def run_ends(site):
+            try:
+                return site, *site_runs[site](runner.server)
+            except BaseException as error:
+                site_run_errors.append(error)
+                raise
+
+        def start_worker(args, **_kwargs):
+            site, port = (args[args.index(option) + 1] for option in ("--client", "--port"))
+            connections[int(port)] = _WorkerConnection(lambda: run_ends(site))
+            return Mock(name=f"{site}-worker", **{"poll.return_value": None})
+
+        run_engine = SimulatorServer.run_engine
+
+        def run_the_workflow(server):
+            workflow.set_communicator(WFCommServer(task_check_period=0.01))
+            server.server_runner.config.workflows = [WorkFlow("workflow", workflow)]
+            run_engine(server)
+
+        start_server_app = runner.start_server_app
+
+        def start_server_app_on_an_owned_thread(args):
+            server_threads.append(threading.current_thread())
+            start_server_app(args)
+
+        ports = iter(range(20000, 30000))
+        monkeypatch.setattr(simulator_runner_module, "get_open_ports", lambda _n: [next(ports)])
+        monkeypatch.setattr(simulator_runner_module, "popen_in_new_session", start_worker)
+        monkeypatch.setattr(
+            SimulatorClientRunner, "_create_connection", lambda _self, port, timeout=None: connections[port]
+        )
+        monkeypatch.setattr(SimulatorServer, "run_engine", run_the_workflow)
+        runner.create_clients = create_sites
+        runner.start_server_app = start_server_app_on_an_owned_thread
+        try:
+            run_status = runner.simulator_run_main()
+        finally:
+            for thread in server_threads:
+                join_thread(thread)
+        if site_run_errors:
+            raise site_run_errors[0]
+        return runner, run_status
+
+    return run
+
+
+def _runs_until_the_server_run_ends(server):
+    """The run of a healthy site: its worker keeps fetching tasks until the server tells it to end the run."""
+    wait_for(
+        lambda: server.server_runner.status == "done",
+        message="the server run did not end while a healthy site kept fetching tasks",
+    )
+    return False, None
+
+
+def test_site_that_rejects_the_job_as_unsafe_ends_the_server_run_as_failed(run_two_site_simulator):
+    workflow = _OneTaskWorkflow([_SITE, _OTHER_SITE])
+
+    runner, run_status = run_two_site_simulator(
+        workflow,
+        {
+            _SITE: _runs_until_the_server_run_ends,
+            _OTHER_SITE: lambda server: (True, ClientEndReason.UNSAFE_JOB),
+        },
+    )
+
+    # The workflow waits for both sites, and a simulated site has no client parent that reports its end: the
+    # simulator tells the server run, which ends a job that a site rejects as unsafe.
+    end_cause = runner.server.end_cause
+    assert (end_cause.outcome, end_cause.reason) == (EndOutcome.EXECUTION_EXCEPTION, EndReason.SITE_POLICY_VIOLATED)
+    assert end_cause.detail.startswith(f"site {_OTHER_SITE} rejected the job as unsafe")
+    assert run_status == 2
+
+
+def test_task_of_a_site_whose_run_ended_with_a_system_panic_completes_as_client_dead(run_two_site_simulator):
+    workflow = _OneTaskWorkflow([_OTHER_SITE])
+
+    def panics_while_its_task_is_pending(server):
+        wait_for(lambda: workflow.task.schedule_time is not None, message="the task was not scheduled")
+        return True, ClientEndReason.FATAL_SYSTEM_ERROR
+
+    runner, run_status = run_two_site_simulator(
+        workflow,
+        {
+            _SITE: _runs_until_the_server_run_ends,
+            _OTHER_SITE: panics_while_its_task_is_pending,
+        },
+    )
+
+    # The site is lost for the server run, so the task that only it could answer ends and the workflow goes on.
+    assert runner.server.engine.job_roster.status(_OTHER_SITE) == SiteStatus.LOST
+    assert workflow.task.completion_status == TaskCompletionStatus.CLIENT_DEAD
+    assert runner.server.end_cause.outcome == EndOutcome.COMPLETED
+    # A client failure fails the simulation only if the workflows could not finish.
+    assert run_status == 0
 
 
 class TestSimulatorRunner:
@@ -1146,6 +1387,24 @@ class TestSimulatorRunner:
         assert runner._get_server_run_status() == expected_status
 
     @pytest.mark.parametrize(
+        "end_reason, roster_reason",
+        [
+            (ClientEndReason.UNSAFE_JOB, RosterReason.UNSAFE_JOB),
+            (ClientEndReason.FATAL_SYSTEM_ERROR, RosterReason.CJ_ENDED),
+            (None, RosterReason.CJ_ENDED),
+        ],
+    )
+    def test_failed_client_is_reported_to_the_roster_of_the_server_run_as_lost(self, end_reason, roster_reason):
+        runner = SimulatorRunner(job_folder="", workspace="")
+        runner.server = MagicMock()
+
+        runner._report_failed_client("site-1", end_reason)
+
+        runner.server.engine.job_roster.report_suspect.assert_called_once_with("site-1", roster_reason)
+        # Its worker is not started again, so the site is never only suspected.
+        assert roster_reason in RosterReason.LOST_REASONS
+
+    @pytest.mark.parametrize(
         "gpus, expected_gpus",
         [
             ("[0,1],[1, 2]", ["0,1", "1,2"]),
@@ -1217,7 +1476,7 @@ class TestSimulatorRunner:
     def test_get_new_sys_path_with_empty(self):
         args = Namespace(workspace="/tmp")
         args.set = []
-        runner = SimulatorClientRunner(None, args, [], None, None, None)
+        runner = SimulatorClientRunner(None, args, [], None, None, None, Mock())
         old_sys_path = copy.deepcopy(sys.path)
         sys.path.insert(0, "")
         sys.path.append("/temp/test")
@@ -1228,7 +1487,7 @@ class TestSimulatorRunner:
     def test_get_new_sys_path_with_multiple_empty(self):
         args = Namespace(workspace="/tmp")
         args.set = []
-        runner = SimulatorClientRunner(None, args, [], None, None, None)
+        runner = SimulatorClientRunner(None, args, [], None, None, None, Mock())
         old_sys_path = copy.deepcopy(sys.path)
         sys.path.insert(0, "")
         if len(sys.path) > 2:
@@ -1241,7 +1500,7 @@ class TestSimulatorRunner:
     def test_get_new_sys_path(self):
         args = Namespace(workspace="/tmp")
         args.set = []
-        runner = SimulatorClientRunner(None, args, [], None, None, None)
+        runner = SimulatorClientRunner(None, args, [], None, None, None, Mock())
         old_sys_path = copy.deepcopy(sys.path)
         sys.path.append("/temp/test")
         new_sys_path = runner._get_new_sys_path()
@@ -1251,7 +1510,7 @@ class TestSimulatorRunner:
     def test_create_connection_does_not_require_authkey(self):
         args = Namespace(workspace="/tmp")
         args.set = []
-        runner = SimulatorClientRunner(None, args, [], None, None, None)
+        runner = SimulatorClientRunner(None, args, [], None, None, None, Mock())
         conn = Mock()
 
         with patch("nvflare.private.fed.app.simulator.simulator_runner.Client", return_value=conn) as client:
@@ -1269,7 +1528,7 @@ class TestSimulatorRunner:
         args = Namespace(workspace=workspace, log_config=log_config)
         args.set = []
         runner = SimulatorClientRunner(
-            str(tmp_path / "server custom"), args, [], None, Namespace(workspace=workspace), {}
+            str(tmp_path / "server custom"), args, [], None, Namespace(workspace=workspace), {}, Mock()
         )
         client = Mock()
         client.client_name = "site-1"
@@ -1279,7 +1538,7 @@ class TestSimulatorRunner:
         process = Mock()
         process.poll.return_value = None
         conn = Mock()
-        conn.recv.side_effect = [True, None, False]  # stop_run, end_run_client, fatal_error
+        conn.recv.side_effect = [True, None, False, None]  # stop_run, end_run_client, fatal_error, end_reason
 
         with patch("nvflare.private.fed.app.simulator.simulator_runner.sys.executable", executable):
             with patch("nvflare.private.fed.app.simulator.simulator_runner.get_open_ports", return_value=[12345]):
@@ -1302,14 +1561,17 @@ class TestSimulatorRunner:
             (tmp_path / "site-1" / folder).mkdir(parents=True)
         args = Namespace(workspace=workspace, log_config=None)
         args.set = []
-        runner = SimulatorClientRunner(str(tmp_path / "custom"), args, [], None, Namespace(workspace=workspace), {})
+        runner = SimulatorClientRunner(
+            str(tmp_path / "custom"), args, [], None, Namespace(workspace=workspace), {}, Mock()
+        )
         client = Mock()
         client.client_name = "site-1"
         client.token = "token"
         process = Mock()
         process.poll.return_value = None
         conn = Mock()
-        conn.recv.side_effect = [True, "site-1", fatal_error]  # stop_run, end_run_client, fatal_error
+        # stop_run, end_run_client, fatal_error, end_reason
+        conn.recv.side_effect = [True, "site-1", fatal_error, None]
 
         with patch("nvflare.private.fed.app.simulator.simulator_runner.get_open_ports", return_value=[12345]):
             with patch.object(runner, "_create_connection", return_value=conn):
@@ -1335,7 +1597,7 @@ class TestSimulatorRunner:
         }.get(key, default)
 
         with patch.object(worker, "fire_event"):
-            _, stop_run, end_run_client, fatal_error = worker.do_one_task(client, Namespace(task_name=task_name))
+            _, stop_run, end_run_client, fatal_error, _ = worker.do_one_task(client, Namespace(task_name=task_name))
 
         assert stop_run
         assert end_run_client == client.client_name
@@ -1361,7 +1623,7 @@ class TestSimulatorRunner:
             worker.fire_event = Mock()
             client_runner.fetch_and_run_one_task.side_effect = failure
 
-        _, stop_run, end_run_client, failed = worker.do_one_task(client, Namespace(task_name=RunnerTask.TASK_EXEC))
+        _, stop_run, end_run_client, failed, _ = worker.do_one_task(client, Namespace(task_name=RunnerTask.TASK_EXEC))
 
         assert stop_run and failed
         assert end_run_client is None
@@ -1464,7 +1726,7 @@ class TestSimulatorRunner:
         )
         client = SimpleNamespace(client_name="site-1", run_manager=engine)
 
-        _, stop_run, end_run_client, fatal_error = worker.do_one_task(client, Namespace(task_name=task_name))
+        _, stop_run, end_run_client, fatal_error, _ = worker.do_one_task(client, Namespace(task_name=task_name))
 
         handler_fails = failure_event not in (
             None,

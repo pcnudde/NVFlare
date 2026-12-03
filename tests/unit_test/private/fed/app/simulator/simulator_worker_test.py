@@ -26,6 +26,8 @@ from nvflare.apis.fl_context import FLContextManager
 from nvflare.apis.shareable import ReservedHeaderKey, Shareable, make_reply
 from nvflare.apis.signal import Signal
 from nvflare.apis.utils.event import fire_event_to_components
+from nvflare.fuel.common.excepts import ComponentNotAuthorized, ConfigError
+from nvflare.private.defs import ClientEndReason
 from nvflare.private.fed.app.simulator import simulator_worker
 from nvflare.private.fed.client.client_runner import ClientRunner
 from nvflare.private.fed.utils.end_cause import ProcessEndCause
@@ -39,13 +41,16 @@ _RUN_EVENTS = (
 
 
 class _RunEventRecorder(FLComponent):
-    def __init__(self):
+    def __init__(self, end_run_fails=False):
         super().__init__()
         self.run_events = []
+        self._end_run_fails = end_run_fails
 
     def handle_event(self, event_type, fl_ctx):
         if event_type in _RUN_EVENTS:
             self.run_events.append(event_type)
+        if event_type == EventType.END_RUN and self._end_run_fails:
+            raise OSError("could not write the final artifact")
 
 
 class _PreparedAppRunner:
@@ -65,13 +70,17 @@ class _PreparedAppRunner:
         pass
 
 
-def _first_turn(monkeypatch, task_name, sync_answered=True, during_sync=None, during_task_fetch=None):
+def _first_turn(
+    monkeypatch, task_name, sync_answered=True, during_sync=None, during_task_fetch=None, end_run_fails=False
+):
     """Runs the first turn of a worker; the server gives it no task.
 
     ``during_sync(client_runner, fl_ctx)`` is called while the runner syncs with the server, and
-    ``during_task_fetch(client_runner)`` while it fetches a task.
+    ``during_task_fetch(client_runner)`` while it fetches a task. With ``end_run_fails`` a component of the
+    site fails in END_RUN.
 
-    Returns the outcome the worker reports, the run events its components saw, and the engine.
+    Returns the outcome the worker reports (stop_run, end_run_client, fatal_error, end_reason), the run events
+    its components saw, and the engine.
     """
     engine = Mock()
     engine.get_cell.return_value = None
@@ -91,7 +100,7 @@ def _first_turn(monkeypatch, task_name, sync_answered=True, during_sync=None, du
     client_runner.get_task_timeout = 5.0
     client_runner.get_positive_float_var = lambda var_name, default: default
 
-    recorder = _RunEventRecorder()
+    recorder = _RunEventRecorder(end_run_fails)
     manager = FLContextManager(engine=engine, private_stickers={FLContextKey.RUNNER: client_runner})
     engine.new_context.side_effect = manager.new_context
     engine.fire_event.side_effect = lambda event, ctx: fire_event_to_components(event, [client_runner, recorder], ctx)
@@ -110,7 +119,14 @@ def _first_turn(monkeypatch, task_name, sync_answered=True, during_sync=None, du
     engine.get_task_assignment.side_effect = fetch_task
     monkeypatch.setattr("nvflare.private.fed.client.client_runner.ReliableMessage.enable", MagicMock())
     monkeypatch.setattr(simulator_worker, "SimulatorClientAppRunner", lambda: _PreparedAppRunner(client_runner))
-    client = SimpleNamespace(
+
+    _, *outcome = simulator_worker.ClientTaskWorker().do_one_task(_site(), Namespace(task_name=task_name))
+
+    return tuple(outcome), recorder.run_events, engine
+
+
+def _site():
+    return SimpleNamespace(
         client_name="site-1",
         token="token",
         app_client_root="/app",
@@ -118,12 +134,6 @@ def _first_turn(monkeypatch, task_name, sync_answered=True, during_sync=None, du
         cell=object(),
         run_manager=None,
     )
-
-    _, stop_run, end_run_client, fatal_error = simulator_worker.ClientTaskWorker().do_one_task(
-        client, Namespace(task_name=task_name)
-    )
-
-    return (stop_run, end_run_client, fatal_error), recorder.run_events, engine
 
 
 def _server_ends_the_run(client_runner, fl_ctx):
@@ -141,6 +151,11 @@ def _peer_task_for_a_job_that_the_site_rejected(client_runner):
     assert reply.get_return_code() == ReturnCode.UNSAFE_JOB
 
 
+def _component_panics(client_runner):
+    with client_runner.engine.new_context() as fl_ctx:
+        client_runner.system_panic("the training data is gone", fl_ctx)
+
+
 def _site_stops_its_run(client_runner):
     client_runner.abort("stopped by the site")
 
@@ -155,7 +170,7 @@ def test_worker_fires_no_end_run_events_for_a_run_that_was_not_started(monkeypat
     assert run_events == []
     engine.get_task_assignment.assert_not_called()
     # The client still counts as ended, without a failure.
-    assert outcome == (True, "site-1", False)
+    assert outcome == (True, "site-1", False, None)
 
 
 @pytest.mark.parametrize("task_name", [RunnerTask.END_RUN, RunnerTask.TASK_EXEC])
@@ -163,18 +178,66 @@ def test_worker_ends_a_started_run_that_was_stopped_during_the_sync(monkeypatch,
     outcome, run_events, _ = _first_turn(monkeypatch, task_name, during_sync=_server_ends_the_run)
 
     assert run_events == list(_RUN_EVENTS)
-    assert outcome == (True, "site-1", False)
+    assert outcome == (True, "site-1", False, None)
 
 
-def test_worker_reports_a_site_that_rejected_the_job_as_unsafe_as_failed(monkeypatch):
-    outcome, run_events, engine = _first_turn(
-        monkeypatch, RunnerTask.TASK_EXEC, during_task_fetch=_peer_task_for_a_job_that_the_site_rejected
-    )
+@pytest.mark.parametrize(
+    "failure, end_reason",
+    [
+        (_peer_task_for_a_job_that_the_site_rejected, ClientEndReason.UNSAFE_JOB),
+        (_component_panics, ClientEndReason.FATAL_SYSTEM_ERROR),
+    ],
+    ids=["unsafe_job", "system_panic"],
+)
+def test_worker_reports_why_the_run_of_a_site_failed(monkeypatch, failure, end_reason):
+    outcome, run_events, engine = _first_turn(monkeypatch, RunnerTask.TASK_EXEC, during_task_fetch=failure)
 
-    # The run of the site ended in order, and the site still counts as a failed client of the simulation.
+    # The run of the site ended in order. The site counts as a failed client of the simulation, and the
+    # simulator learns what ended its run: a simulated site has no client parent that would report it.
     assert run_events == list(_RUN_EVENTS)
     assert engine.get_task_assignment.call_count == 1
-    assert outcome == (True, "site-1", True)
+    assert outcome == (True, "site-1", True, end_reason)
+
+
+def test_worker_reports_why_the_run_failed_when_its_end_sequence_fails_too(monkeypatch):
+    outcome, run_events, _ = _first_turn(
+        monkeypatch,
+        RunnerTask.TASK_EXEC,
+        during_task_fetch=_peer_task_for_a_job_that_the_site_rejected,
+        end_run_fails=True,
+    )
+
+    assert run_events == list(_RUN_EVENTS)
+    # The failed END_RUN leaves the end of the run unconfirmed; it does not hide why the run ended.
+    assert outcome == (True, None, True, ClientEndReason.UNSAFE_JOB)
+
+
+class _FailingAppBuild:
+    """Stands in for a job config build that fails: the site gets no runner."""
+
+    def __init__(self, error):
+        self._error = error
+
+    def create_client_runner(self, app_root, args, config_folder, client, secure_train):
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    "build_error, end_reason",
+    [
+        (ComponentNotAuthorized("component not authorized: not in allow_list"), ClientEndReason.UNSAFE_JOB),
+        (ConfigError("executors are not specified"), None),
+    ],
+    ids=["component_not_authorized", "config_error"],
+)
+def test_worker_reports_a_site_that_rejects_a_component_of_the_job_as_unsafe(monkeypatch, build_error, end_reason):
+    monkeypatch.setattr(simulator_worker, "SimulatorClientAppRunner", lambda: _FailingAppBuild(build_error))
+
+    _, *outcome = simulator_worker.ClientTaskWorker().do_one_task(_site(), Namespace(task_name=RunnerTask.TASK_EXEC))
+
+    # Either way the site is a failed client whose run never started. Only the rejection of a component
+    # carries the reason that makes the server run end, as the client parent of a deployed site reports it.
+    assert tuple(outcome) == (True, None, True, end_reason)
 
 
 def test_worker_does_not_report_a_site_that_stopped_its_run_as_failed(monkeypatch):
@@ -182,4 +245,4 @@ def test_worker_does_not_report_a_site_that_stopped_its_run_as_failed(monkeypatc
 
     assert run_events == list(_RUN_EVENTS)
     assert engine.get_task_assignment.call_count == 1
-    assert outcome == (True, "site-1", False)
+    assert outcome == (True, "site-1", False, None)

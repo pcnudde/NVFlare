@@ -18,11 +18,13 @@ import sys
 import threading
 import time
 from multiprocessing.connection import Listener
+from typing import Optional
 
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import FLContextKey, RunnerTask, WorkspaceConstants
 from nvflare.apis.workspace import Workspace
+from nvflare.fuel.common.excepts import ComponentNotAuthorized
 from nvflare.fuel.f3.cellnet.cell import Cell
 from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.f3.mpm import MainProcessMonitor as mpm
@@ -37,6 +39,7 @@ from nvflare.private.fed.client.fed_client import FederatedClient
 from nvflare.private.fed.simulator.simulator_app_runner import SimulatorClientAppRunner
 from nvflare.private.fed.simulator.simulator_audit import SimulatorAuditor
 from nvflare.private.fed.simulator.simulator_const import SimulatorConstants
+from nvflare.private.fed.utils.end_cause import EndOutcome
 from nvflare.private.fed.utils.fed_utils import fobs_initialize, get_simulator_app_root, register_ext_decomposers
 from nvflare.security.logging import secure_format_exception, secure_log_traceback
 from nvflare.security.security import EmptyAuthorizer
@@ -45,13 +48,15 @@ CELL_CONNECT_CHECK_TIMEOUT = 10.0
 FETCH_TASK_RUN_RETRY = 3
 
 
-def _site_rejected_job(client_runner) -> bool:
-    """Whether the run of the site ended because the site rejects the job as unsafe.
+def _failed_run_reason(client_runner) -> Optional[str]:
+    """Returns the ``ClientEndReason`` of a run that a failure ended; None for any other run.
 
-    Such a run ends without a system panic. A simulated site has no client parent that would get the cause
-    with the end report of the run, so the worker reports the site as failed.
+    A simulated site has no client parent that would get the cause with the end report of the run, so the
+    worker passes the reason on to the simulator. A site that rejects a component of the job has no runner
+    yet: ``do_one_task`` states that reason itself.
     """
-    return client_runner.end_cause.reason == ClientEndReason.UNSAFE_JOB
+    cause = client_runner.end_cause
+    return cause.reason if cause.outcome == EndOutcome.EXECUTION_EXCEPTION else None
 
 
 class ClientTaskWorker(FLComponent):
@@ -92,6 +97,8 @@ class ClientTaskWorker(FLComponent):
         stop_run = False
         end_run_client = None
         fatal_error = False
+        client_runner = None
+        end_reason = None
         # Create the ClientRunManager and ClientRunner for the new client to run
         try:
             run_started = True
@@ -142,8 +149,7 @@ class ClientTaskWorker(FLComponent):
                                 time.sleep(0.5)
 
                 # check after both the task and the END_RUN paths, START_RUN may have failed in either
-                system_panic = fl_ctx.get_prop(FLContextKey.FATAL_SYSTEM_ERROR, False)
-                fatal_error = system_panic or _site_rejected_job(client_runner)
+                fatal_error = fl_ctx.get_prop(FLContextKey.FATAL_SYSTEM_ERROR, False)
         except Exception as e:
             self.logger.error(f"do_one_task execute exception: {secure_format_exception(e)}")
             secure_log_traceback()
@@ -151,8 +157,13 @@ class ClientTaskWorker(FLComponent):
             # An uncaught initialization/execution exception is a failed worker,
             # even when no component explicitly fired FATAL_SYSTEM_ERROR.
             fatal_error = True
+            if isinstance(e, ComponentNotAuthorized):
+                end_reason = ClientEndReason.UNSAFE_JOB
 
-        return interval, stop_run, end_run_client, fatal_error
+        if client_runner is not None:
+            # Read after the end sequence, which can fail too: its failure does not hide what ended the run.
+            end_reason = _failed_run_reason(client_runner) or end_reason
+        return interval, stop_run, end_run_client, fatal_error or end_reason is not None, end_reason
 
     def release_resources(self, client):
         if client.run_manager:
@@ -182,11 +193,12 @@ class ClientTaskWorker(FLComponent):
             self.create_client_engine(client, deploy_args)
 
             while True:
-                interval, stop_run, end_run_client, fatal_error = self.do_one_task(client, args)
+                interval, stop_run, end_run_client, fatal_error, end_reason = self.do_one_task(client, args)
                 conn.send(stop_run)
                 if stop_run:
                     conn.send(end_run_client)
                     conn.send(fatal_error)
+                    conn.send(end_reason)
 
                 continue_run = conn.recv()
                 if not continue_run:
