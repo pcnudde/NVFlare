@@ -36,7 +36,6 @@ from nvflare.apis.fl_constant import (
 )
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.fl_exception import NotAuthenticated
-from nvflare.apis.job_def import job_from_meta
 from nvflare.apis.shareable import Shareable
 from nvflare.apis.workspace import Workspace
 from nvflare.fuel.common.excepts import ConfigError
@@ -79,7 +78,7 @@ from nvflare.widgets.fed_event import ServerFedEventRunner
 
 from .client_manager import ClientManager
 from .job_record import SiteSuspected, StopSource
-from .job_roster import RosterKey, RosterReason
+from .job_roster import RosterReason
 from .run_manager import RunManager
 from .server_engine import ServerEngine
 from .server_status import ServerStatus
@@ -630,7 +629,11 @@ class FederatedServer(BaseServer):
             answer = job_runner.on_sj_hello(job_id, request.get_header(CellMessageHeaderKeys.NVFLARE_VERSION))
             if answer.reject:
                 return make_cellnet_reply(F3ReturnCode.INVALID_REQUEST, answer.reject, None)
-            return self._job_process_reply(job_id, self._registered_participants(answer.clients), answer)
+            content = self._stop_directive(answer)
+            if answer.clients is not None:
+                content[ServerCommandKey.ROSTER] = answer.roster
+                content[ServerCommandKey.CLIENT_TOKENS] = self._session_tokens(answer.clients)
+            return self._job_process_reply(job_id, answer.clients, content)
 
         if command == ServerCommandNames.UPDATE_RUN_STATUS:
             report = request.payload if isinstance(request.payload, dict) else {}
@@ -647,23 +650,31 @@ class FederatedServer(BaseServer):
             return {}
         return {JobProcessReplyKey.STOP: answer.stop, JobProcessReplyKey.DETAIL: answer.detail}
 
-    def _job_process_reply(self, job_id: str, clients, answer=None) -> Message:
-        """Builds the answer to a job process that asked for the clients of its job."""
-        payload = {ServerCommandKey.CLIENTS: clients, ServerCommandKey.JOB_ID: job_id}
-        if answer is not None:
-            payload.update(self._stop_directive(answer))
+    @staticmethod
+    def _job_process_reply(job_id: str, clients, content: Optional[dict] = None) -> Message:
+        """Builds the answer to a job process that asked for the clients of its job.
+
+        Args:
+            job_id: the job
+            clients: a client job only learns whether the job goes on ({}) or has ended (None); a server job gets
+                the client dicts of the participants of its job, None when the server does not track it
+            content: what else the answer carries
+        """
+        payload = {ServerCommandKey.CLIENTS: clients, ServerCommandKey.JOB_ID: job_id, **(content or {})}
         return make_cellnet_reply(F3ReturnCode.OK, "", payload)
 
-    def _registered_participants(self, client_dicts) -> Optional[Dict[str, Client]]:
-        """Returns the clients, by token, of those participants of a job that have a session now."""
-        if client_dicts is None:
-            return None
-        participants = {}
+    def _session_tokens(self, client_dicts) -> Dict[str, str]:
+        """Returns the token of the session that each of these clients holds now, by client name.
+
+        A client without a session has no entry.
+        """
+        tokens = {}
         for client_dict in client_dicts:
-            client = self.client_manager.get_client_from_name(client_dict[ClientDictKey.NAME])
-            if client is not None:
-                participants[client.token] = client
-        return participants
+            name = client_dict[ClientDictKey.NAME]
+            client = self.client_manager.get_client_from_name(name)
+            if client is not None and client.token:
+                tokens[name] = client.token
+        return tokens
 
     def _cj_job_exists(self, job_id: str) -> bool:
         """Tells whether a client job of this job still has a server job to sync with."""
@@ -1057,9 +1068,9 @@ class FederatedServer(BaseServer):
         self.engine.set_run_manager(self.run_manager)
         self.engine.set_configurator(conf)
         if self.engine.job_roster is None:
+            # No parent process stated the participants: the clients that registered with this server are the
+            # sites of the job, and nothing is known about them but that.
             self.engine.job_roster = self.engine._create_roster(job_id, self.engine.get_clients())
-            if self.parent_link is not None:
-                self.engine.job_roster.apply_update(self._site_policy_roster())
 
         fed_event_runner = ServerFedEventRunner()
         self.run_manager.add_handler(fed_event_runner)
@@ -1090,20 +1101,6 @@ class FederatedServer(BaseServer):
             self._supervise_run(engine_thread)
         finally:
             self.run_manager = None
-
-    def _site_policy_roster(self) -> dict:
-        """Returns a roster dict that states the site policy of the job and nothing about its sites.
-
-        The parent process reports the sites it misses one by one, so the policy comes from the job meta.
-        """
-        with self.engine.new_context() as fl_ctx:
-            job = job_from_meta(fl_ctx.get_prop(FLContextKey.JOB_META))
-        return {
-            RosterKey.VERSION: 0,
-            RosterKey.MIN_SITES: job.min_sites,
-            RosterKey.REQUIRED_SITES: job.required_sites,
-            RosterKey.SITES: {},
-        }
 
     def _supervise_run(self, engine_thread: threading.Thread):
         """Waits on the main thread of the job process until the run is over.

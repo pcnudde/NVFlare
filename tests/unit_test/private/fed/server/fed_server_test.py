@@ -68,7 +68,7 @@ from nvflare.private.fed.server.auth_registry import NonRegularAuthRegistry
 from nvflare.private.fed.server.client_manager import ClientManager
 from nvflare.private.fed.server.fed_server import DEFAULT_SERVICE_SESSION_ID, BaseServer, FederatedServer
 from nvflare.private.fed.server.job_record import LifecycleConfig, StopSource
-from nvflare.private.fed.server.job_roster import JobRoster, RosterReason, SiteStatus
+from nvflare.private.fed.server.job_roster import JobRoster, Liveness, RosterKey, RosterReason, SiteStatus
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_commands import GetTaskCommand
 from nvflare.private.fed.server.server_engine import ServerEngine
@@ -257,18 +257,37 @@ def rig(make_rig):
 
 
 @RIG_WATCHDOG
-def test_server_job_hello_is_answered_with_the_registered_participants_by_token(rig):
+def test_get_clients_reply_is_keyed_by_name_and_includes_lost_sites(make_rig):
+    rig = make_rig(sites=("site-1", "site-2", "site-3"))
     job_id = rig.run_job()
-    rig.logout("site-2")
+    assert rig.sj_hello(job_id).reject is None
+    rig.client_report("site-2", job_id, ClientEndReason.CRASHED, "execution_exception: crashed")
+    rig.logout("site-3")
 
-    reply = rig.server._listen_command(_server_job_command(job_id, version=nvflare.__version__))
+    reply = rig.server._listen_command(_server_job_command(job_id))
 
     assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
-    # The server job gets the session that each participant holds now; one without a session is left out.
-    assert reply.payload == {
-        ServerCommandKey.JOB_ID: job_id,
-        ServerCommandKey.CLIENTS: {rig.token("site-1"): rig.engine.get_client_from_name("site-1")},
+    payload = reply.payload
+    assert set(payload) == {
+        ServerCommandKey.JOB_ID,
+        ServerCommandKey.CLIENTS,
+        ServerCommandKey.ROSTER,
+        ServerCommandKey.CLIENT_TOKENS,
     }
+    assert payload[ServerCommandKey.JOB_ID] == job_id
+    # Every participant is listed, whatever became of it; no entry carries a token.
+    assert payload[ServerCommandKey.CLIENTS] == [{"name": "site-1"}, {"name": "site-2"}, {"name": "site-3"}]
+    roster = payload[ServerCommandKey.ROSTER]
+    assert {
+        site: (entry[RosterKey.STATE], entry[RosterKey.REASON]) for site, entry in roster[RosterKey.SITES].items()
+    } == {
+        "site-1": (Liveness.OK, ""),
+        "site-2": (Liveness.LOST, RosterReason.CJ_ENDED),
+        "site-3": (Liveness.OK, ""),
+    }
+    assert (roster[RosterKey.MIN_SITES], roster[RosterKey.REQUIRED_SITES]) == (1, [])
+    # The server job gets the session that each participant holds now; one without a session has no entry.
+    assert payload[ServerCommandKey.CLIENT_TOKENS] == {"site-1": rig.token("site-1"), "site-2": rig.token("site-2")}
 
 
 @RIG_WATCHDOG
@@ -298,7 +317,7 @@ def test_get_clients_from_cj_and_job_code_is_never_version_checked(rig):
 
     assert [reply.get_header(MessageHeaderKey.RETURN_CODE) for reply in replies] == [F3ReturnCode.OK] * 2
     assert replies[0].payload == {ServerCommandKey.JOB_ID: job_id, ServerCommandKey.CLIENTS: {}}
-    assert set(replies[1].payload[ServerCommandKey.CLIENTS]) == {rig.token("site-1"), rig.token("site-2")}
+    assert replies[1].payload[ServerCommandKey.CLIENTS] == [{"name": "site-1"}, {"name": "site-2"}]
     assert rig.view(job_id).end_cause is None
 
 
@@ -316,6 +335,8 @@ def test_server_job_that_the_server_does_not_track_is_told_to_stop(rig, command)
     assert reply.payload[JobProcessReplyKey.DETAIL]
     if command == ServerCommandNames.GET_CLIENTS:
         assert reply.payload[ServerCommandKey.CLIENTS] is None
+    assert ServerCommandKey.ROSTER not in reply.payload
+    assert ServerCommandKey.CLIENT_TOKENS not in reply.payload
     # Nothing is stored for the job and nothing is sent to its process.
     assert rig.timeline.kinds() == writes_before
     assert rig.registry.views() == []
@@ -681,27 +702,52 @@ def test_start_run_returns_when_the_run_is_over_before_its_thread_start_returns(
     assert server.engine.engine_info.status == MachineStatus.STOPPED
 
 
-def _server_job(monkeypatch, job_id, run, job_meta=None):
+_JOB_SITES = ("site-1", "site-2", "site-3")
+
+
+def _hello_answer(job_id, min_sites=None, required_sites=()):
+    """The answer of a parent process to the hello of its server job: three sites that it holds as ok."""
+    return {
+        ServerCommandKey.JOB_ID: job_id,
+        ServerCommandKey.CLIENTS: [{ClientDictKey.NAME: site} for site in _JOB_SITES],
+        ServerCommandKey.ROSTER: {
+            RosterKey.VERSION: 0,
+            RosterKey.MIN_SITES: min_sites,
+            RosterKey.REQUIRED_SITES: list(required_sites),
+            RosterKey.SITES: {
+                site: {RosterKey.STATE: Liveness.OK, RosterKey.REASON: "", RosterKey.DETAIL: ""} for site in _JOB_SITES
+            },
+        },
+        ServerCommandKey.CLIENT_TOKENS: {site: f"token-of-{site}" for site in _JOB_SITES},
+    }
+
+
+def _server_job(monkeypatch, job_id, run, hello=None):
     """A server job process on its real engine, with three sites, whose runner only does what ``run`` does.
+
+    The sites are the participants of ``hello``, the answer of the parent process to the hello of the job
+    process. Without one they are registered with the server of the job process itself, as in the simulator.
 
     Returns: (server, runner, run manager, the three clients)
     """
     monkeypatch.setattr(fed_server, "Workspace", MagicMock())
-    server = FederatedServer(project_name="project", args=SimpleNamespace(set=[], workspace=None, config_folder=""))
-    clients = [Client(f"site-{i}", f"token-{i}") for i in (1, 2, 3)]
-    server.client_manager.set_clients({client.token: client for client in clients})
+    server = FederatedServer(
+        project_name="project", args=SimpleNamespace(set=[], workspace=None, config_folder="", job_id=job_id)
+    )
+    if hello is None:
+        clients = [Client(site, f"token-of-{site}") for site in _JOB_SITES]
+        server.client_manager.set_clients({client.token: client for client in clients})
+    else:
+        server.engine.set_job_participants(hello)
     run_manager = MagicMock()
     run_manager.new_context.side_effect = FLContextManager(
-        engine=server.engine,
-        identity_name="server",
-        job_id=job_id,
-        private_stickers={FLContextKey.JOB_META: job_meta or {}},
+        engine=server.engine, identity_name="server", job_id=job_id
     ).new_context
     server.create_run_manager = MagicMock(return_value=run_manager)
     runner = MagicMock(spec=ServerRunner)
     runner.run.side_effect = lambda: run(server)
     monkeypatch.setattr(fed_server, "ServerRunner", MagicMock(return_value=runner))
-    return server, runner, run_manager, clients
+    return server, runner, run_manager, server.engine.get_clients()
 
 
 def _start_run(server, job_id):
@@ -744,33 +790,36 @@ def _site_policy_violated(violation):
 
 
 @pytest.mark.parametrize(
-    "job_meta, lost, expected_cause",
+    "site_policy, lost, expected_cause",
     [
         pytest.param(
-            {JobMetaKey.MIN_CLIENTS: 1, JobMetaKey.MANDATORY_CLIENTS: ["site-2"]},
+            {"min_sites": 1, "required_sites": ["site-2"]},
             ["site-1", "site-2"],
             _site_policy_violated("required site(s) lost: ['site-2']"),
             id="required_site",
         ),
         pytest.param(
-            {JobMetaKey.MIN_CLIENTS: 2},
+            {"min_sites": 2},
             ["site-1", "site-3"],
             _site_policy_violated("1 usable site(s) < min_sites 2; lost: ['site-1', 'site-3']"),
             id="min_sites",
         ),
         pytest.param(
-            {JobMetaKey.MIN_CLIENTS: 1, JobMetaKey.MANDATORY_CLIENTS: ["site-2"]},
+            {"min_sites": 1, "required_sites": ["site-2"]},
             ["site-1", "site-3"],
             _WORKFLOWS_DONE,
             id="tolerated",
         ),
     ],
 )
-def test_start_run_judges_a_lost_site_by_the_site_policy_of_the_job_meta(monkeypatch, job_meta, lost, expected_cause):
-    """With a parent process, sites that the parent reports lost end the run only when the job meta rules it out.
+def test_start_run_judges_a_lost_site_by_the_site_policy_of_the_hello_roster(
+    monkeypatch, site_policy, lost, expected_cause
+):
+    """With a parent process, sites that the parent reports lost end the run only when the site policy rules it out.
 
-    Each violation comes with the second loss: the policy of the job meta tolerates the first one. The run ends
-    as completed after its reports, so a loss that does not stop it shows as that cause.
+    The policy is the one of the roster in the parent's answer to the hello. Each violation comes with the
+    second loss: the policy tolerates the first one. The run ends as completed after its reports, so a loss that
+    does not stop it shows as that cause.
     """
 
     def run(server):
@@ -778,7 +827,8 @@ def test_start_run_judges_a_lost_site_by_the_site_policy_of_the_job_meta(monkeyp
             server.engine.job_roster.report_suspect(site, RosterReason.CJ_ENDED)
         server.end_cause.set(*_WORKFLOWS_DONE)
 
-    server, runner, run_manager, _ = _server_job(monkeypatch, "job-1", run, job_meta)
+    server, runner, run_manager, _ = _server_job(monkeypatch, "job-1", run, _hello_answer("job-1", **site_policy))
+    assert server.engine.job_roster.version == 0
     # a parent that goes on owning the job
     server.parent_link = SimpleNamespace(owner_gone=Event(), probe=lambda: None, contact=lambda period: period)
 
@@ -1369,17 +1419,20 @@ class TestFederatedServer:
     def test_server_job_rejects_wrong_or_missing_ssid(self, channel, topic, request_ssid):
         server, engine, cell, _ = self._create_job_cell_with_command_agent("expected-ssid")
         client = Client("site-1", "token-1")
-        server.client_manager = SimpleNamespace(clients={client.token: client})
         fl_ctx = MagicMock()
         fl_ctx.get_engine.return_value = engine
         engine.new_context = MagicMock(return_value=nullcontext(fl_ctx))
         engine.dispatch = MagicMock(return_value=Shareable())
-        engine.job_roster = roster = MagicMock(spec=JobRoster)
+        engine.job_roster = roster = JobRoster(
+            "job-1", [client], grace=60.0, on_violation=MagicMock(), fire_event=MagicMock()
+        )
+        roster.touch = MagicMock()
         request_cb = self._registered_request_cb(cell, channel)
 
         def return_code_for(ssid):
             headers = {
                 MessageHeaderKey.TOPIC: topic,
+                MessageHeaderKey.ORIGIN: "site-1.job-1",
                 CellMessageHeaderKeys.TOKEN: client.token,
                 CellMessageHeaderKeys.CLIENT_NAME: client.name,
             }

@@ -102,7 +102,7 @@ class _Run:
         self.engine = Mock(spec=ServerEngine)
         context_manager = FLContextManager(engine=self.engine, identity_name="server", job_id=JOB_ID)
         self.engine.new_context.side_effect = context_manager.new_context
-        self.engine.get_participating_clients.side_effect = lambda: {c.token: c for c in self.clients}
+        self.engine.get_participating_clients.side_effect = lambda: {c.name: c for c in self.clients}
         self.engine.fire_event.side_effect = lambda event_type, fl_ctx: fire_event_to_components(
             event_type, [self.probe, self.runner], fl_ctx
         )

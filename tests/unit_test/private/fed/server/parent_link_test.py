@@ -32,7 +32,17 @@ from tests.timing_utils import WAIT_TIMEOUT, ManualClock, ThreadGroup
 
 JOB_ID = "job-1"
 ROSTER = {"version": 8, "sites": {"site-1": {"state": "lost"}}}
-PARTICIPANTS = {ServerCommandKey.JOB_ID: JOB_ID, ServerCommandKey.CLIENTS: {"token-1": "site-1"}}
+PARTICIPANTS = {
+    ServerCommandKey.JOB_ID: JOB_ID,
+    ServerCommandKey.CLIENTS: [{"name": "site-1"}],
+    ServerCommandKey.ROSTER: {
+        "version": 0,
+        "min_sites": 1,
+        "required_sites": [],
+        "sites": {"site-1": {"state": "ok", "reason": "", "detail": ""}},
+    },
+    ServerCommandKey.CLIENT_TOKENS: {"site-1": "token-1"},
+}
 PROBE = ServerCommandNames.HEARTBEAT
 REPORT = ServerCommandNames.UPDATE_RUN_STATUS
 FAILED_RUN = (EndOutcome.EXECUTION_EXCEPTION, EndReason.FATAL_SYSTEM_ERROR, "fatal system error reported by site-1")

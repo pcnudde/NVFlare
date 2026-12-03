@@ -502,10 +502,11 @@ class ClientManager:
             client.set_site_config(site_config)
 
     def get_clients(self):
-        """Get the list of registered clients.
+        """Get the clients of this process.
 
         Returns:
-            A dict of {client_token: client}
+            A dict of {client_token: client} of the registered clients. In a server job process, which no client
+            registers with: a dict of {client_name: client} of the participants of its job.
         """
         return self.clients
 

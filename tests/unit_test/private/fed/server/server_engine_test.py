@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from nvflare.apis.app_validation import AppValidationKey
-from nvflare.apis.client import Client
+from nvflare.apis.client import Client, ClientDictKey
 from nvflare.apis.fl_constant import (
     AdminCommandNames,
     FLContextKey,
@@ -46,7 +46,14 @@ from nvflare.private.fed.app.server.runner_process import parse_arguments as par
 from nvflare.private.fed.server import server_engine
 from nvflare.private.fed.server.client_manager import ClientManager
 from nvflare.private.fed.server.job_admission import launch_server_job
-from nvflare.private.fed.server.job_roster import SUSPECT_MIN_GRACE, JobRoster, RosterReason, SiteStatus
+from nvflare.private.fed.server.job_roster import (
+    SUSPECT_MIN_GRACE,
+    JobRoster,
+    Liveness,
+    RosterKey,
+    RosterReason,
+    SiteStatus,
+)
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
@@ -545,20 +552,191 @@ def test_engine_without_job_runner_is_stopped():
     assert (info.status, info.app_names) == (MachineStatus.STOPPED, {})
 
 
-def test_set_job_participants_takes_the_clients_of_the_hello_reply():
+def _server_job_engine():
+    """The engine of a server job process before the parent process answered its hello."""
     engine = _basic_engine()
+    engine.args = SimpleNamespace(job_id="job-1")
     engine.client_manager = ClientManager()
-    clients = {"token-1": Client("site-1", "token-1"), "token-2": Client("site-2", "token-2")}
+    engine.server.end_cause = ProcessEndCause()
+    engine.job_roster = None
+    return engine
 
-    engine.set_job_participants({ServerCommandKey.JOB_ID: "job-1", ServerCommandKey.CLIENTS: clients})
 
-    assert engine.get_participating_clients() == clients
-    assert engine.get_client_from_name("site-2") is clients["token-2"]
+def _roster_entry(state=Liveness.OK, reason="", detail=""):
+    return {RosterKey.STATE: state, RosterKey.REASON: reason, RosterKey.DETAIL: detail}
+
+
+def _hello_answer(client_dicts, tokens, version=0, min_sites=None, required_sites=(), states=None):
+    """The answer of the parent process to the hello of the server job process of job-1."""
+    states = states or {}
+    return {
+        ServerCommandKey.JOB_ID: "job-1",
+        ServerCommandKey.CLIENTS: client_dicts,
+        ServerCommandKey.ROSTER: {
+            RosterKey.VERSION: version,
+            RosterKey.MIN_SITES: min_sites,
+            RosterKey.REQUIRED_SITES: list(required_sites),
+            RosterKey.SITES: {
+                client_dict[ClientDictKey.NAME]: states.get(client_dict[ClientDictKey.NAME], _roster_entry())
+                for client_dict in client_dicts
+            },
+        },
+        ServerCommandKey.CLIENT_TOKENS: tokens,
+    }
+
+
+_THREE_SITES = [{ClientDictKey.NAME: "site-1"}, {ClientDictKey.NAME: "site-2"}, {ClientDictKey.NAME: "site-3"}]
+_SESSIONS_OF_TWO = {"site-1": "token-1", "site-2": "token-2"}
+
+
+def test_set_job_participants_keys_the_clients_by_name_and_gives_each_the_token_of_its_session():
+    engine = _server_job_engine()
+    relayed = {
+        ClientDictKey.NAME: "site-2",
+        ClientDictKey.FQCN: "relay.site-2",
+        ClientDictKey.FQSN: "relay.site-2",
+        ClientDictKey.IS_LEAF: False,
+        ClientDictKey.SITE_CONFIG: {"gpu": 2},
+    }
+    answer = _hello_answer(
+        [{ClientDictKey.NAME: "site-1"}, relayed, {ClientDictKey.NAME: "site-3"}], _SESSIONS_OF_TWO, version=4
+    )
+
+    engine.set_job_participants(answer)
+
+    participants = engine.get_participating_clients()
+    assert list(participants) == ["site-1", "site-2", "site-3"]
+    assert engine.client_manager.get_clients() == participants
+    assert engine.get_clients() == list(participants.values())
+    assert all(participants[name].name == name for name in participants)
+    # A participant that had no session when the parent answered can never show the token of one.
+    assert [client.get_token() for client in participants.values()] == ["token-1", "token-2", ""]
+    site_2 = participants["site-2"]
+    assert (site_2.get_fqcn(), site_2.get_fqsn(), site_2.get_is_leaf(), site_2.get_site_config()) == (
+        "relay.site-2",
+        "relay.site-2",
+        False,
+        {"gpu": 2},
+    )
+    assert engine.get_client_from_name("site-2") is site_2
+    assert engine.validate_targets(["site-3", "site-9"]) == ([participants["site-3"]], ["site-9"])
+    assert engine.job_roster.version == 4
+    assert engine.job_roster.client_of_origin("relay.site-2.job-1") is site_2
+    assert engine.job_roster.client_of_origin("site-3.job-1") is participants["site-3"]
     engine.server.cell.send_request.assert_not_called()
 
-    with pytest.raises(KeyError):
-        engine.set_job_participants({ServerCommandKey.JOB_ID: "job-1"})
-    assert engine.get_participating_clients() == clients
+
+def test_set_job_participants_takes_the_state_and_the_site_policy_of_the_hello_roster():
+    engine = _server_job_engine()
+    states = {"site-1": _roster_entry(Liveness.LOST, RosterReason.START_FAILED, "no gpu")}
+
+    engine.set_job_participants(_hello_answer(_THREE_SITES, _SESSIONS_OF_TWO, min_sites=2, states=states))
+
+    roster = engine.job_roster
+    assert [roster.status(site) for site in ("site-1", "site-2", "site-3")] == [
+        SiteStatus.LOST,
+        SiteStatus.ACTIVE,
+        SiteStatus.ACTIVE,
+    ]
+    assert engine.get_client_disconnect_time("site-1") is not None
+    # Two usable sites satisfy the policy of the hello; the loss of a second site does not.
+    engine.server.stop_run.assert_not_called()
+
+    # The roster knows a participant that had no session when the parent answered: a report about it counts.
+    roster.report_suspect("site-3", RosterReason.CJ_ENDED)
+
+    assert roster.status("site-3") == SiteStatus.LOST
+    engine.server.stop_run.assert_called_once_with(
+        EndOutcome.EXECUTION_EXCEPTION,
+        EndReason.SITE_POLICY_VIOLATED,
+        "1 usable site(s) < min_sites 2; lost: ['site-1', 'site-3']",
+    )
+
+
+def test_set_job_participants_with_a_violated_site_policy_stops_the_run_and_does_not_raise():
+    engine = _server_job_engine()
+    states = {"site-2": _roster_entry(Liveness.LOST, RosterReason.CJ_ENDED)}
+
+    engine.set_job_participants(
+        _hello_answer(_THREE_SITES, _SESSIONS_OF_TWO, min_sites=1, required_sites=["site-2"], states=states)
+    )
+
+    engine.server.stop_run.assert_called_once_with(
+        EndOutcome.EXECUTION_EXCEPTION, EndReason.SITE_POLICY_VIOLATED, "required site(s) lost: ['site-2']"
+    )
+    assert list(engine.get_participating_clients()) == ["site-1", "site-2", "site-3"]
+
+
+def test_set_job_participants_of_a_job_without_client_sites_gives_the_job_no_clients():
+    engine = _server_job_engine()
+
+    engine.set_job_participants(_hello_answer([], {}))
+
+    assert engine.get_clients() == []
+    assert engine.get_participating_clients() == {}
+    assert engine.job_roster.version == 0
+
+
+def test_set_job_participants_roster_is_closed_by_the_end_cause_of_the_run():
+    engine = _server_job_engine()
+    engine.set_job_participants(_hello_answer(_THREE_SITES, _SESSIONS_OF_TWO))
+
+    engine.server.end_cause.set(EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
+    engine.job_roster.report_suspect("site-1", RosterReason.CJ_ENDED)
+
+    assert engine.job_roster.status("site-1") == SiteStatus.ACTIVE
+
+
+def _without(answer, key):
+    return {name: value for name, value in answer.items() if name != key}
+
+
+def _with_roster(answer, **changes):
+    return {**answer, ServerCommandKey.ROSTER: {**answer[ServerCommandKey.ROSTER], **changes}}
+
+
+@pytest.mark.parametrize(
+    "malformed, error",
+    [
+        pytest.param(lambda answer: _without(answer, ServerCommandKey.CLIENTS), KeyError, id="no_clients"),
+        pytest.param(lambda answer: _without(answer, ServerCommandKey.ROSTER), KeyError, id="no_roster"),
+        pytest.param(
+            lambda answer: {**answer, ServerCommandKey.CLIENTS: [{ClientDictKey.FQCN: "site-1"}]},
+            ValueError,
+            id="client_without_name",
+        ),
+        pytest.param(
+            lambda answer: {**answer, ServerCommandKey.CLIENTS: {"token-1": Client("site-1", "token-1")}},
+            ValueError,
+            id="clients_by_token",
+        ),
+        pytest.param(lambda answer: _with_roster(answer, version="0"), ValueError, id="roster_version_not_int"),
+        pytest.param(
+            lambda answer: _with_roster(answer, sites={"site-1": _roster_entry("gone")}),
+            ValueError,
+            id="roster_state_unknown",
+        ),
+    ],
+)
+def test_set_job_participants_raises_for_a_malformed_answer_and_takes_nothing_of_it(malformed, error):
+    engine = _server_job_engine()
+
+    with pytest.raises(error):
+        engine.set_job_participants(malformed(_hello_answer(_THREE_SITES, _SESSIONS_OF_TWO)))
+
+    assert engine.job_roster is None
+    assert engine.get_participating_clients() == {}
+    engine.server.stop_run.assert_not_called()
+
+
+def test_participating_clients_are_keyed_by_name_where_clients_register_with_the_server_of_the_job():
+    """In the simulator the server of the job holds its clients by the token of their registration."""
+    engine = _basic_engine()
+    engine.client_manager = ClientManager()
+    clients = [Client("site-1", "token-1"), Client("site-2", "token-2")]
+    engine.client_manager.set_clients({client.token: client for client in clients})
+
+    assert engine.get_participating_clients() == {"site-1": clients[0], "site-2": clients[1]}
 
 
 def _server_job_roster(monkeypatch, configured_grace):

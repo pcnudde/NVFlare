@@ -20,6 +20,7 @@ from threading import Lock
 from typing import Dict, List, Optional, Tuple
 
 from nvflare.apis.client import Client
+from nvflare.apis.client import from_dict as client_from_dict
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import (
     AdminCommandNames,
@@ -121,7 +122,9 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
 
         self.job_runner = None
         self.job_def_manager = None
-        self.job_roster: Optional[JobRoster] = None  # only in a server job process, from the start of its run
+        # Only in a server job process: from the answer of the parent process to its hello, or from the start of
+        # a run that has no parent process.
+        self.job_roster: Optional[JobRoster] = None
 
         self.kv_list = parse_vars(args.set)
 
@@ -573,17 +576,31 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
     def set_job_participants(self, reply: dict) -> None:
         """Takes the participants of the job from the answer of the parent process to the hello of this job process.
 
+        The clients of this process are from then on the participants, by name, whatever became of them. Each
+        holds the token of the session that its site had when the parent answered; a site that had none holds an
+        empty token. The roster of the job starts from the state and the site policy that the parent stated. A
+        site policy that this state already violates stops the run; it is not an error of the answer.
+
         Args:
             reply: the payload of the answer
 
         Raises:
-            Exception: the payload is malformed
+            Exception: the payload is malformed; nothing of it is taken
         """
-        self.client_manager.set_clients(reply[ServerCommandKey.CLIENTS])
+        clients = [client_from_dict(client_dict) for client_dict in reply[ServerCommandKey.CLIENTS]]
+        stated_roster = reply[ServerCommandKey.ROSTER]
+        tokens = reply.get(ServerCommandKey.CLIENT_TOKENS) or {}
+        for client in clients:
+            client.set_token(tokens.get(client.name) or "")
+        roster = self._create_roster(self.args.job_id, clients)
+        roster.apply_update(stated_roster)
 
-    def get_participating_clients(self):
-        # called from server's job cell
-        return self.client_manager.clients
+        self.client_manager.set_clients({client.name: client for client in clients})
+        self.job_roster = roster
+
+    def get_participating_clients(self) -> Dict[str, Client]:
+        """Returns the clients of the job that this process runs, by name."""
+        return {client.name: client for client in self.client_manager.get_clients().values()}
 
     def _create_roster(self, job_id: str, clients: List[Client]) -> JobRoster:
         """Creates the roster of the job that this process runs. It is closed when the run gets its end cause."""

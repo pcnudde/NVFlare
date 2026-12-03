@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Optional
+
+from nvflare.apis.client import Client
 from nvflare.apis.fl_constant import AdminCommandNames, FLContextKey, ServerCommandKey
 from nvflare.apis.shareable import ReservedHeaderKey, Shareable
 from nvflare.apis.utils.fl_context_utils import gen_new_peer_ctx
@@ -72,53 +75,61 @@ class ServerCommandAgent(object):
         if command_name == AdminCommandNames.ABORT:
             return self._abort(request)
 
-        # data = fobs.loads(request.payload)
-        data = request.payload
-
-        token = request.get_header(CellMessageHeaderKeys.TOKEN, None)
-        # client_name = request.get_header(CellMessageHeaderKeys.CLIENT_NAME, None)
-        client = None
-        if token:
-            client = self._get_client(token)
-            if client:
-                data.set_header(ServerCommandKey.FL_CLIENT, client)
-
         command = ServerCommands.get_command(command_name)
-        if command:
-            if command_name in ServerCommands.client_request_commands_names:
-                if not client:
-                    return make_reply(
-                        ReturnCode.AUTHENTICATION_ERROR,
-                        "Request from client: missing client token",
-                        None,
-                    )
-            elif not self._from_parent(request):
-                return make_reply(ReturnCode.AUTHENTICATION_ERROR, self._PARENT_REQUIRED)
-
-            with self.engine.new_context() as new_fl_ctx:
-                if command_name in ServerCommands.client_request_commands_names:
-                    error = self.engine.server.authentication_check(request)
-                    if error:
-                        return make_reply(ReturnCode.AUTHENTICATION_ERROR, error, None)
-                    self._note_request_of(client.name)
-
-                reply = command.process(data=data, fl_ctx=new_fl_ctx)
-                if reply is not None:
-                    return_message = new_cell_message({}, reply)
-                    return_message.set_header(MessageHeaderKey.RETURN_CODE, ReturnCode.OK)
-
-                    if isinstance(reply, Shareable):
-                        msg_root_id = reply.get_header(ReservedHeaderKey.MSG_ROOT_ID)
-                        msg_root_ttl = reply.get_header(ReservedHeaderKey.MSG_ROOT_TTL)
-                        if msg_root_id:
-                            return_message.set_header(MessageHeaderKey.MSG_ROOT_ID, msg_root_id)
-                        if msg_root_ttl:
-                            return_message.set_header(MessageHeaderKey.MSG_ROOT_TTL, msg_root_ttl)
-                else:
-                    return_message = make_reply(ReturnCode.PROCESS_EXCEPTION, "No process results", None)
-                return return_message
-        else:
+        if not command:
             return make_reply(ReturnCode.INVALID_REQUEST, "No server command found", None)
+
+        data = request.payload
+        client = None
+        if command_name in ServerCommands.client_request_commands_names:
+            client = self._resolve_client(request)
+            if client is None or not self._token_ok(request, client):
+                return make_reply(ReturnCode.AUTHENTICATION_ERROR, "Request from client: missing client token", None)
+            data.set_header(ServerCommandKey.FL_CLIENT, client)
+        elif not self._from_parent(request):
+            return make_reply(ReturnCode.AUTHENTICATION_ERROR, self._PARENT_REQUIRED)
+
+        with self.engine.new_context() as new_fl_ctx:
+            if client is not None:
+                error = self.engine.server.authentication_check(request)
+                if error:
+                    return make_reply(ReturnCode.AUTHENTICATION_ERROR, error, None)
+                self.engine.job_roster.touch(client.name)
+
+            reply = command.process(data=data, fl_ctx=new_fl_ctx)
+            if reply is None:
+                return make_reply(ReturnCode.PROCESS_EXCEPTION, "No process results", None)
+
+            return_message = new_cell_message({}, reply)
+            return_message.set_header(MessageHeaderKey.RETURN_CODE, ReturnCode.OK)
+            if isinstance(reply, Shareable):
+                msg_root_id = reply.get_header(ReservedHeaderKey.MSG_ROOT_ID)
+                msg_root_ttl = reply.get_header(ReservedHeaderKey.MSG_ROOT_TTL)
+                if msg_root_id:
+                    return_message.set_header(MessageHeaderKey.MSG_ROOT_ID, msg_root_id)
+                if msg_root_ttl:
+                    return_message.set_header(MessageHeaderKey.MSG_ROOT_TTL, msg_root_ttl)
+            return return_message
+
+    def _resolve_client(self, request: CellMessage) -> Optional[Client]:
+        """Returns the participant of the job whose job process sent the request.
+
+        It is the participant whose job cell is the origin of the message. What the sender states about itself
+        in the request is not used. None for any other sender.
+        """
+        roster = self.engine.job_roster
+        if roster is None:
+            return None
+        return roster.client_of_origin(request.get_header(MessageHeaderKey.ORIGIN))
+
+    @staticmethod
+    def _token_ok(request: CellMessage, client: Client) -> bool:
+        """Tells whether the request shows the session token of the participant.
+
+        It is the token of the session that the participant had when the parent answered the hello of this process.
+        """
+        token = request.get_header(CellMessageHeaderKeys.TOKEN, None)
+        return bool(token) and token == client.get_token()
 
     @staticmethod
     def _from_parent(request: CellMessage) -> bool:
@@ -151,22 +162,6 @@ class ServerCommandAgent(object):
             {MessageHeaderKey.RETURN_CODE: ReturnCode.OK}, {key: cause[key] for key in ("outcome", "reason")}
         )
 
-    def _get_client(self, token):
-        fl_server = self.engine.server
-        client_manager = fl_server.client_manager
-        clients = client_manager.clients
-        return clients.get(token)
-
-    def _note_request_of(self, client_name) -> None:
-        """Tells the roster of the job that a request of this site's job process arrived.
-
-        The name is that of the authenticated sender; what the sender states about itself in the request is not
-        used.
-        """
-        roster = self.engine.job_roster
-        if roster is not None and isinstance(client_name, str):
-            roster.touch(client_name)
-
     def aux_communicate(self, request: CellMessage) -> CellMessage:
 
         assert isinstance(request, CellMessage), "request must be CellMessage but got {}".format(type(request))
@@ -193,11 +188,16 @@ class ServerCommandAgent(object):
                 # I'll simply tell it that my service is not available, and it will retry.
                 return make_reply(ReturnCode.SERVICE_UNAVAILABLE)
 
-            # The cell authenticator validates this transport header. Keep it
-            # separate from sender-controlled peer context used by aux handlers.
-            client_name = request.get_header(CellMessageHeaderKeys.CLIENT_NAME)
+            # The sender is kept separate from the sender-controlled peer context that aux handlers use. For a
+            # cell that is not the job cell of a participant it is the transport header that the cell
+            # authenticator validates.
+            client = self._resolve_client(request)
+            if client is None:
+                client_name = request.get_header(CellMessageHeaderKeys.CLIENT_NAME)
+            else:
+                client_name = client.name
+                self.engine.job_roster.touch(client_name)
             fl_ctx.set_prop(FLContextKey.CLIENT_NAME, client_name, private=True, sticky=False)
-            self._note_request_of(client_name)
             reply = engine.dispatch(topic=topic, request=data, fl_ctx=fl_ctx)
             if reply:
                 shared_fl_ctx = gen_new_peer_ctx(fl_ctx)

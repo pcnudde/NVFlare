@@ -42,6 +42,7 @@ from nvflare.fuel.f3.cellnet.utils import make_reply
 from nvflare.fuel.utils.network_utils import get_open_ports
 from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, JobProcessReplyKey, new_cell_message
 from nvflare.private.fed.resource_stats.handoff import LAUNCH_GENERATION_OPTION
+from nvflare.private.fed.server.job_roster import RosterKey
 from nvflare.private.fed.utils.end_cause import EndReason
 from nvflare.private.fed.utils.fed_utils import fobs_initialize
 from tests.process_test_utils import OwnedProcesses
@@ -308,7 +309,17 @@ class _ParentStandIn:
         if self._scenario["hello"] == "stop":
             answer = {JobProcessReplyKey.STOP: EndReason.STOP_REQUESTED, JobProcessReplyKey.DETAIL: HELLO_STOP_DETAIL}
         else:
-            answer = {ServerCommandKey.CLIENTS: {}, ServerCommandKey.JOB_ID: job_id}
+            answer = {
+                ServerCommandKey.JOB_ID: job_id,
+                ServerCommandKey.CLIENTS: [],
+                ServerCommandKey.ROSTER: {
+                    RosterKey.VERSION: 0,
+                    RosterKey.SITES: {},
+                    RosterKey.MIN_SITES: None,
+                    RosterKey.REQUIRED_SITES: [],
+                },
+                ServerCommandKey.CLIENT_TOKENS: {},
+            }
         return make_reply(ReturnCode.OK, "", answer)
 
     def _abort_run(self):
