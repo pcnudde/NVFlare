@@ -20,8 +20,8 @@ chains them:
 
     K8sJobHandle (Pending -> terminate)
       -> poll() == JobReturnCode.EXCEPTION
-      -> the job runner's watcher of the server job records the exit code
-      -> the job is closed as FINISHED:EXECUTION_EXCEPTION
+      -> the job admission reads the exit code from the handle that the launch returned
+      -> the job is closed as FINISHED:EXECUTION_EXCEPTION, and no client site was asked to start it
 
 A client whose pod is stuck is reported by its client parent (client_executor_test.py); what the server makes
 of that report is decided by the site policy of the job, in the server job.
@@ -34,6 +34,7 @@ import pytest
 from nvflare.apis.job_def import RunStatus
 from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.app_opt.job_launcher.k8s_launcher import K8sJobHandle, PodPhase
+from nvflare.private.defs import TrainingTopic
 from nvflare.private.fed.server import job_admission
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
 from tests.job_lifecycle_test_utils import RIG_WATCHDOG, RunnerRig
@@ -108,9 +109,13 @@ def test_server_side_pending_timeout_reports_finished_execution_exception(_mock_
     monkeypatch.setattr(job_admission, "launch_server_job", lambda job, fl_ctx: (handle, "launch-1"))
 
     job_id = rig.run_job()
-    assert rig.spawner.run(f"sj-watch-{job_id}") == 1
+
+    # The pod never ran: no client site is asked to start the job, and there is no exit left to wait for.
+    assert rig.sent(f"cp:{TrainingTopic.START_JOB}") == []
+    assert rig.spawner.held("sj-watch-") == []
     rig.run_close()
 
+    assert RunStatus.RUNNING not in rig.history(job_id)
     assert rig.status(job_id) == RunStatus.FINISHED_EXECUTION_EXCEPTION
 
 

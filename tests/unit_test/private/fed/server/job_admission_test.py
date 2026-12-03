@@ -34,6 +34,7 @@ from nvflare.app_common.resource_managers.gpu_resource_manager import GPUResourc
 from nvflare.private.admin_defs import Message, MsgHeader, ReturnCode
 from nvflare.private.defs import ClientEndReason, TrainingTopic
 from nvflare.private.fed.resource_stats.coordinator import RESOURCE_REPORT_NOT_EXPECTED
+from nvflare.private.fed.server import job_admission
 from nvflare.private.fed.server.job_admission import (
     ADMISSION_IDLE_RESCAN,
     ADMISSION_RETRY_INTERVAL,
@@ -52,7 +53,7 @@ from nvflare.private.fed.server.job_record import (
 )
 from nvflare.private.fed.server.job_roster import Liveness, RosterKey, RosterReason
 from nvflare.private.fed.utils.job_cert_utils import find_job_cert
-from tests.job_lifecycle_test_utils import RunnerRig
+from tests.job_lifecycle_test_utils import FakeSJHandle, RunnerRig
 from tests.timing_utils import WAIT_TIMEOUT, ThreadGroup, wait_for
 
 # The runner reads a manual clock: a wait that the code under test should not make would never end by itself.
@@ -586,6 +587,83 @@ def test_failed_launch_removes_the_run_folder_and_tracks_nothing(rig):
     assert rig.told(DELETE_RUN, job_id) == list(rig.sites)
     assert rig.registry.views() == []
     assert "data:workspace" not in rig.timeline.kinds(job_id=job_id)
+
+
+@pytest.mark.parametrize(
+    "sj_code, status",
+    [
+        (JobReturnCode.EXCEPTION, RunStatus.FINISHED_EXECUTION_EXCEPTION),
+        (JobReturnCode.SUCCESS, RunStatus.FINISHED_ABNORMAL),
+    ],
+)
+def test_terminal_handle_starts_no_client(rig, sj_code, status):
+    # A launcher can return the handle of a run that has ended, such as a pod that stayed pending for too long.
+    rig.sj_exit_at_launch = sj_code
+
+    job_id = rig.run_job()
+
+    assert rig.sent(START) == []
+    view = rig.view(job_id)
+    assert (view.sj_live, view.sj_exit.code, view.end_cause.status) == (False, sj_code, status)
+    assert view.end_cause.source is CauseSource.SJ_EXIT
+    assert rig.spawner.held("sj-watch-") == []
+    assert not rig.runner.is_server_job_reachable(job_id)
+    assert _cancelled(rig) == list(rig.sites)
+    assert rig.meta(job_id)[JobMetaKey.SJ_EXIT.value]["code"] == sj_code
+    # The run folder, with whatever the server job process logged, is kept for the archive.
+    assert view.has_workspace and os.path.isdir(rig.run_dir(job_id))
+
+    rig.run_close()
+
+    assert rig.history(job_id) == [SUBMITTED, DISPATCHED, status.value]
+    assert rig.events.of(job_id) == [EventType.JOB_DEPLOYED, EventType.JOB_ABORTED]
+    assert rig.told(DELETE_RUN, job_id) == list(rig.sites)
+    assert "data:workspace" in rig.timeline.kinds(job_id=job_id)
+    assert not os.path.exists(rig.run_dir(job_id))
+    assert rig.registry.views() == []
+    # Stop messages go to job processes only: none is left, and none was started at a site.
+    assert rig.sent(ABORT) == [] and rig.sent(SJ_ABORT) == []
+    assert rig.sj(job_id).terminate_calls == 0
+    assert _resource_stats_forgotten(rig, job_id)
+
+
+class _UnreadableOnceHandle(FakeSJHandle):
+    """Handle of a running server job process whose first status read fails."""
+
+    def __init__(self, timeline, job_id):
+        super().__init__(timeline, job_id)
+        self.failed_polls = 0
+
+    def poll(self):
+        if not self.failed_polls:
+            self.failed_polls = 1
+            raise RuntimeError("cluster API is not reachable")
+        return super().poll()
+
+
+def test_handle_that_cannot_be_read_after_the_launch_is_left_to_the_exit_watcher(rig, monkeypatch, caplog):
+    def launch(job, fl_ctx):
+        rig.server_jobs[job.job_id] = _UnreadableOnceHandle(rig.timeline, job.job_id)
+        return rig.sj(job.job_id), "launch-1"
+
+    monkeypatch.setattr(job_admission, "launch_server_job", launch)
+
+    job_id = rig.run_job()
+
+    # The launch succeeded: the process is tracked and the job starts.
+    assert rig.sj(job_id).failed_polls == 1
+    assert "cannot read the state of the server job after its launch: RuntimeError" in caplog.text
+    view = rig.view(job_id)
+    assert (view.sj_live, view.sj_exit, view.end_cause, view.has_workspace) == (True, None, None, True)
+    assert rig.status(job_id) == RUNNING
+    assert rig.told(START, job_id) == list(rig.sites)
+    assert rig.spawner.held("sj-watch-") == [f"sj-watch-{job_id}"]
+
+    rig.sj_exit(job_id, JobReturnCode.EXCEPTION)
+
+    assert rig.view(job_id).sj_exit.code == JobReturnCode.EXCEPTION
+    rig.run_close()
+    assert rig.status(job_id) == RunStatus.FINISHED_EXECUTION_EXCEPTION.value
 
 
 def test_completed_report_during_launch_commits_without_starting_clients(rig):

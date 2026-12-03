@@ -1657,6 +1657,8 @@ class RunnerRig:
         self.deploy_settings = None
         self.deploy_error = None
         self.launch_error = None
+        # The exit code of a server job process that has ended when its launch returns; None: it runs.
+        self.sj_exit_at_launch = None
         self.sj_exits_on_terminate = True
         self._actions = {}
         self._tokens = {}
@@ -1883,6 +1885,8 @@ class RunnerRig:
             raise self.launch_error
         handle = FakeSJHandle(self.timeline, job.job_id, exits_on_terminate=self.sj_exits_on_terminate)
         self.server_jobs[job.job_id] = handle
+        if self.sj_exit_at_launch is not None:
+            handle.exit(self.sj_exit_at_launch)
         return handle, f"launch-{len(self.server_jobs)}"
 
     def _command_server_job(self, job_id, command_name, command_data, timeout=5.0, optional=False):

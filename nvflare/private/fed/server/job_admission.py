@@ -29,7 +29,7 @@ import shutil
 import threading
 import uuid
 from enum import Enum
-from typing import Callable, Dict, Iterable, List, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.client import Client
@@ -44,7 +44,7 @@ from nvflare.apis.fl_constant import (
 )
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import ALL_SITES, Job, JobMetaKey, RunStatus
-from nvflare.apis.job_launcher_spec import JobHandleSpec, JobLauncherSpec, JobProcessArgs
+from nvflare.apis.job_launcher_spec import JobHandleSpec, JobLauncherSpec, JobProcessArgs, JobReturnCode
 from nvflare.apis.job_scheduler_spec import DispatchInfo
 from nvflare.apis.utils.fl_context_utils import generate_log_message
 from nvflare.apis.workspace import Workspace
@@ -568,7 +568,8 @@ class JobAdmission:
             # A site that takes no part is known to send no report: it is not shown as missing.
             runner.resource_stats.disable_clients(job_id, deploy_failed)
         handle, generation = launch_server_job(job, fl_ctx)
-        return runner._dispatch(job_id, SJLaunched(handle, generation, None, stats))
+        exit_code = self._exit_code_at_launch(job_id, handle)
+        return runner._dispatch(job_id, SJLaunched(handle, generation, exit_code, stats))
 
     def _start_clients(self, job: Job, sites: Dict[str, DispatchInfo], step: StartClients, fl_ctx: FLContext):
         runner, job_id = self._runner, job.job_id
@@ -615,6 +616,23 @@ class JobAdmission:
         )
         if stopped:
             logger.info(f"Job: {job_id} ends as {stop.status.value} ({stop.source.value}): {stop.reason}")
+
+    @staticmethod
+    def _exit_code_at_launch(job_id: str, handle: JobHandleSpec) -> Optional[int]:
+        """Returns the exit code of a server job process that had ended when its launch returned; None: it runs.
+
+        A launcher may return the handle of a run that has ended. A handle that cannot be read is taken for a
+        running process: the launch succeeded, and the exit watcher reads the handle again.
+        """
+        try:
+            code = handle.poll()
+        except Exception as e:
+            logger.error(
+                f"job {job_id}: cannot read the state of the server job after its launch: {secure_format_exception(e)}"
+            )
+            secure_log_traceback(logger)
+            return None
+        return None if code == JobReturnCode.UNKNOWN else code
 
     def _register_resource_stats(self, job_id: str, client_sites: List[str]) -> bool:
         """Returns whether resource statistics are collected for the job. They are optional: never raises."""

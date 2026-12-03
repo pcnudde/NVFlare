@@ -898,6 +898,23 @@ def test_rig_deploy_that_fails_leaves_its_detail_on_the_context_as_the_deploy_of
     assert fl_ctx.get_prop(FLContextKey.JOB_DEPLOY_DETAIL) == ["server: server app cannot be deployed"]
 
 
+def test_rig_launch_returns_the_handle_of_an_ended_server_job_when_the_test_set_its_exit_code(rig):
+    job = rig.store.get_job(rig.submit(), FLContext())
+    fl_ctx = rig.engine.new_context()
+    during_launch = []
+    rig.during("launch_sj", lambda: during_launch.append(dict(rig.server_jobs)))
+
+    rig.sj_exit_at_launch = JobReturnCode.EXCEPTION
+    ended, _ = rig._launch_server_job(job, fl_ctx)
+    rig.sj_exit_at_launch = None
+    running, _ = rig._launch_server_job(job, fl_ctx)
+
+    # The process ends before the launch returns, and after what the test does during the launch.
+    assert during_launch == [{}]
+    assert (ended.poll(), running.poll()) == (JobReturnCode.EXCEPTION, JobReturnCode.UNKNOWN)
+    assert rig.timeline.kinds(job_id=job.job_id).count("sj_exit") == 1
+
+
 def test_rig_site_that_logged_out_has_no_session_and_one_that_registered_again_a_new_one(rig):
     old_token = rig.token("site-2")
 
