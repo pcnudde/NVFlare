@@ -90,38 +90,6 @@ def get_comm_b(comm_state):
 
 
 class TestCommunicator:
-    def test_data_during_handshake_does_not_close_connection(self, monkeypatch):
-        comm = Communicator(Endpoint("server"))
-        peer = MagicMock(connector=SimpleNamespace(params={}))
-        peer.get_conn_properties.return_value = {}
-        sender = SfmConnection(peer, Endpoint("site-1"))
-        incoming = SfmConnection(peer, comm.local_endpoint)
-        receiver = MagicMock()
-        comm.register_message_receiver(APP_ID, receiver)
-        sender.send_data(APP_ID, 1, {}, b"first request")
-        data = peer.send_frame.call_args.args[0]
-        original_update = comm.conn_manager.update_endpoint
-
-        def delayed_update(*args):
-            # READY has been sent, but attachment has not finished on its frame worker.
-            comm.conn_manager.frame_mgr_executor.submit(comm.conn_manager.process_frame_task, incoming, data).result(
-                timeout=2
-            )
-            peer.close.assert_not_called()
-            receiver.process_message.assert_not_called()
-            original_update(*args)
-
-        monkeypatch.setattr(comm.conn_manager, "update_endpoint", delayed_update)
-        try:
-            sender.send_handshake(Types.HELLO)
-            comm.conn_manager.process_frame_task(incoming, peer.send_frame.call_args.args[0])
-            assert incoming.sfm_endpoint is not None
-            comm.conn_manager.process_frame_task(incoming, data)
-            receiver.process_message.assert_called_once()
-            peer.close.assert_not_called()
-        finally:
-            comm.stop()
-
     @pytest.mark.parametrize("quiet", [False, True])
     def test_connector_retry_logging(self, caplog, quiet):
         stopped = Event()

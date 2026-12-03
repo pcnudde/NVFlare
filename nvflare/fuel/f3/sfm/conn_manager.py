@@ -16,6 +16,7 @@ import os
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Dict, List, Optional
 
 import msgpack
@@ -46,6 +47,8 @@ CONN_THREAD_POOL_SIZE = 16
 INIT_WAIT = 1
 MAX_WAIT = 10
 SILENT_RECONNECT_TIME = 5
+ENDPOINT_ATTACH_WAIT = 5
+MAX_ENDPOINT_ATTACH_WAITERS = FRAME_THREAD_POOL_SIZE // 4
 SELF_ADDR = "0.0.0.0:0"
 
 log = logging.getLogger(__name__)
@@ -57,6 +60,21 @@ handle_count = 0
 def _peer_cert(conn_props: dict):
     der = get_param(conn_props, DriverParams.PEER_CERT)
     return x509.load_der_x509_certificate(der) if der else None
+
+
+@contextmanager
+def _free_slots(*semaphores):
+    """Takes one slot of every semaphore without blocking; yields whether all of them had one."""
+    taken = []
+    try:
+        for semaphore in semaphores:
+            if not semaphore.acquire(blocking=False):
+                break
+            taken.append(semaphore)
+        yield len(taken) == len(semaphores)
+    finally:
+        for semaphore in taken:
+            semaphore.release()
 
 
 def get_handle():
@@ -95,6 +113,7 @@ class ConnManager(ConnMonitor):
         self.stopped = False
         self.conn_mgr_executor = ThreadPoolExecutor(CONN_THREAD_POOL_SIZE, "conn_mgr")
         self.frame_mgr_executor = ThreadPoolExecutor(FRAME_THREAD_POOL_SIZE, "frame_mgr")
+        self.endpoint_attach_waiters = threading.BoundedSemaphore(MAX_ENDPOINT_ATTACH_WAITERS)
         self.lock = threading.Lock()
         self.null_conn = NullConnection()
         stats = StatsPoolManager.get_pool("sfm_send_frame")
@@ -391,31 +410,33 @@ class ConnManager(ConnMonitor):
                 headers = msgpack.unpackb(frame[PREFIX_LEN : PREFIX_LEN + prefix.header_len])
 
             if prefix.type in (Types.HELLO, Types.READY):
-                data = self.get_dict_payload(prefix, frame)
-                version = data.get(HandshakeKeys.FLARE_PROTOCOL)
-                if type(version) is not int or version != FLARE_PROTOCOL_VERSION:
-                    name = data.get(HandshakeKeys.ENDPOINT_NAME)
-                    log.warning(f"Rejecting endpoint {name}: incompatible FLARE protocol {version!r}")
-                    sfm_conn.conn.close()
-                    # Report the failed attempt without touching an existing endpoint of the same name.
-                    endpoint = Endpoint(name, data)
-                    endpoint.state = EndpointState.ERROR
-                    self.notify_monitors(endpoint)
-                    return
+                sfm_conn.handshake_received = True
+                try:
+                    data = self.get_dict_payload(prefix, frame)
+                    version = data.get(HandshakeKeys.FLARE_PROTOCOL)
+                    if type(version) is not int or version != FLARE_PROTOCOL_VERSION:
+                        name = data.get(HandshakeKeys.ENDPOINT_NAME)
+                        log.warning(f"Rejecting endpoint {name}: incompatible FLARE protocol {version!r}")
+                        sfm_conn.conn.close()
+                        # Report the failed attempt without touching an existing endpoint of the same name.
+                        endpoint = Endpoint(name, data)
+                        endpoint.state = EndpointState.ERROR
+                        self.notify_monitors(endpoint)
+                        return
 
-                if prefix.type == Types.HELLO:
-                    sfm_conn.send_handshake(Types.READY)
+                    if prefix.type == Types.HELLO:
+                        sfm_conn.send_handshake(Types.READY)
 
-                self.update_endpoint(sfm_conn, data)
+                    self.update_endpoint(sfm_conn, data)
+                finally:
+                    sfm_conn.handshake_done.set()
             elif prefix.type == Types.PING:
                 sfm_conn.send_heartbeat(Types.PONG)
             elif prefix.type == Types.PONG:
                 log.debug(f"PONG received for {sfm_conn.conn}")
                 # No action is needed for PONG. The last_activity is already updated
             elif prefix.type == Types.DATA:
-                if sfm_conn.sfm_endpoint is None:
-                    # READY may arrive before the concurrent handshake task finishes attaching the endpoint.
-                    log.debug("Ignoring DATA before endpoint attachment")
+                if not self.wait_for_endpoint(sfm_conn):
                     return
                 if prefix.length > PREFIX_LEN + prefix.header_len:
                     payload = frame[PREFIX_LEN + prefix.header_len :]
@@ -440,6 +461,36 @@ class ConnManager(ConnMonitor):
         except Exception as ex:
             log.error(f"Error processing frame: {secure_format_exception(ex)}")
             log.debug(secure_format_traceback())
+
+    def wait_for_endpoint(self, sfm_conn: SfmConnection) -> bool:
+        """Tell whether DATA received on the connection can be delivered.
+
+        The peer may send DATA as soon as it has READY, while another frame worker is still handling the
+        handshake frame of this connection: such a frame waits until that handshake is settled.
+        The number of waiting frame workers is limited, so that frames on connections without a handshake
+        cannot occupy the pool that also runs the handshakes. Until the handshake frame of a connection
+        arrives, the share of that connection is limited too, so that it cannot keep the frames of other
+        connections from waiting; once it is being handled, the wait ends with that handling. A connection
+        whose frame waited the whole time is not waited for again.
+        """
+        timed_out = False
+        if sfm_conn.sfm_endpoint is None and not sfm_conn.handshake_done.is_set():
+            own_limit = () if sfm_conn.handshake_received else (sfm_conn.handshake_waiters,)
+            with _free_slots(*own_limit, self.endpoint_attach_waiters) as may_wait:
+                if may_wait and not sfm_conn.handshake_done.wait(ENDPOINT_ATTACH_WAIT):
+                    timed_out = True
+                    sfm_conn.handshake_done.set()
+
+        if sfm_conn.sfm_endpoint is not None:
+            return True
+
+        if timed_out:
+            log.warning(
+                f"Dropping DATA on {sfm_conn.get_name()}: no handshake completed in {ENDPOINT_ATTACH_WAIT} seconds"
+            )
+        else:
+            log.debug(f"Ignoring DATA on {sfm_conn.get_name()}: no endpoint attached")
+        return False
 
     def process_frame(self, sfm_conn: SfmConnection, frame: BytesAlike):
         if self.stopped:
@@ -554,6 +605,7 @@ class ConnManager(ConnMonitor):
                 return
 
             sfm_conn = self.sfm_conns.pop(name)
+            sfm_conn.handshake_done.set()
             sfm_endpoint = sfm_conn.sfm_endpoint
             if sfm_endpoint is None:
                 log.debug(f"Connection {name} is closed before SFM handshake")

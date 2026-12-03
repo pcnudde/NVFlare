@@ -24,6 +24,8 @@ from nvflare.fuel.f3.endpoint import Endpoint
 from nvflare.fuel.f3.sfm.constants import FLARE_PROTOCOL_VERSION, HandshakeKeys, Types
 from nvflare.fuel.f3.sfm.prefix import PREFIX_LEN, Prefix
 
+MAX_HANDSHAKE_WAITERS = 2
+
 log = logging.getLogger(__name__)
 
 
@@ -60,6 +62,13 @@ class SfmConnection:
         self.conn = conn
         self.local_endpoint = local_endpoint
         self.sfm_endpoint = None
+        # Set once there is no handshake left to wait for: the handshake frame of the peer was handled
+        # (endpoint attached or handshake rejected), the connection was closed, or a frame waited the whole
+        # bound for it. From then on sfm_endpoint alone tells whether DATA can be delivered.
+        self.handshake_done = threading.Event()
+        # Bounds the frames that wait while no handshake frame of the peer has arrived.
+        self.handshake_waiters = threading.BoundedSemaphore(MAX_HANDSHAKE_WAITERS)
+        self.handshake_received = False
         self.last_activity = 0
         self.sequence = 0
         self.lock = threading.Lock()
