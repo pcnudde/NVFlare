@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from argparse import Namespace
+from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -735,6 +736,12 @@ def test_simulator_return_code_is_the_run_status_else_the_exit_code_of_its_proce
     reported = {} if run_status is None else {"run_status": run_status}
 
     assert runner._get_return_code(reported, SimpleNamespace(exitcode=exit_code)) == return_code
+
+
+def test_simulator_runner_can_be_sent_to_the_process_that_runs_the_simulation():
+    runner = SimulatorRunner(job_folder="", workspace="")
+
+    ForkingPickler.dumps(runner)
 
 
 @pytest.fixture
@@ -1452,7 +1459,8 @@ class TestSimulatorRunner:
             fire_event=lambda event_type, site: None,
         )
         runner.server = SimpleNamespace(engine=SimpleNamespace(job_roster=roster))
-        statement_lock = runner._roster_statement_lock = ObservedLock()
+        statement_lock = ObservedLock()
+        monkeypatch.setattr(simulator_runner_module, "_roster_statement_lock", statement_lock)
         first_is_applying, second_is_applying, release_first = (threading.Event() for _ in range(3))
         apply_update = roster.apply_update
 

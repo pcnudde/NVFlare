@@ -85,6 +85,8 @@ CLIENT_CREATE_POOL_SIZE = 200
 POOL_STATS_DIR = "pool_stats"
 SIMULATOR_POOL_STATS = "simulator_cell_stats.json"
 SERVER_START_CHECK_INTERVAL = 0.1
+# One simulator run per process. The lock is not on the runner: the runner is pickled for the run process.
+_roster_statement_lock = threading.Lock()
 
 
 class _SimulationJobMetaValidator(JobMetaValidator):
@@ -141,7 +143,6 @@ class SimulatorRunner(FLComponent):
         self.deploy_args = None
         self.build_ctx = None
         self.server_custom_folder = None
-        self._roster_statement_lock = threading.Lock()
 
         self.clients_created = 0
 
@@ -628,7 +629,7 @@ class SimulatorRunner(FLComponent):
         """
         reason = RosterReason.UNSAFE_JOB if end_reason == ClientEndReason.UNSAFE_JOB else RosterReason.CJ_ENDED
         roster = self.server.engine.job_roster
-        with self._roster_statement_lock:
+        with _roster_statement_lock:
             roster.apply_update(
                 {
                     RosterKey.VERSION: roster.version + 1,
