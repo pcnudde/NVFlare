@@ -166,6 +166,42 @@ def test_resources_authorization_denial_uses_existing_cli_exit_and_envelope(monk
     assert payload["error_code"] != "RESOURCE_DATA_UNAVAILABLE"
 
 
+@pytest.mark.parametrize("operation", ["shutdown", "restart"])
+def test_system_shutdown_with_running_jobs_is_jobs_running(monkeypatch, capsys, operation):
+    from nvflare.fuel.flare_api.flare_api import Session
+    from nvflare.fuel.hci.client.api import APIStatus
+    from nvflare.tool.system import system_cli
+
+    commands = []
+
+    def do_command(command, props=None):
+        commands.append(command)
+        refused = command == f"{operation} all"
+        meta = {"status": "job_running", "info": "job-a, job-b"} if refused else {"status": "ok", "info": ""}
+        return {"status": APIStatus.SUCCESS, "meta": meta}
+
+    # Real Session reply handling and the real command handler; only the admin transport is fake.
+    session = Session.__new__(Session)
+    session.api = MagicMock(closed=False)
+    session.api.do_command.side_effect = do_command
+    args = MagicMock(target="all", client_names=[], force=True, no_wait=False, timeout=30.0)
+    monkeypatch.setattr(system_cli, "_get_system_session", lambda _args=None: session)
+    monkeypatch.setattr(cli_schema, "handle_schema_flag", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli_output, "_output_format", "json")
+
+    with pytest.raises(SystemExit) as raised:
+        getattr(system_cli, f"cmd_system_{operation}")(args)
+
+    assert raised.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["exit_code"] == 1
+    assert payload["error_code"] == "JOBS_RUNNING"
+    assert "jobs still running: job-a, job-b" in payload["message"]
+    assert "nvflare job abort" in payload["hint"]
+    assert commands[-1] == f"{operation} all"
+    session.api.logout.assert_called_once()
+
+
 def test_run_routes_cli_exception_through_error_envelope(capsys):
     args = MagicMock()
     args.format = "json"

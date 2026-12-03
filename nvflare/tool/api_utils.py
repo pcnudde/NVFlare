@@ -19,8 +19,12 @@ from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import List, Optional
 
-from nvflare.fuel.flare_api.api_spec import JobNotFound, NoConnection, TargetType
+from nvflare.apis.job_def import RunStatus
+from nvflare.fuel.flare_api.api_spec import JobNotDone, JobNotFound, NoConnection, TargetType
 from nvflare.fuel.flare_api.flare_api import Session
+
+_ACTIVE_JOB_STATUSES = (RunStatus.DISPATCHED.value, RunStatus.RUNNING.value)
+_SHUTDOWN_ATTEMPTS = 3
 
 
 class SystemStartTimeout(RuntimeError):
@@ -66,41 +70,56 @@ def shutdown_system(
 def shutdown_system_by_session(
     sess: Session, timeout_in_sec: int = 20, wait: bool = True, verbose: bool = True
 ) -> dict:
+    """Aborts the jobs that the server is starting or running, then shuts down the server and all clients.
+
+    The server refuses the shutdown for a job that it took from the queue after the jobs were listed. The jobs
+    are then listed again and the new ones aborted, up to three times.
+
+    Returns: a dict; ``active_job_ids`` holds each job for which an abort was requested, once
+
+    Raises:
+        JobNotDone: the server still refused the last shutdown request because of unfinished jobs
+    """
     from nvflare.tool.cli_output import print_human
 
-    if verbose:
-        print_human("checking running jobs")
-    jobs = sess.list_jobs()
-    active_job_ids = get_running_job_ids(jobs)
-    if len(active_job_ids) > 0:
+    def say(text: str):
         if verbose:
-            print_human("Warning: current running jobs will be aborted")
-        abort_jobs(sess, active_job_ids)
-    if wait:
-        if verbose:
-            print_human("shutdown NVFLARE and wait for completion")
-    else:
-        if verbose:
-            print_human("shutdown NVFLARE")
-    sess.shutdown(TargetType.ALL, wait=wait, timeout=timeout_in_sec)
+            print_human(text)
+
+    aborted_job_ids = []
+    for attempt in range(1, _SHUTDOWN_ATTEMPTS + 1):
+        say("checking running jobs")
+        job_ids = [job_id for job_id in get_active_job_ids(sess.list_jobs()) if job_id not in aborted_job_ids]
+        if job_ids:
+            say("Warning: current running jobs will be aborted")
+            abort_jobs(sess, job_ids)
+            aborted_job_ids.extend(job_ids)
+        say("shutdown NVFLARE and wait for completion" if wait else "shutdown NVFLARE")
+        try:
+            sess.shutdown(TargetType.ALL, wait=wait, timeout=timeout_in_sec)
+            break
+        except JobNotDone:
+            if attempt == _SHUTDOWN_ATTEMPTS:
+                raise
     return {
         "server_reachable": True,
         "already_stopped": False,
-        "active_job_ids": active_job_ids,
-        "active_jobs_aborted": bool(active_job_ids),
+        "active_job_ids": aborted_job_ids,
+        "active_jobs_aborted": bool(aborted_job_ids),
         "wait": wait,
     }
 
 
-def get_running_job_ids(jobs: list) -> List[str]:
-    running_job_ids = []
+def get_active_job_ids(jobs: list) -> List[str]:
+    """Returns the ids of the listed jobs that the server is starting or running."""
+    active_job_ids = []
     for job in jobs or []:
-        if not isinstance(job, dict) or job.get("status") != "RUNNING":
+        if not isinstance(job, dict) or job.get("status") not in _ACTIVE_JOB_STATUSES:
             continue
         job_id = job.get("job_id") or job.get("id")
         if job_id:
-            running_job_ids.append(job_id)
-    return running_job_ids
+            active_job_ids.append(job_id)
+    return active_job_ids
 
 
 def abort_jobs(sess, job_ids):

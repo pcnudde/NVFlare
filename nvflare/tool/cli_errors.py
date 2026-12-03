@@ -115,6 +115,10 @@ _ERROR_REGISTRY: Dict[str, Dict[str, str]] = {
         "message": "Job '{job_id}' is not currently running.",
         "hint": "Use 'nvflare job list' to check job status.",
     },
+    "JOBS_RUNNING": {
+        "message": "The server has unfinished jobs.",
+        "hint": "Wait for the jobs to finish or abort them with 'nvflare job abort <job_id>', then try again.",
+    },
     "JOB_NOT_DONE": {
         "message": "Job '{job_id}' has not finished.",
         "hint": "Use 'nvflare job wait <job_id>' or 'nvflare job monitor <job_id>' before downloading results.",

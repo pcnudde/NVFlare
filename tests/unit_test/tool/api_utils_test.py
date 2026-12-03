@@ -592,6 +592,183 @@ def test_certificate_acquisition_failures_retry_with_real_session(tmp_path, monk
     assert all(session.api.closed for session in sessions)
 
 
+class _AdminServer:
+    """Answers list_jobs, abort_job and shutdown the way the server does for the jobs it holds.
+
+    listed: the stored status of each job, as list_jobs shows it.
+    blocking: the jobs the server works on and that no one asked to stop; they make it refuse a shutdown.
+    """
+
+    def __init__(self, listed: dict, blocking=None):
+        self.listed = dict(listed)
+        self.blocking = set(self.listed if blocking is None else blocking)
+        self.abort_replies = {}
+        self.after_refusals = []
+        self.commands = []
+        self.stopped = False
+
+    def do_command(self, command, props=None):
+        from nvflare.fuel.hci.client.api import APIStatus
+
+        self.commands.append(command)
+        name, _, job_id = command.partition(" ")
+        meta = {"status": "ok", "info": ""}
+        if name == "list_jobs":
+            meta["jobs"] = [{"job_id": job_id, "status": status} for job_id, status in self.listed.items()]
+        elif name == "abort_job":
+            meta = self.abort_replies.get(job_id) or {
+                "status": "ok",
+                "info": f"Abort of job {job_id} has been requested.",
+                "job_id": job_id,
+                "abort_result": "abort_requested",
+                "job_status": self.listed[job_id],
+                "job_verdict": "FINISHED:ABORTED",
+            }
+            if meta["status"] in ("ok", "job_finishing"):
+                self.blocking.discard(job_id)
+        elif command == "shutdown all":
+            if self.blocking:
+                meta = {"status": "job_running", "info": ", ".join(sorted(self.blocking))}
+                if self.after_refusals:
+                    self.after_refusals.pop(0)()
+            else:
+                self.stopped = True
+        return {"status": APIStatus.SUCCESS, "meta": meta}
+
+    def session(self):
+        from nvflare.fuel.flare_api.flare_api import Session
+
+        session = Session.__new__(Session)
+        session.api = MagicMock(closed=False)
+        session.api.do_command.side_effect = self.do_command
+        return session
+
+    def shut_down(self):
+        from nvflare.tool.api_utils import shutdown_system_by_session
+
+        return shutdown_system_by_session(self.session(), wait=False, verbose=False)
+
+
+def test_shutdown_helper_aborts_dispatched_jobs():
+    server = _AdminServer(
+        {"queued": "SUBMITTED", "starting": "DISPATCHED", "running": "RUNNING", "done": "FINISHED:COMPLETED"},
+        blocking={"starting", "running"},
+    )
+
+    result = server.shut_down()
+
+    assert server.commands == ["list_jobs", "abort_job starting", "abort_job running", "shutdown all"]
+    assert server.stopped
+    assert result["active_job_ids"] == ["starting", "running"]
+    assert result["active_jobs_aborted"] is True
+
+
+def test_shutdown_helper_second_pass_after_late_claim(monkeypatch):
+    from nvflare.fuel.flare_api import flare_api
+    from nvflare.tool import api_utils
+
+    # The server took the queued job from the queue before the listing and stores its new status after it:
+    # it refuses the shutdown for a job that the first listing still showed as queued.
+    server = _AdminServer({"running": "RUNNING", "claimed": "SUBMITTED"}, blocking={"running", "claimed"})
+    server.after_refusals = [lambda: server.listed.update(claimed="DISPATCHED")]
+    clock = isolate_time(monkeypatch, api_utils, flare_api)
+    monkeypatch.setattr(clock, "sleep", MagicMock(side_effect=AssertionError("the helper must not sleep")))
+
+    server.shut_down()
+
+    assert server.commands == [
+        "list_jobs",
+        "abort_job running",
+        "shutdown all",
+        "list_jobs",
+        "abort_job claimed",
+        "shutdown all",
+    ]
+    assert server.stopped
+
+
+def test_shutdown_helper_reports_each_job_once():
+    # An aborted job stays listed as running until its final status is stored.
+    server = _AdminServer(
+        {"running": "RUNNING", "first": "SUBMITTED", "second": "SUBMITTED"},
+        blocking={"running", "first", "second"},
+    )
+    server.after_refusals = [
+        lambda: server.listed.update(first="DISPATCHED"),
+        lambda: server.listed.update(second="RUNNING"),
+    ]
+
+    result = server.shut_down()
+
+    assert server.stopped
+    assert result["active_job_ids"] == ["running", "first", "second"]
+    assert [c for c in server.commands if c.startswith("abort_job")] == [
+        "abort_job running",
+        "abort_job first",
+        "abort_job second",
+    ]
+
+
+def test_shutdown_helper_raises_after_the_third_refusal():
+    from nvflare.fuel.flare_api.api_spec import JobNotDone
+
+    server = _AdminServer({"claimed": "SUBMITTED"}, blocking={"claimed"})
+
+    with pytest.raises(JobNotDone, match="jobs still running: claimed"):
+        server.shut_down()
+
+    assert server.commands == ["list_jobs", "shutdown all"] * 3
+    assert not server.stopped
+
+
+@pytest.mark.parametrize("first_abort", ["finishing", "deleted", "real_error"])
+def test_shutdown_helper_continues_after_job_finishing_and_stops_on_a_real_error(first_abort):
+    from nvflare.fuel.flare_api.api_spec import InternalError
+
+    server = _AdminServer({"first": "RUNNING", "second": "RUNNING"})
+    server.abort_replies["first"] = {
+        "finishing": {
+            "status": "job_finishing",
+            "info": "Job first is already ending with outcome FINISHED:COMPLETED; the outcome is unchanged.",
+            "job_id": "first",
+            "abort_result": "job_finishing",
+            "job_status": "RUNNING",
+            "job_verdict": "FINISHED:COMPLETED",
+        },
+        "deleted": {"status": "invalid_job_id", "info": "first"},
+        "real_error": {"status": "internal_error", "info": "abort failed"},
+    }[first_abort]
+    if first_abort == "deleted":
+        server.blocking.discard("first")
+
+    if first_abort == "real_error":
+        with pytest.raises(InternalError, match="abort failed"):
+            server.shut_down()
+        assert server.commands == ["list_jobs", "abort_job first"]
+        assert not server.stopped
+    else:
+        result = server.shut_down()
+        assert server.commands == ["list_jobs", "abort_job first", "abort_job second", "shutdown all"]
+        assert server.stopped
+        assert result["active_job_ids"] == ["first", "second"]
+
+
+def test_active_job_ids_are_the_dispatched_and_running_jobs():
+    from nvflare.tool.api_utils import get_active_job_ids
+
+    jobs = [
+        {"job_id": "queued", "status": "SUBMITTED"},
+        {"job_id": "starting", "status": "DISPATCHED"},
+        {"id": "running", "status": "RUNNING"},
+        {"job_id": "done", "status": "FINISHED:ABORTED"},
+        {"status": "RUNNING"},
+        "not a job",
+    ]
+
+    assert get_active_job_ids(jobs) == ["starting", "running"]
+    assert get_active_job_ids(None) == []
+
+
 @pytest.fixture(autouse=True)
 def _isolate_module_clocks(monkeypatch):
     isolate_time(

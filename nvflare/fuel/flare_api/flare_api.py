@@ -290,7 +290,7 @@ class Session(SessionSpec):
             elif cmd_status == MetaStatusValue.INVALID_JOB_ID:
                 raise JobNotFound(f"no such job: {info}")
             elif cmd_status == MetaStatusValue.JOB_RUNNING:
-                raise JobNotDone(f"job {info} is still running")
+                raise JobNotDone(f"jobs still running: {info}")
             elif cmd_status == MetaStatusValue.JOB_NOT_RUNNING:
                 raise JobNotRunning(f"job {info} is not running")
             elif cmd_status == MetaStatusValue.CLIENTS_RUNNING:
@@ -1013,15 +1013,17 @@ class Session(SessionSpec):
     def shutdown_system(self):
         """Shutdown the whole NVFLARE system including FL server, and all FL clients.
 
+        Returns once the server accepted the shutdown; it does not wait for the system to stop.
+
         Returns: None
+
+        Raises:
+            JobNotDone: the server refused because it has unfinished jobs that were not aborted
 
         Note: the user must be a Project Admin to use this method; otherwise the NOT_AUTHORIZED exception will be raised.
 
         """
         self._do_command(f"{AdminCommandNames.SHUTDOWN} {TargetType.ALL}")
-        sys_info = self._do_get_system_info(AdminCommandNames.ADMIN_CHECK_STATUS)
-        if sys_info.server_info.status != "stopped":
-            raise JobNotDone("there are still running jobs")
 
     def ls_target(self, target: str, options: Optional[str] = None, path: Optional[str] = None) -> str:
         """Run the "ls" command on the specified target and return the result.

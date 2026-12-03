@@ -404,7 +404,7 @@ def cmd_system_resources(args):
 
 
 def cmd_system_shutdown(args):
-    from nvflare.fuel.flare_api.api_spec import AuthenticationError, InvalidTarget, NoConnection
+    from nvflare.fuel.flare_api.api_spec import AuthenticationError, InvalidTarget, JobNotDone, NoConnection
     from nvflare.tool.cli_schema import handle_schema_flag
 
     handle_schema_flag(
@@ -441,6 +441,9 @@ def cmd_system_shutdown(args):
     except InvalidTarget as e:
         output_error("INVALID_ARGS", exit_code=4, detail=str(e))
         raise SystemExit(4)
+    except JobNotDone as e:
+        output_error("JOBS_RUNNING", detail=str(e))
+        raise SystemExit(1)
     except TimeoutError as e:
         output_error_message(
             "TIMEOUT",
@@ -468,7 +471,7 @@ def cmd_system_shutdown(args):
 
 
 def cmd_system_restart(args):
-    from nvflare.fuel.flare_api.api_spec import AuthenticationError, InvalidTarget, NoConnection
+    from nvflare.fuel.flare_api.api_spec import AuthenticationError, InvalidTarget, JobNotDone, NoConnection
     from nvflare.tool.cli_schema import handle_schema_flag
 
     handle_schema_flag(
@@ -505,6 +508,9 @@ def cmd_system_restart(args):
     except InvalidTarget as e:
         output_error("INVALID_ARGS", exit_code=4, detail=str(e))
         raise SystemExit(4)
+    except JobNotDone as e:
+        output_error("JOBS_RUNNING", detail=str(e))
+        raise SystemExit(1)
     except TimeoutError as e:
         output_error_message(
             "TIMEOUT",

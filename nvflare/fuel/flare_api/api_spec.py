@@ -529,7 +529,12 @@ class SessionSpec(ABC):
     def shutdown_system(self):
         """Shut down the whole NVFLARE system including the FL server and all FL clients.
 
+        Returns once the server accepted the shutdown; it does not wait for the system to stop.
+
         Returns: None
+
+        Raises:
+            JobNotDone: the server refused because it has unfinished jobs that were not aborted
 
         Note: the user must be a Project Admin to use this method; otherwise the NOT_AUTHORIZED exception will raise.
 

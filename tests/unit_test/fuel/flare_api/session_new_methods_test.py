@@ -304,14 +304,45 @@ class TestShutdown:
 
     def test_shutdown_system_sends_all_target_command(self):
         session = _make_session()
-        stopped_info = MagicMock()
-        stopped_info.server_info.status = "stopped"
 
         with patch.object(session, "_do_command", return_value=_ok_meta_result()) as mock_cmd:
-            with patch.object(session, "_do_get_system_info", return_value=stopped_info):
-                session.shutdown_system()
+            session.shutdown_system()
 
         mock_cmd.assert_called_once_with(f"{AdminCommandNames.SHUTDOWN} {TargetType.ALL}")
+
+    def test_shutdown_system_returns_after_accepted_shutdown(self):
+        # The server reports itself as started while a job that was stopped for the shutdown is being closed.
+        session = _make_session()
+        commands = []
+
+        def do_command(command, props=None):
+            commands.append(command)
+            meta = {MetaKey.SERVER_STATUS: "started"} if command.startswith("admin_check_status") else None
+            return _ok_meta_result(meta)
+
+        session.api.do_command.side_effect = do_command
+
+        assert session.shutdown_system() is None
+
+        assert commands == [f"{AdminCommandNames.SHUTDOWN} {TargetType.ALL}"]
+
+    @pytest.mark.parametrize("operation", ["shutdown", "restart", "shutdown_system"])
+    def test_refusal_for_running_jobs_names_the_jobs(self, operation):
+        from nvflare.fuel.flare_api.api_spec import JobNotDone
+        from nvflare.fuel.hci.client.api import APIStatus
+
+        session = _make_session()
+        session.close = MagicMock()
+        refusal = {MetaKey.STATUS: MetaStatusValue.JOB_RUNNING, MetaKey.INFO: "job-a, job-b"}
+        session.api.do_command.return_value = {ResultKey.STATUS: APIStatus.SUCCESS, ResultKey.META: refusal}
+
+        with pytest.raises(JobNotDone, match="^jobs still running: job-a, job-b$"):
+            if operation == "shutdown_system":
+                session.shutdown_system()
+            else:
+                getattr(session, operation)(TargetType.ALL, wait=False)
+
+        session.close.assert_not_called()
 
     def test_shutdown_client_quotes_single_target(self):
         session = _make_session()
