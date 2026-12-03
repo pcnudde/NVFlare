@@ -794,6 +794,59 @@ def test_simulator_server_app_failure_is_logged_recorded_and_raised(runner_exist
     assert "ValueError: no workflow is defined" in runner.logger.error.call_args_list[0].args[0]
 
 
+@pytest.fixture
+def simulator_run(monkeypatch):
+    """A simulator whose ``simulator_run_main`` is real; its setup, server, clients and run status are stand-ins.
+
+    The test sets ``start_server_app`` to what the server app does on its thread.
+    """
+    runner = SimulatorRunner(job_folder="", workspace="")
+    runner.args = Namespace(gpu=None)
+    runner.server = MagicMock(name="server", server_runner=None)
+    runner.server.engine.engine_info.status = MachineStatus.STOPPED
+    runner.deployer = Mock(name="deployer")
+    runner.logger = Mock(name="logger")
+    monkeypatch.setattr(runner, "setup", Mock(name="setup", return_value=True))
+    monkeypatch.setattr(runner, "create_clients", Mock(name="create_clients"))
+    monkeypatch.setattr(runner, "client_run", Mock(name="client_run"))
+    monkeypatch.setattr(runner, "_get_server_run_status", Mock(name="server_run_status", return_value=0))
+    return runner
+
+
+def test_server_run_that_ended_at_once_is_not_reported_as_not_started(simulator_run):
+    runner = simulator_run
+    engine_info = runner.server.engine.engine_info
+
+    def server_run_starts_and_ends(_args):
+        runner.server.server_runner = SimpleNamespace(status="done")
+        engine_info.status = MachineStatus.STARTED
+        engine_info.status = MachineStatus.STOPPED
+
+    runner.start_server_app = server_run_starts_and_ends
+
+    run_status = runner.simulator_run_main()
+
+    assert runner.logger.error.call_args_list == []
+    # No client has a run to join; the run status is the one of the server run.
+    runner.client_run.assert_not_called()
+    runner._get_server_run_status.assert_called_once_with()
+    assert run_status == 0
+    runner.deployer.close.assert_called_once_with()
+
+
+def test_server_app_that_ended_without_a_run_is_reported_as_not_started(simulator_run):
+    runner = simulator_run
+    runner.start_server_app = Mock(name="start_server_app")
+
+    run_status = runner.simulator_run_main()
+
+    assert run_status == 2
+    assert "Could not start the Server App." in runner.logger.error.call_args.args[0]
+    runner.client_run.assert_not_called()
+    runner._get_server_run_status.assert_not_called()
+    runner.deployer.close.assert_called_once_with()
+
+
 class _WorkerJobCell:
     """The job cell of a simulator worker of ``_SITE``: hands its requests to the server's parent listener."""
 
@@ -845,12 +898,9 @@ def run_simulator(tmp_path, monkeypatch):
     monkeypatch.setattr(SimulatorServer, "create_job_cell", Mock(return_value=job_cell))
     monkeypatch.setattr(BaseServer, "get_cell", Mock(return_value=MockCell()))
     monkeypatch.setattr("nvflare.private.fed.app.utils.FedAdminServer", MagicMock())
-    run_started, clients_ran, workflows_done = threading.Event(), threading.Event(), threading.Event()
-    # The simulator polls for the start of the server run: wait for the start itself.
-    isolate_time(monkeypatch, simulator_runner_module).sleep = lambda _seconds: run_started.wait(WAIT_TIMEOUT)
+    clients_ran, workflows_done = threading.Event(), threading.Event()
 
     def run_workflows(server):
-        run_started.set()
         clients_ran.wait(WAIT_TIMEOUT)
         server.end_cause.set(EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
         workflows_done.set()

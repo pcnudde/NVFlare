@@ -33,7 +33,6 @@ from nvflare.apis.fl_constant import (
     FLContextKey,
     FLMetaKey,
     JobConstants,
-    MachineStatus,
     RunnerTask,
     SiteType,
     SystemConfigs,
@@ -85,6 +84,7 @@ from nvflare.utils.process_utils import popen_in_new_session
 CLIENT_CREATE_POOL_SIZE = 200
 POOL_STATS_DIR = "pool_stats"
 SIMULATOR_POOL_STATS = "simulator_cell_stats.json"
+SERVER_START_CHECK_INTERVAL = 0.1
 
 
 class _SimulationJobMetaValidator(JobMetaValidator):
@@ -549,32 +549,20 @@ class SimulatorRunner(FLComponent):
                 server_thread = threading.Thread(target=self.start_server_app, args=[args])
                 server_thread.start()
 
-                # wait for the server app is started
-                while self.server.engine.engine_info.status != MachineStatus.STARTED:
-                    time.sleep(1.0)
-                    if not server_thread.is_alive():
-                        raise RuntimeError("Could not start the Server App.")
-
-                # # Start the client heartbeat calls.
-                # for client in self.federated_clients:
-                #     client.start_heartbeat(interval=2)
-
-                if self.args.gpu:
-                    gpus = split_gpus(self.args.gpu)
-                    split_clients = self.split_clients(self.federated_clients, gpus)
-                else:
-                    gpus = [None]
-                    split_clients = [self.federated_clients]
-
-                executor = ThreadPoolExecutor(max_workers=len(gpus))
-                for index in range(len(gpus)):
-                    clients = split_clients[index]
-                    executor.submit(lambda p: self.client_run(*p), [self.server_custom_folder, clients, gpus[index]])
-
-                executor.shutdown()
-                # Before aborting, check if the server workflows already finished on their own
+                # The server run has started once its runner exists. The runner stays when the run ends, so a
+                # run that ends at once is still seen as started.
+                while self.server.server_runner is None and server_thread.is_alive():
+                    server_thread.join(SERVER_START_CHECK_INTERVAL)
                 server_runner = self.server.server_runner
-                self.server_workflow_done = server_runner is not None and server_runner.status == "done"
+                if server_runner is None:
+                    raise RuntimeError("Could not start the Server App.")
+
+                # A server run that has already ended leaves the clients no run to join.
+                if server_runner.status != "done":
+                    self._run_clients()
+
+                # Before aborting, check if the server workflows already finished on their own
+                self.server_workflow_done = server_runner.status == "done"
                 # Stop the server run after all clients finished theirs
                 self.server.stop_run(EndOutcome.ABORTED, EndReason.STOP_REQUESTED, "simulator run ended")
                 server_thread.join()
@@ -588,6 +576,22 @@ class SimulatorRunner(FLComponent):
         else:
             run_status = 1
         return run_status
+
+    def _run_clients(self):
+        """Runs the clients, one pool per GPU group; returns when every client has finished."""
+        if self.args.gpu:
+            gpus = split_gpus(self.args.gpu)
+            split_clients = self.split_clients(self.federated_clients, gpus)
+        else:
+            gpus = [None]
+            split_clients = [self.federated_clients]
+
+        executor = ThreadPoolExecutor(max_workers=len(gpus))
+        for index in range(len(gpus)):
+            clients = split_clients[index]
+            executor.submit(lambda p: self.client_run(*p), [self.server_custom_folder, clients, gpus[index]])
+
+        executor.shutdown()
 
     def _get_server_run_status(self):
         with self.server.engine.new_context() as fl_ctx:
