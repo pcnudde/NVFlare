@@ -514,9 +514,7 @@ class SimulatorRunner(FLComponent):
     def run_process(self, return_dict):
         # run_status = self.simulator_run_main()
         try:
-            run_status = mpm.run(
-                main_func=self.simulator_run_main, run_dir=self.workspace, shutdown_grace_time=3, cleanup_grace_time=6
-            )
+            run_status = mpm.run(main_func=self.simulator_run_main, shutdown_grace_time=3, cleanup_grace_time=6)
         except Exception as e:
             self.logger.error(f"Simulator main run with exception: {secure_format_exception(e)}")
             run_status = ProcessExitCode.EXCEPTION

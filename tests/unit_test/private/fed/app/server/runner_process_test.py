@@ -14,6 +14,8 @@
 
 """The main function of a server job process: its boot, what it tells its parent at the end, and its exit code."""
 
+import runpy
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -27,6 +29,7 @@ from nvflare.fuel.f3.drivers.aio_context import AioContext
 from nvflare.fuel.f3.mpm import MainProcessMonitor as mpm
 from nvflare.private.defs import CellMessageHeaderKeys, JobProcessReplyKey
 from nvflare.private.fed.app.server import runner_process
+from nvflare.private.fed.app.utils import monitor_parent_process
 from nvflare.private.fed.server import server_app_runner
 from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
@@ -91,7 +94,7 @@ class _JobProcess:
         monkeypatch.setattr(runner_process, "FLServerStarterConfiger", lambda **_: self.starter_config)
         monkeypatch.setattr(runner_process.os, "chdir", lambda _: None)
         local_threading = SimpleNamespace(**vars(runner_process.threading))
-        local_threading.Thread = MagicMock(name="parent_monitor")
+        self.monitor_thread = local_threading.Thread = MagicMock(name="parent_monitor")
         monkeypatch.setattr(runner_process, "threading", local_threading)
         for name in (
             "Workspace",
@@ -293,6 +296,62 @@ def test_failure_on_the_main_thread_is_recorded_reported_and_raised(failed_in, r
     process.server.stop_training.assert_called_once_with()
 
 
+def test_parent_monitor_is_a_daemon_thread_that_is_stopped_and_joined_at_the_end(process):
+    process.parent_answers(PARTICIPANTS)
+    process.run_ends_with(COMPLETED)
+    monitor = process.monitor_thread.return_value
+    stopped_at_join = []
+
+    def join(timeout):
+        stop_event = process.monitor_thread.call_args.kwargs["args"][2]
+        stopped_at_join.append((stop_event.is_set(), timeout))
+
+    monitor.join.side_effect = join
+
+    process.run()
+
+    thread_args = process.monitor_thread.call_args.kwargs
+    assert thread_args["target"] is monitor_parent_process
+    assert thread_args["daemon"] is True, "a monitor that hangs must not keep the process alive"
+    monitor.start.assert_called_once_with()
+    assert stopped_at_join == [(True, runner_process.PARENT_MONITOR_JOIN_TIMEOUT)]
+
+
+# fmt: off
+_SERVER_JOB_ARGV = [
+    "runner_process.py", "--workspace", "/ws", "--fed_server", "fed_server.json", "--app_root", "/ws/job-1/app",
+    "--job_id", JOB_ID, "--token_signature", "signature", "--root_url", "grpc://server:8002", "--ssid", "ssid",
+    "--parent_url", "tcp://server:8004",
+]
+# fmt: on
+
+
+def test_server_job_entry_point_leaves_the_process_without_a_shutdown_sleep(monkeypatch):
+    runs = []
+
+    def run(**run_args):
+        runs.append(run_args)
+        return 7
+
+    monkeypatch.setattr(mpm, "run", staticmethod(run))
+    monkeypatch.setattr(sys, "argv", _SERVER_JOB_ARGV)
+
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(runner_process.__file__, run_name="__main__")
+
+    assert exit_info.value.code == 7
+    (run_args,) = runs
+    # The main function stops the communication of the process itself: the process cleanup has nothing to wait for.
+    # Threads that the run left behind get a bounded time to end instead.
+    assert run_args.pop("shutdown_grace_time") == 0
+    assert run_args.pop("thread_grace_time") == runner_process.THREAD_GRACE_TIME
+    assert runner_process.THREAD_GRACE_TIME > 0
+    assert run_args.pop("main_func").__name__ == "main"
+    # The monitor calls the main function with every argument that is not its own.
+    assert list(run_args) == ["args"]
+    assert run_args["args"].job_id == JOB_ID
+
+
 @pytest.fixture
 def process_monitor(monkeypatch):
     """The monitor that runs the main function of a process, apart from what other tests left in this process."""
@@ -305,7 +364,7 @@ def process_monitor(monkeypatch):
     return mpm
 
 
-def _run_under_monitor(process, process_monitor, tmp_path):
+def _run_under_monitor(process, process_monitor):
     """Runs the main function as the process does; returns the exit code of the process."""
 
     def process_cleanup():
@@ -314,9 +373,7 @@ def _run_under_monitor(process, process_monitor, tmp_path):
     process_monitor.add_cleanup_cb(process_cleanup)
 
     try:
-        return process_monitor.run(
-            main_func=runner_process.main, run_dir=str(tmp_path), shutdown_grace_time=0, args=process.args
-        )
+        return process_monitor.run(main_func=runner_process.main, shutdown_grace_time=0, args=process.args)
     except BaseException as error:
         pytest.fail(f"{type(error).__name__} left the process monitor: the process would exit with its code")
 
@@ -329,7 +386,7 @@ EXIT_REQUESTS = pytest.mark.parametrize(
 @EXIT_REQUESTS
 @pytest.mark.parametrize("stopped_in", ["job_decomposers", "starter_config", "site_decomposers"])
 def test_main_thread_stopped_before_the_server_exists_ends_the_process_as_failed(
-    stopped_in, stop, process, process_monitor, tmp_path
+    stopped_in, stop, process, process_monitor
 ):
     if stopped_in == "job_decomposers":
         runner_process.fobs_initialize.side_effect = stop
@@ -338,7 +395,7 @@ def test_main_thread_stopped_before_the_server_exists_ends_the_process_as_failed
     else:
         runner_process.register_ext_decomposers.side_effect = stop
 
-    exit_code = _run_under_monitor(process, process_monitor, tmp_path)
+    exit_code = _run_under_monitor(process, process_monitor)
 
     assert exit_code == ProcessExitCode.EXCEPTION, "exit code 0 would tell the parent nothing of the failure"
     process.starter_config.deployer.create_fl_server.assert_not_called()
@@ -357,10 +414,10 @@ def test_exit_of_the_startup_content_check_keeps_its_exit_code(process):
 
 
 @EXIT_REQUESTS
-def test_main_thread_stopped_without_an_error_ends_the_process_as_failed(stop, process, process_monitor, tmp_path):
+def test_main_thread_stopped_without_an_error_ends_the_process_as_failed(stop, process, process_monitor):
     process.job_config.return_value.configure.side_effect = stop
 
-    exit_code = _run_under_monitor(process, process_monitor, tmp_path)
+    exit_code = _run_under_monitor(process, process_monitor)
 
     assert exit_code == ProcessExitCode.EXCEPTION, "the exit code must agree with the recorded failure"
     outcome, reason, detail = process.cause()

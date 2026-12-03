@@ -61,7 +61,7 @@ def test_dependent_cleanup_precedes_process_services_on_one_thread(cleanup_monit
         (ComponentNotAuthorized, ProcessExitCode.UNSAFE_COMPONENT),
     ],
 )
-def test_execution_failure_is_classified_before_deferred_cleanup(cleanup_monitor, tmp_path, error_type, expected_rc):
+def test_execution_failure_is_classified_before_deferred_cleanup(cleanup_monitor, error_type, expected_rc):
     logger = cleanup_monitor.logger()
     errors_before_cleanup = []
 
@@ -77,7 +77,7 @@ def test_execution_failure_is_classified_before_deferred_cleanup(cleanup_monitor
         patch("nvflare.fuel.f3.mpm.AioContext.close_global_context"),
         patch("nvflare.fuel.f3.mpm.threading.enumerate", return_value=[threading.current_thread()]),
     ):
-        rc = cleanup_monitor.run(failed_main, run_dir=str(tmp_path), shutdown_grace_time=0)
+        rc = cleanup_monitor.run(failed_main, shutdown_grace_time=0)
 
     assert rc == expected_rc
     assert any("original execution failure" in message for message in errors_before_cleanup)
@@ -119,7 +119,7 @@ class TestForcedExitCode:
         MainProcessMonitor._logger = None
         MainProcessMonitor._aio_ctx = None
 
-    def _run(self, run_dir, main_func):
+    def _run(self, main_func):
         main_thread = _fake_thread("MainThread", daemon=False)
         # a non-daemon, non-MainThread worker (e.g. cellnet conn_mgr / frame_mgr pool)
         # still alive at shutdown is what forces the exit
@@ -132,7 +132,7 @@ class TestForcedExitCode:
             patch("nvflare.fuel.f3.mpm.AioContext.close_global_context"),
             patch("nvflare.fuel.f3.mpm.os._exit") as force_exit,
         ):
-            MainProcessMonitor.run(main_func, run_dir=str(run_dir))
+            MainProcessMonitor.run(main_func)
         return force_exit
 
     @pytest.mark.parametrize(
@@ -145,16 +145,17 @@ class TestForcedExitCode:
         ],
         ids=["implicit_none", "int_return_code", "non_int_return", "unhandled_error"],
     )
-    def test_forced_exit_code_is_the_return_code_of_the_main_function(self, tmp_path, main_func, exit_code):
-        force_exit = self._run(tmp_path, main_func)
+    def test_forced_exit_code_is_the_return_code_of_the_main_function(self, main_func, exit_code):
+        force_exit = self._run(main_func)
 
         force_exit.assert_called_once_with(exit_code)
 
-    def test_forced_exit_leaves_the_run_folder_as_it_is(self, tmp_path):
+    def test_forced_exit_leaves_the_working_directory_as_it_is(self, tmp_path, monkeypatch):
         result = tmp_path / "result.txt"
         result.write_text("kept")
+        monkeypatch.chdir(tmp_path)
 
-        force_exit = self._run(tmp_path, lambda: 103)
+        force_exit = self._run(lambda: 103)
 
         force_exit.assert_called_once_with(103)
         assert [path.name for path in tmp_path.iterdir()] == ["result.txt"]
@@ -230,7 +231,7 @@ class _Straggler:
                 self._ends_after -= timeout
 
 
-def _run_with_stragglers(monkeypatch, tmp_path, stragglers, clock, **run_args):
+def _run_with_stragglers(monkeypatch, stragglers, clock, **run_args):
     """Runs a main function that returns 7 while the given threads are still alive.
 
     Returns: what ``run`` returned, and the stand-in of the forced process exit
@@ -246,19 +247,19 @@ def _run_with_stragglers(monkeypatch, tmp_path, stragglers, clock, **run_args):
         patch("nvflare.fuel.f3.mpm.AioContext.close_global_context"),
         patch("nvflare.fuel.f3.mpm.os._exit") as force_exit,
     ):
-        rc = MainProcessMonitor.run(lambda: 7, run_dir=str(tmp_path), shutdown_grace_time=0, **run_args)
+        rc = MainProcessMonitor.run(lambda: 7, shutdown_grace_time=0, **run_args)
     daemon_thread.join.assert_not_called()
     main_thread.join.assert_not_called()
     return rc, force_exit
 
 
 @pytest.mark.parametrize("first_ends_after", [1.5, None], ids=["all_end_in_time", "one_never_ends"])
-def test_thread_grace_joins_stragglers_before_force_exit(cleanup_monitor, monkeypatch, tmp_path, first_ends_after):
+def test_thread_grace_joins_stragglers_before_force_exit(cleanup_monitor, monkeypatch, first_ends_after):
     clock = ManualClock()
     first = _Straggler("first", clock, ends_after=first_ends_after)
     second = _Straggler("second", clock, ends_after=0.25)
 
-    rc, force_exit = _run_with_stragglers(monkeypatch, tmp_path, [first, second], clock, thread_grace_time=2.0)
+    rc, force_exit = _run_with_stragglers(monkeypatch, [first, second], clock, thread_grace_time=2.0)
 
     assert first.join_timeouts == [2.0]
     warnings = "\n".join(call.args[0] for call in cleanup_monitor.logger().warning.call_args_list)
@@ -275,11 +276,11 @@ def test_thread_grace_joins_stragglers_before_force_exit(cleanup_monitor, monkey
         assert rc == 7
 
 
-def test_no_thread_grace_by_default(cleanup_monitor, monkeypatch, tmp_path):
+def test_no_thread_grace_by_default(cleanup_monitor, monkeypatch):
     clock = ManualClock()
     straggler = _Straggler("straggler", clock, ends_after=0.25)
 
-    _, force_exit = _run_with_stragglers(monkeypatch, tmp_path, [straggler], clock)
+    _, force_exit = _run_with_stragglers(monkeypatch, [straggler], clock)
 
     assert straggler.join_timeouts == []
     force_exit.assert_called_once_with(7)

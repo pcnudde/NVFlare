@@ -337,6 +337,6 @@ if __name__ == "__main__":
 
     # main()
     args = parse_arguments()
-    mpm.run(main_func=main, run_dir=args.workspace, args=args)
+    mpm.run(main_func=main, args=args)
     time.sleep(2)
     # os._exit(0)

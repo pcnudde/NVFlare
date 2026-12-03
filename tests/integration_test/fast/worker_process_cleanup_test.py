@@ -86,10 +86,10 @@ def _workspace_upload_worker(workspace_root, upload_fails):
     ):
         rc = MainProcessMonitor.run(
             worker_process.main,
-            run_dir=str(run_dir),
             args=args,
             shutdown_grace_time=0,
             cleanup_grace_time=WAIT_TIMEOUT,
+            thread_grace_time=worker_process.THREAD_GRACE_TIME,
         )
         client.terminate.assert_called_once()
     (run_dir / "returned_from_mpm").write_text(str(rc))
@@ -173,10 +173,10 @@ def _exception_worker(workspace_root, failure, cooperative):
     with _worker_runtime(workspace_root, runner) as (args, _client):
         rc = MainProcessMonitor.run(
             worker_process.main,
-            run_dir=str(run_dir),
             args=args,
             shutdown_grace_time=0,
             cleanup_grace_time=WAIT_TIMEOUT if cooperative == "yes" else 0.1,
+            thread_grace_time=worker_process.THREAD_GRACE_TIME,
         )
     (run_dir / "returned_from_mpm").write_text(str(rc))
     sys.exit(rc)

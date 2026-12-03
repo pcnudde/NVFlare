@@ -345,5 +345,5 @@ def _validate_auth_headers(
 
 if __name__ == "__main__":
     args = parse_arguments()
-    rc = mpm.run(main_func=main, run_dir=args.workspace, args=args)
+    rc = mpm.run(main_func=main, args=args)
     sys.exit(rc)

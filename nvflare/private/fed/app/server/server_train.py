@@ -158,5 +158,5 @@ if __name__ == "__main__":
 
     version_check()
     args = parse_arguments()
-    rc = mpm.run(main_func=main, run_dir=args.workspace, args=args)
+    rc = mpm.run(main_func=main, args=args)
     sys.exit(rc)

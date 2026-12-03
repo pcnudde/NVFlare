@@ -275,7 +275,6 @@ if __name__ == "__main__":
     """
     # main()
     args = parse_arguments()
-    run_dir = os.path.join(args.workspace, args.job_id)
     # The main function stops the communication of the process itself, so nothing is pending when it returns.
-    rc = mpm.run(main_func=main, run_dir=run_dir, shutdown_grace_time=0, thread_grace_time=THREAD_GRACE_TIME, args=args)
+    rc = mpm.run(main_func=main, shutdown_grace_time=0, thread_grace_time=THREAD_GRACE_TIME, args=args)
     sys.exit(rc)

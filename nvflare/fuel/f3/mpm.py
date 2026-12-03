@@ -164,12 +164,11 @@ class MainProcessMonitor:
         return [t for t in threads if t.is_alive()]
 
     @classmethod
-    def run(cls, main_func, run_dir=None, shutdown_grace_time=3, cleanup_grace_time=3, thread_grace_time=0.0, **kwargs):
+    def run(cls, main_func, shutdown_grace_time=3, cleanup_grace_time=3, thread_grace_time=0.0, **kwargs):
         """Runs the main function of the process on the main thread, then shuts the process down.
 
         Args:
             main_func: the main function; it is called with ``kwargs``
-            run_dir: not used
             shutdown_grace_time: seconds that pending activities get before the cleanup starts; a process whose
                 main function has already stopped its own communication passes 0
             cleanup_grace_time: seconds that the cleanup callbacks get to complete

@@ -340,8 +340,7 @@ if __name__ == "__main__":
 
     # main()
     args = parse_arguments()
-    run_dir = os.path.join(args.workspace, args.job_id)
     # The run has ended and its results are published when the main function returns, so the process cleanup has
     # nothing to wait for.
-    rc = mpm.run(main_func=main, run_dir=run_dir, shutdown_grace_time=0, thread_grace_time=THREAD_GRACE_TIME, args=args)
+    rc = mpm.run(main_func=main, shutdown_grace_time=0, thread_grace_time=THREAD_GRACE_TIME, args=args)
     sys.exit(rc)
