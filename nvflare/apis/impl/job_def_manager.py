@@ -558,11 +558,6 @@ class SimpleJobDefManager(JobDefManagerSpec):
         )
         return store.list_components_of_object(self.job_uri(jid))
 
-    def set_status(self, jid: str, status: RunStatus, fl_ctx: FLContext):
-        status = RunStatus(status)
-        if self._mutate_meta(jid, fl_ctx, lambda current: self._status_updates(current, status)) is None:
-            raise StorageException(f"cannot set the status of job {jid}: the job does not exist")
-
     def transition_status(
         self,
         jid: str,

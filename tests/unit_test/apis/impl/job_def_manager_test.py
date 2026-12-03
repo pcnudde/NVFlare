@@ -477,7 +477,7 @@ def test_delete_does_not_hold_the_meta_lock_during_removal(tmp_path, monkeypatch
 def test_meta_refresh_cannot_undo_a_status_transition(manager, fl_ctx, meta_keys):
     job_id = _new_job(manager, fl_ctx)
     stale_job = manager.get_job(job_id, fl_ctx)
-    manager.set_status(job_id, RunStatus.FINISHED_ABORTED, fl_ctx)
+    assert manager.transition_status(job_id, RunStatus.SUBMITTED, RunStatus.FINISHED_ABORTED, fl_ctx)
     stale_job.meta[SCHEDULE_COUNT] = 3
 
     refreshed = manager.refresh_meta(stale_job, meta_keys, fl_ctx)
@@ -583,19 +583,6 @@ def test_running_write_cannot_follow_terminal_status(manager, fl_ctx):
     assert manager.transition_status(job_id, RunStatus.DISPATCHED, RunStatus.RUNNING, fl_ctx) is False
 
     assert _stored_meta(manager, job_id, fl_ctx) == finished
-
-
-def test_set_status_writes_over_any_stored_status_and_fails_for_a_missing_job(manager, fl_ctx):
-    job_id = _new_job(manager, fl_ctx)
-
-    manager.set_status(job_id, RunStatus.FINISHED_ABORTED, fl_ctx)
-    manager.set_status(job_id, RunStatus.RUNNING, fl_ctx)
-
-    stored = _stored_meta(manager, job_id, fl_ctx)
-    assert stored[STATUS] == RunStatus.RUNNING.value
-    assert datetime.datetime.fromisoformat(stored[START_TIME]).utcoffset() == datetime.timedelta(0)
-    with pytest.raises(StorageException):
-        manager.set_status(new_job_id(), RunStatus.RUNNING, fl_ctx)
 
 
 def test_approvals_and_result_location_are_merged_into_the_stored_meta(manager, fl_ctx):

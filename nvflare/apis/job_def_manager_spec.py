@@ -247,18 +247,6 @@ class JobDefManagerSpec(FLComponent, ABC):
         pass
 
     @abstractmethod
-    def set_status(self, jid: str, status: RunStatus, fl_ctx: FLContext):
-        """Set status of an existing Job, whatever its stored status is.
-
-        Args:
-            jid (str): Job ID
-            status (RunStatus): status to set
-            fl_ctx (FLContext): FLContext information
-
-        """
-        pass
-
-    @abstractmethod
     def transition_status(
         self,
         jid: str,

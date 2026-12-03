@@ -332,8 +332,8 @@ def test_store_probe_records_each_status_the_real_manager_stores(store, timeline
     job_id = store.add()
     other = store.add()
 
-    store.set_status(job_id, RunStatus.RUNNING, fl_ctx)
-    store.set_status(job_id, RunStatus.FINISHED_COMPLETED, fl_ctx)
+    assert store.transition_status(job_id, RunStatus.SUBMITTED, RunStatus.RUNNING, fl_ctx)
+    assert store.transition_status(job_id, RunStatus.RUNNING, RunStatus.FINISHED_COMPLETED, fl_ctx)
 
     assert store.history(job_id) == ["SUBMITTED", "RUNNING", "FINISHED:COMPLETED"]
     assert store.history(other) == ["SUBMITTED"]
