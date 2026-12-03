@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import runpy
+import sys
 import threading
+import time
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -27,6 +30,8 @@ from nvflare.apis.shareable import ReservedHeaderKey, Shareable, make_reply
 from nvflare.apis.signal import Signal
 from nvflare.apis.utils.event import fire_event_to_components
 from nvflare.fuel.common.excepts import ComponentNotAuthorized, ConfigError
+from nvflare.fuel.common.exit_codes import ProcessExitCode
+from nvflare.fuel.f3.mpm import MainProcessMonitor
 from nvflare.private.defs import ClientEndReason
 from nvflare.private.fed.app.simulator import simulator_worker
 from nvflare.private.fed.client.client_runner import ClientRunner
@@ -246,3 +251,60 @@ def test_worker_does_not_report_a_site_that_stopped_its_run_as_failed(monkeypatc
     assert run_events == list(_RUN_EVENTS)
     assert engine.get_task_assignment.call_count == 1
     assert outcome == (True, "site-1", False, None)
+
+
+_WORKER_COMMAND_LINE = [
+    "simulator_worker",
+    "--workspace",
+    "/simulator/site-1",
+    "--logging_config",
+    "log_config.json",
+    "--client",
+    "site-1",
+    "--token",
+    "token",
+    "--port",
+    "8102",
+    "--parent_pid",
+    "1",
+    "--decomposer_module",
+    "decomposers",
+]
+
+
+def _waits_of_the_worker_entry_point(monkeypatch):
+    """Records the waits that the entry point of the worker makes itself, in place of making them.
+
+    Every other caller of ``time.sleep`` in this interpreter still sleeps.
+    """
+    waits = []
+    real_sleep = time.sleep
+
+    def sleep(seconds):
+        caller = sys._getframe(1)
+        if caller.f_code.co_filename == simulator_worker.__file__ and caller.f_code.co_name == "<module>":
+            waits.append(seconds)
+        else:
+            real_sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    return waits
+
+
+@pytest.mark.parametrize(
+    "main_run_code", [None, ProcessExitCode.EXCEPTION], ids=["main_run_completed", "main_run_failed"]
+)
+def test_worker_entry_point_passes_on_the_code_of_its_main_run_and_makes_no_wait(monkeypatch, main_run_code):
+    main_run = Mock(return_value=main_run_code)
+    monkeypatch.setattr(MainProcessMonitor, "run", main_run)
+    monkeypatch.setattr(sys, "argv", _WORKER_COMMAND_LINE)
+    waits = _waits_of_the_worker_entry_point(monkeypatch)
+
+    with pytest.raises(SystemExit) as process_exit:
+        runpy.run_path(simulator_worker.__file__, run_name="__main__")
+
+    # ``mpm.run`` returns only when no non-daemon thread of the worker is left, so the entry point has nothing
+    # to wait for. A main run that completed returns no code.
+    assert process_exit.value.code == main_run_code
+    assert waits == []
+    assert main_run.call_args.kwargs["args"].client == "site-1"

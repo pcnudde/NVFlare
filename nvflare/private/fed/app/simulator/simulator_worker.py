@@ -335,8 +335,6 @@ if __name__ == "__main__":
     This is the main program of simulator worker process when running the NVFlare Simulator..
     """
 
-    # main()
     args = parse_arguments()
-    mpm.run(main_func=main, args=args)
-    time.sleep(2)
-    # os._exit(0)
+    rc = mpm.run(main_func=main, args=args)
+    sys.exit(rc)
