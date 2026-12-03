@@ -1559,7 +1559,7 @@ def test_job_events_per_end_path(rig, end_path, status, events):
 @pytest.mark.parametrize("handler_changes_current_job", [False, True])
 def test_terminal_events_carry_job_id(rig, monkeypatch, handler_changes_current_job):
     job_id = rig.run_job()
-    seen, current_jobs = [], []
+    seen, current_jobs, changed_to = [], [], []
     handle_event = rig.events.handle_event
 
     def record(event_type, fl_ctx):
@@ -1567,8 +1567,9 @@ def test_terminal_events_carry_job_id(rig, monkeypatch, handler_changes_current_
             seen.append((event_type, get_event_job_id(fl_ctx), dict(fl_ctx.get_prop(FLContextKey.EVENT_DATA))))
             current_jobs.append(fl_ctx.get_prop(FLContextKey.CURRENT_JOB_ID))
             if handler_changes_current_job:
-                # A handler that changes the current job of its context does not change the event.
+                # What a handler does to the current job of its context reaches neither this event nor the next.
                 fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, "another-job", sticky=False)
+                changed_to.append(fl_ctx.get_prop(FLContextKey.CURRENT_JOB_ID))
         handle_event(event_type, fl_ctx)
 
     monkeypatch.setattr(rig.events, "handle_event", record)
@@ -1579,9 +1580,10 @@ def test_terminal_events_carry_job_id(rig, monkeypatch, handler_changes_current_
 
     data = {JobMetaKey.JOB_ID.value: job_id}
     assert seen == [(JOB_ABORTED, job_id, data), (JOB_COMPLETED, job_id, data)]
-    if not handler_changes_current_job:
-        # The context that the events are fired with names the job as its current job.
-        assert current_jobs == [job_id, job_id]
+    # The event dispatcher catches what a handler raises, so the change of each handler is checked here.
+    assert changed_to == (["another-job", "another-job"] if handler_changes_current_job else [])
+    # The context that each event is fired with names the job as its current job.
+    assert current_jobs == [job_id, job_id]
 
 
 def test_job_started_precedes_terminal_events(make_rig):

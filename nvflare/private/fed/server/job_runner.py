@@ -938,13 +938,16 @@ class JobRunner(FLComponent):
         if view.boot:
             # No component of this process saw the job start.
             return
-        job_id = view.job_id
-        with self.engine.new_context() as fl_ctx:
-            fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, job_id, sticky=False)
-            if not view.started or view.end_cause.status == RunStatus.FINISHED_ABORTED:
-                self.fire_job_event(EventType.JOB_ABORTED, job_id, fl_ctx)
-            if view.started:
-                self.fire_job_event(EventType.JOB_COMPLETED, job_id, fl_ctx)
+        job_id, events = view.job_id, []
+        if not view.started or view.end_cause.status == RunStatus.FINISHED_ABORTED:
+            events.append(EventType.JOB_ABORTED)
+        if view.started:
+            events.append(EventType.JOB_COMPLETED)
+        for event in events:
+            # A context of its own: what the handlers of one event set on it is not read by those of the next.
+            with self.engine.new_context() as fl_ctx:
+                fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, job_id, sticky=False)
+                self.fire_job_event(event, job_id, fl_ctx)
 
     def fire_job_event(self, event_type: str, job_id: str, fl_ctx: FLContext) -> None:
         """Fires a job event with the id of the job as its data."""
