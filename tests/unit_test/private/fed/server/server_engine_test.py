@@ -37,11 +37,12 @@ from nvflare.apis.job_launcher_spec import JobProcessArgs
 from nvflare.apis.shareable import ReturnCode, Shareable
 from nvflare.apis.workspace import Workspace
 from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellReturnCode
+from nvflare.fuel.f3.cellnet.utils import make_reply
 from nvflare.fuel.utils.argument_utils import parse_vars
 from nvflare.private.admin_defs import Message, MsgHeader
 from nvflare.private.admin_defs import ReturnCode as AdminReturnCode
 from nvflare.private.aux_runner import AuxMsgTarget
-from nvflare.private.defs import CellChannel
+from nvflare.private.defs import CellChannel, CellMessageHeaderKeys
 from nvflare.private.fed.app.server.runner_process import parse_arguments as parse_server_job_arguments
 from nvflare.private.fed.server import server_engine
 from nvflare.private.fed.server.client_manager import ClientManager
@@ -55,6 +56,7 @@ from nvflare.private.fed.server.job_roster import (
     SiteStatus,
 )
 from nvflare.private.fed.server.message_send import ClientReply
+from nvflare.private.fed.server.parent_link import ParentLink
 from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
 from nvflare.utils.job_launcher_utils import generate_server_command, get_credential_env
@@ -566,23 +568,32 @@ def _roster_entry(state=Liveness.OK, reason="", detail=""):
     return {RosterKey.STATE: state, RosterKey.REASON: reason, RosterKey.DETAIL: detail}
 
 
-def _hello_answer(client_dicts, tokens, version=0, min_sites=None, required_sites=(), states=None):
-    """The answer of the parent process to the hello of the server job process of job-1."""
+def _roster(client_dicts, version=0, min_sites=None, required_sites=(), states=None):
+    """The roster that the parent process states: every site is ok unless ``states`` has another entry for it."""
     states = states or {}
+    return {
+        RosterKey.VERSION: version,
+        RosterKey.MIN_SITES: min_sites,
+        RosterKey.REQUIRED_SITES: list(required_sites),
+        RosterKey.SITES: {
+            client_dict[ClientDictKey.NAME]: states.get(client_dict[ClientDictKey.NAME], _roster_entry())
+            for client_dict in client_dicts
+        },
+    }
+
+
+def _hello_answer(client_dicts, tokens, **roster):
+    """The answer of the parent process to the hello of the server job process of job-1."""
     return {
         ServerCommandKey.JOB_ID: "job-1",
         ServerCommandKey.CLIENTS: client_dicts,
-        ServerCommandKey.ROSTER: {
-            RosterKey.VERSION: version,
-            RosterKey.MIN_SITES: min_sites,
-            RosterKey.REQUIRED_SITES: list(required_sites),
-            RosterKey.SITES: {
-                client_dict[ClientDictKey.NAME]: states.get(client_dict[ClientDictKey.NAME], _roster_entry())
-                for client_dict in client_dicts
-            },
-        },
+        ServerCommandKey.ROSTER: _roster(client_dicts, **roster),
         ServerCommandKey.CLIENT_TOKENS: tokens,
     }
+
+
+def _lost(reason, detail=""):
+    return _roster_entry(Liveness.LOST, reason, detail)
 
 
 _THREE_SITES = [{ClientDictKey.NAME: "site-1"}, {ClientDictKey.NAME: "site-2"}, {ClientDictKey.NAME: "site-3"}]
@@ -609,7 +620,7 @@ def test_set_job_participants_keys_the_clients_by_name_and_gives_each_the_token_
     assert engine.client_manager.get_clients() == participants
     assert engine.get_clients() == list(participants.values())
     assert all(participants[name].name == name for name in participants)
-    # A participant that had no session when the parent answered can never show the token of one.
+    # A participant for which the parent stated no token can never show one.
     assert [client.get_token() for client in participants.values()] == ["token-1", "token-2", ""]
     site_2 = participants["site-2"]
     assert (site_2.get_fqcn(), site_2.get_fqsn(), site_2.get_is_leaf(), site_2.get_site_config()) == (
@@ -642,8 +653,9 @@ def test_set_job_participants_takes_the_state_and_the_site_policy_of_the_hello_r
     # Two usable sites satisfy the policy of the hello; the loss of a second site does not.
     engine.server.stop_run.assert_not_called()
 
-    # The roster knows a participant that had no session when the parent answered: a report about it counts.
-    roster.report_suspect("site-3", RosterReason.CJ_ENDED)
+    # The roster knows a participant for which the parent stated no token: its loss counts.
+    states["site-3"] = _lost(RosterReason.CJ_ENDED)
+    roster.apply_update(_roster(_THREE_SITES, version=1, min_sites=2, states=states))
 
     assert roster.status("site-3") == SiteStatus.LOST
     engine.server.stop_run.assert_called_once_with(
@@ -682,9 +694,92 @@ def test_set_job_participants_roster_is_closed_by_the_end_cause_of_the_run():
     engine.set_job_participants(_hello_answer(_THREE_SITES, _SESSIONS_OF_TWO))
 
     engine.server.end_cause.set(EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
-    engine.job_roster.report_suspect("site-1", RosterReason.CJ_ENDED)
+    lost = _roster(_THREE_SITES, version=1, states={"site-1": _lost(RosterReason.CJ_ENDED)})
 
+    assert engine.job_roster.apply_update(lost) is False
     assert engine.job_roster.status("site-1") == SiteStatus.ACTIVE
+
+
+class _ParentCell:
+    """The parent's end of the job cell of a server job process: answers every request with ``payload``."""
+
+    def __init__(self):
+        self.requests = []
+        self.payload = {}
+
+    def send_request(self, **request):
+        self.requests.append(request)
+        return make_reply(CellReturnCode.OK, "", self.payload)
+
+    def roster_version_of_the_last_probe(self):
+        sent = self.requests[-1]
+        assert sent["topic"] == ServerCommandNames.HEARTBEAT
+        return sent["request"].get_header(CellMessageHeaderKeys.ROSTER_VERSION)
+
+
+def _server_job_engine_with_parent():
+    """The engine of a server job process that got the answer to its hello: three sites, all ok.
+
+    Returns: (engine, the parent's end of the job cell, the link of the process to its parent)
+    """
+    engine, parent = _server_job_engine(), _ParentCell()
+    link = ParentLink(parent, "job-1", engine.server.end_cause, engine.server.stop_run)
+    engine.server.parent_link = link
+    return engine, parent, link
+
+
+@pytest.mark.parametrize("min_sites", [None, 1, 3])
+def test_unsafe_site_in_roster_stops_the_run(min_sites):
+    """A site that rejected the job as unsafe ends the run when the next probe brings the roster, whatever the policy."""
+    engine, parent, link = _server_job_engine_with_parent()
+    engine.set_job_participants(_hello_answer(_THREE_SITES, _SESSIONS_OF_TWO, min_sites=min_sites))
+    engine.server.stop_run.assert_not_called()
+    unsafe = {"site-2": _lost(RosterReason.UNSAFE_JOB, "execution_exception: bad component")}
+    parent.payload = {ServerCommandKey.ROSTER: _roster(_THREE_SITES, version=1, min_sites=min_sites, states=unsafe)}
+
+    link.probe()
+
+    engine.server.stop_run.assert_called_once_with(
+        EndOutcome.EXECUTION_EXCEPTION,
+        EndReason.SITE_POLICY_VIOLATED,
+        "site site-2 rejected the job as unsafe: execution_exception: bad component",
+    )
+    assert engine.job_roster.serves("site-2") is False
+    assert engine.get_client_disconnect_time("site-2") is not None
+
+
+def test_probes_of_the_server_job_carry_the_roster_version_it_holds_and_take_the_roster_of_the_answer():
+    engine, parent, link = _server_job_engine_with_parent()
+    engine.set_job_participants(_hello_answer(_THREE_SITES, _SESSIONS_OF_TWO, version=4, min_sites=2))
+
+    # An answer without a roster leaves the roster as it is.
+    link.probe()
+    assert parent.roster_version_of_the_last_probe() == 4
+    assert engine.job_roster.version == 4
+
+    suspected = {"site-1": _roster_entry(Liveness.SUSPECT, RosterReason.JOB_NOT_LISTED)}
+    parent.payload = {ServerCommandKey.ROSTER: _roster(_THREE_SITES, version=5, min_sites=2, states=suspected)}
+    link.probe()
+    assert engine.job_roster.status("site-1") == SiteStatus.SUSPECT
+
+    # The parent states the site as ok again: the server job takes that, and tells the version it holds now.
+    parent.payload = {ServerCommandKey.ROSTER: _roster(_THREE_SITES, version=6, min_sites=2)}
+    link.probe()
+    link.probe()
+    assert parent.roster_version_of_the_last_probe() == 6
+    assert engine.job_roster.status("site-1") == SiteStatus.ACTIVE
+    engine.server.stop_run.assert_not_called()
+
+
+def test_set_job_participants_that_fails_leaves_the_probes_of_the_server_job_without_roster_version():
+    engine, parent, link = _server_job_engine_with_parent()
+
+    with pytest.raises(KeyError):
+        engine.set_job_participants(_without(_hello_answer(_THREE_SITES, _SESSIONS_OF_TWO), ServerCommandKey.ROSTER))
+
+    link.probe()
+    assert parent.roster_version_of_the_last_probe() is None
+    assert link.on_roster is None
 
 
 def _without(answer, key):
@@ -776,8 +871,11 @@ def test_fail_fast_zero_grace_marks_site_lost_at_once(monkeypatch):
     """A fail-fast job loses a site whose job process ended at once; a site that is only suspected keeps a grace."""
     engine, roster, _ = _server_job_roster(monkeypatch, configured_grace=0.0)
 
-    roster.report_suspect("site-1", RosterReason.CJ_ENDED)
-    roster.report_suspect("site-2", "missing job on client")
+    states = {
+        "site-1": _lost(RosterReason.CJ_ENDED),
+        "site-2": _roster_entry(Liveness.SUSPECT, RosterReason.JOB_NOT_LISTED),
+    }
+    roster.apply_update(_roster(_THREE_SITES, states=states))
 
     assert (roster.status("site-1"), roster.status("site-2")) == (SiteStatus.LOST, SiteStatus.SUSPECT)
     assert engine.get_client_disconnect_time("site-1") is not None
@@ -789,7 +887,7 @@ def test_roster_is_closed_by_the_end_cause_of_the_run(monkeypatch):
     engine, roster, _ = _server_job_roster(monkeypatch, configured_grace=60.0)
 
     engine.server.end_cause.set(EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE)
-    roster.report_suspect("site-1", RosterReason.CJ_ENDED)
+    roster.apply_update(_roster(_THREE_SITES, states={"site-1": _lost(RosterReason.CJ_ENDED)}))
 
     assert roster.status("site-1") == SiteStatus.ACTIVE
     assert engine.get_client_disconnect_time("site-1") is None

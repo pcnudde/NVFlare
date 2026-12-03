@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hmac
 from typing import Optional
 
 from nvflare.apis.client import Client
-from nvflare.apis.fl_constant import AdminCommandNames, FLContextKey, ServerCommandKey
+from nvflare.apis.fl_constant import AdminCommandNames, FLContextKey, ServerCommandKey, ServerCommandNames
+from nvflare.apis.fl_context import FLContext
 from nvflare.apis.shareable import ReservedHeaderKey, Shareable
 from nvflare.apis.utils.fl_context_utils import gen_new_peer_ctx
 from nvflare.fuel.f3.cellnet.cell import Cell
@@ -24,7 +26,7 @@ from nvflare.fuel.f3.cellnet.defs import MessagePropKey
 from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.f3.message import Message as CellMessage
 from nvflare.fuel.utils.log_utils import get_obj_logger
-from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, new_cell_message
+from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, SpecialTaskName, new_cell_message
 from nvflare.private.fed.app.callback_admission import CallbackAdmission
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
 
@@ -94,7 +96,10 @@ class ServerCommandAgent(object):
                 error = self.engine.server.authentication_check(request)
                 if error:
                     return make_reply(ReturnCode.AUTHENTICATION_ERROR, error, None)
-                self.engine.job_roster.touch(client.name)
+                roster = self.engine.job_roster
+                if not roster.serves(client.name):
+                    return self._refuse_lost_site(command_name, client, new_fl_ctx)
+                roster.touch(client.name)
 
             reply = command.process(data=data, fl_ctx=new_fl_ctx)
             if reply is None:
@@ -126,10 +131,30 @@ class ServerCommandAgent(object):
     def _token_ok(request: CellMessage, client: Client) -> bool:
         """Tells whether the request shows the session token of the participant.
 
-        It is the token of the session that the participant had when the parent answered the hello of this process.
+        It is the token that the parent stated for the participant when it answered the hello of this process.
+        A participant without a token is never served.
         """
-        token = request.get_header(CellMessageHeaderKeys.TOKEN, None)
-        return bool(token) and token == client.get_token()
+        shown, held = request.get_header(CellMessageHeaderKeys.TOKEN, None), client.get_token()
+        if not (isinstance(shown, str) and isinstance(held, str) and shown and held):
+            return False
+        return hmac.compare_digest(shown.encode(), held.encode())
+
+    def _refuse_lost_site(self, command_name: str, client: Client, fl_ctx: FLContext) -> CellMessage:
+        """Answers the job process of a participant that the parent holds as lost: it takes no part any more.
+
+        A task request is answered with the task that makes the job process end its run; a result is refused.
+        """
+        self.logger.info(f"refused {command_name} of site {client.name}: the site is no longer part of this job")
+        if command_name != ServerCommandNames.GET_TASK:
+            return make_reply(
+                ReturnCode.AUTHENTICATION_ERROR, f"site {client.name} is no longer part of this job", None
+            )
+        task = Shareable()
+        task.set_header(ServerCommandKey.TASK_NAME, SpecialTaskName.END_RUN)
+        task.set_header(FLContextKey.TASK_ID, "")
+        task.add_cookie(FLContextKey.TASK_ID, "")
+        task.set_peer_context(gen_new_peer_ctx(fl_ctx))
+        return new_cell_message({MessageHeaderKey.RETURN_CODE: ReturnCode.OK}, task)
 
     @staticmethod
     def _from_parent(request: CellMessage) -> bool:

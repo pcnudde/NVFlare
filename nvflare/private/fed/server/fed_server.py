@@ -18,7 +18,7 @@ import os
 import socket
 import threading
 import time
-from typing import Dict, Optional
+from typing import Dict, Mapping, Optional
 
 import nvflare
 from nvflare.apis.client import Client, ClientDictKey
@@ -62,7 +62,6 @@ from nvflare.private.defs import (
     ClientType,
     InternalFLContextKey,
     JobOutcomeMsgKey,
-    JobProcessReplyKey,
     new_cell_message,
 )
 from nvflare.private.fed.authenticator import MISSING_CLIENT_FQCN, validate_auth_headers
@@ -79,6 +78,7 @@ from nvflare.widgets.fed_event import ServerFedEventRunner
 from .client_manager import ClientManager
 from .job_record import SiteSuspected, StopSource
 from .job_roster import RosterReason
+from .job_runner import sj_reply_content
 from .run_manager import RunManager
 from .server_engine import ServerEngine
 from .server_status import ServerStatus
@@ -642,10 +642,11 @@ class FederatedServer(BaseServer):
             answer = job_runner.on_sj_hello(job_id, request.get_header(CellMessageHeaderKeys.NVFLARE_VERSION))
             if answer.reject:
                 return make_cellnet_reply(F3ReturnCode.INVALID_REQUEST, answer.reject, None)
-            content = self._stop_directive(answer)
+            content = sj_reply_content(answer)
             if answer.clients is not None:
-                content[ServerCommandKey.ROSTER] = answer.roster
-                content[ServerCommandKey.CLIENT_TOKENS] = self._session_tokens(answer.clients)
+                content[ServerCommandKey.CLIENT_TOKENS] = self._session_tokens(
+                    answer.clients, job_runner.deploy_tokens(job_id)
+                )
             return self._job_process_reply(job_id, answer.clients, content)
 
         if command == ServerCommandNames.UPDATE_RUN_STATUS:
@@ -655,13 +656,10 @@ class FederatedServer(BaseServer):
             )
             return make_cellnet_reply(return_code, "", reply)
 
-        return make_cellnet_reply(F3ReturnCode.OK, "", self._stop_directive(job_runner.on_sj_probe(job_id, None)))
-
-    @staticmethod
-    def _stop_directive(answer) -> dict:
-        if not answer.stop:
-            return {}
-        return {JobProcessReplyKey.STOP: answer.stop, JobProcessReplyKey.DETAIL: answer.detail}
+        roster_version = request.get_header(CellMessageHeaderKeys.ROSTER_VERSION)
+        if isinstance(roster_version, bool) or not isinstance(roster_version, int):
+            roster_version = None
+        return make_cellnet_reply(F3ReturnCode.OK, "", sj_reply_content(job_runner.on_sj_probe(job_id, roster_version)))
 
     @staticmethod
     def _job_process_reply(job_id: str, clients, content: Optional[dict] = None) -> Message:
@@ -676,17 +674,23 @@ class FederatedServer(BaseServer):
         payload = {ServerCommandKey.CLIENTS: clients, ServerCommandKey.JOB_ID: job_id, **(content or {})}
         return make_cellnet_reply(F3ReturnCode.OK, "", payload)
 
-    def _session_tokens(self, client_dicts) -> Dict[str, str]:
-        """Returns the token of the session that each of these clients holds now, by client name.
+    def _session_tokens(self, client_dicts, deploy_tokens: Mapping[str, str]) -> Dict[str, str]:
+        """Returns the session token that the job process of each of these clients shows, by client name.
 
-        A client without a session has no entry.
+        It is the token of the session that the client holds now. A client without a session has the token
+        that it held when the job was deployed to it: the session can come back with that token.
+
+        Args:
+            client_dicts: the client dicts of the participants of a job
+            deploy_tokens: the token that each participant held when the job was deployed to it, by name
         """
         tokens = {}
         for client_dict in client_dicts:
             name = client_dict[ClientDictKey.NAME]
             client = self.client_manager.get_client_from_name(name)
-            if client is not None and client.token:
-                tokens[name] = client.token
+            token = client.token if client is not None and client.token else deploy_tokens.get(name)
+            if token:
+                tokens[name] = token
         return tokens
 
     def _cj_job_exists(self, job_id: str) -> bool:

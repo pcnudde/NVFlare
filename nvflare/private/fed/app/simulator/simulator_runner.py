@@ -65,7 +65,7 @@ from nvflare.private.defs import AppFolderConstants, ClientEndReason
 from nvflare.private.fed.app.deployer.simulator_deployer import SimulatorDeployer
 from nvflare.private.fed.app.utils import init_security_content_service, kill_child_processes
 from nvflare.private.fed.server.job_meta_validator import JobMetaValidator
-from nvflare.private.fed.server.job_roster import RosterReason
+from nvflare.private.fed.server.job_roster import Liveness, RosterKey, RosterReason
 from nvflare.private.fed.server.server_app_runner import ServerAppRunner
 from nvflare.private.fed.simulator.simulator_audit import SimulatorAuditor
 from nvflare.private.fed.simulator.simulator_const import SimulatorConstants
@@ -142,6 +142,7 @@ class SimulatorRunner(FLComponent):
         self.deploy_args = None
         self.build_ctx = None
         self.server_custom_folder = None
+        self._roster_statement_lock = threading.Lock()
 
         self.clients_created = 0
 
@@ -627,18 +628,33 @@ class SimulatorRunner(FLComponent):
         """Tells the server run that the run of a client ended with a failure, so the client is gone for good.
 
         A deployed client job reports its end through its parent process, and the server states the site as lost
-        in the roster of the server job. A simulated client has no parent process and the server job runs in
-        this process, so its roster is told here. The roster ends the run of a job that a site rejected as
-        unsafe, and a run that has lost every site. Any other lost site only ends the tasks that wait for it
-        alone, and the workflow decides: the roster of a simulated run does not hold the minimum number of
-        sites or the mandatory sites of the job.
+        in the roster that it sends to the server job. A simulated client has no parent process and the server
+        job runs in this process, so the roster of the run gets that statement here: the next version of the
+        roster, which lists this site as lost. The roster ends the run of a job that a site rejected as unsafe,
+        and a run that has lost every site. Any other lost site only ends the tasks that wait for it alone, and
+        the workflow decides: the roster of a simulated run does not hold the minimum number of sites or the
+        mandatory sites of the job.
+
+        The client pools of several GPU groups call this at the same time. One statement is made at a time, so
+        that each one is a newer version than the one before it.
 
         Args:
             client_name: the client
             end_reason: the ``ClientEndReason`` of its run, None when the worker could not say
         """
         reason = RosterReason.UNSAFE_JOB if end_reason == ClientEndReason.UNSAFE_JOB else RosterReason.CJ_ENDED
-        self.server.engine.job_roster.report_suspect(client_name, reason)
+        roster = self.server.engine.job_roster
+        with self._roster_statement_lock:
+            roster.apply_update(
+                {
+                    RosterKey.VERSION: roster.version + 1,
+                    RosterKey.MIN_SITES: None,
+                    RosterKey.REQUIRED_SITES: [],
+                    RosterKey.SITES: {
+                        client_name: {RosterKey.STATE: Liveness.LOST, RosterKey.REASON: reason, RosterKey.DETAIL: ""}
+                    },
+                }
+            )
 
     def start_server_app(self, args):
         app_server_root = os.path.join(self.simulator_root, "server", SimulatorConstants.JOB_NAME, "app_server")

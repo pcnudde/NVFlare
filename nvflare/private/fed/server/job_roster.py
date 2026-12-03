@@ -57,8 +57,6 @@ class RosterReason:
     START_FAILED = "start_failed"  # error reply to the start request, tolerated by the site policy
     CLIENT_DISABLED = "client_disabled"
 
-    LOST_REASONS = frozenset((CJ_ENDED, UNSAFE_JOB, START_FAILED, CLIENT_DISABLED))
-
 
 class RosterKey:
     VERSION = "version"
@@ -344,23 +342,6 @@ class JobRoster:
         self._settle(step)
         return True
 
-    def report_suspect(self, site: str, reason: str) -> None:
-        """Takes over what the server parent reports about one site.
-
-        A reason in ``RosterReason.LOST_REASONS`` says that the site is lost for good; any other reason is a
-        suspicion. A report that states nothing new about the site changes nothing: the server parent may
-        repeat it.
-        """
-        sp_state = Liveness.LOST if reason in RosterReason.LOST_REASONS else Liveness.SUSPECT
-        step = _Step()
-        with self._cond:
-            state = self._sites.get(site)
-            if self._closed or (state is not None and state.sp_state in (sp_state, Liveness.LOST)):
-                return
-            self._set_sp_state(site, sp_state, reason, "", self._clock(), step)
-            self._commit(step)
-        self._settle(step)
-
     def touch(self, site: str) -> None:
         """Notes that a request from the site's job process arrived.
 
@@ -443,7 +424,7 @@ class JobRoster:
             lost_at = self._wall() if state.lost_at is None else state.lost_at
             self._sites[name] = _Site(Liveness.LOST, reason, detail, lost_at=lost_at)
             step.site_lost = True
-            step.log(logging.INFO, f"site {name} is lost ({reason})")
+            step.log(logging.INFO, f"site {name} is lost ({reason})" + (f": {detail}" if detail else ""))
         elif sp_state == Liveness.SUSPECT:
             self._sites[name] = _Site(Liveness.SUSPECT, reason, deadline=now + self._grace)
             step.log(logging.INFO, f"site {name} is suspect ({reason}): lost after {self._grace} s of silence")

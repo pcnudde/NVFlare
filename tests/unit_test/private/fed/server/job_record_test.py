@@ -2098,21 +2098,39 @@ def test_view_shows_the_record():
         view.published = True
 
 
-def test_view_names_the_participants_that_are_suspected_or_lost_with_the_reason():
+def test_probe_roster_names_the_participants_that_are_suspected_or_lost_with_the_reason():
     h = _Harness(*CLAIMED, _deployed(), _launched())
-    assert h.registry.view(JOB_ID).unhealthy == {}
+
+    def not_ok():
+        sites = h.apply(SJProbe(roster_version=-1)).reply.roster[RosterKey.SITES]
+        return {
+            name: (entry[RosterKey.STATE], entry[RosterKey.REASON])
+            for name, entry in sites.items()
+            if entry[RosterKey.STATE] != Liveness.OK
+        }
+
+    assert not_ok() == {}
 
     h.run(_clients_started(ok=("site-1",), failed={"site-2": "no gpu"}, no_reply=("site-3",)), Started(True))
-    assert h.registry.view(JOB_ID).unhealthy == {
-        "site-2": RosterReason.START_FAILED,
-        "site-3": RosterReason.START_NO_REPLY,
+    assert not_ok() == {
+        "site-2": (Liveness.LOST, RosterReason.START_FAILED),
+        "site-3": (Liveness.SUSPECT, RosterReason.START_NO_REPLY),
     }
 
     h.run(SiteHeartbeat("site-3", lists_job=True), ClientReport("site-1", "run_ended", "completed", final=False))
-    assert h.registry.view(JOB_ID).unhealthy == {
-        "site-1": RosterReason.CJ_ENDED,
-        "site-2": RosterReason.START_FAILED,
+    assert not_ok() == {
+        "site-1": (Liveness.LOST, RosterReason.CJ_ENDED),
+        "site-2": (Liveness.LOST, RosterReason.START_FAILED),
     }
+
+
+def test_deploy_time_token_of_a_participant_is_kept_in_memory_and_never_printed():
+    h = _Harness(*CLAIMED, _deployed(ok=("site-1", "site-2"), failed={"site-3": "no space"}))
+
+    # Only a site that the job was deployed to has one: it is what the job process of the site shows.
+    assert h.registry.view(JOB_ID).deploy_tokens == {"site-1": "token-of-site-1", "site-2": "token-of-site-2"}
+    for printed in (repr(h.registry.view(JOB_ID)), repr(h.record), str(h.record.sites["site-1"])):
+        assert "token-of-" not in printed
 
 
 def test_begin_claim_is_refused_after_close_admission_and_claimed_false_drops_the_record():

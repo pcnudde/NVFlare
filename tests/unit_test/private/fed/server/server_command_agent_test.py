@@ -26,9 +26,9 @@ from nvflare.apis.shareable import Shareable
 from nvflare.fuel.f3.cellnet.core_cell import ReturnCode
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, MessagePropKey
 from nvflare.fuel.f3.message import Message as CellMessage
-from nvflare.private.defs import CellMessageHeaderKeys
+from nvflare.private.defs import CellMessageHeaderKeys, SpecialTaskName
 from nvflare.private.fed.server.fed_server import FederatedServer
-from nvflare.private.fed.server.job_roster import JobRoster, SiteStatus
+from nvflare.private.fed.server.job_roster import JobRoster, Liveness, RosterKey, RosterReason, SiteStatus
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_commands import ServerCommands
 from nvflare.private.fed.server.server_engine_internal_spec import EngineInfo
@@ -108,17 +108,22 @@ class TestAuxCommunicateAuthCheck:
 
 
 JOB_SITES = ("site-1", "site-2", "site-3")
-SITE_WITHOUT_SESSION = "site-3"
+SITE_WITHOUT_TOKEN = "site-3"
 
 
-def _roster_with_every_site_lost_by_silence():
+def _stated(state, reason):
+    return {RosterKey.STATE: state, RosterKey.REASON: reason, RosterKey.DETAIL: ""}
+
+
+def _roster_with_every_site_lost_by_silence(lost_for_good=()):
     """The roster of job-1 whose sites are suspected and were silent for the grace period: a request revives its sender.
 
-    Each site holds the token of the session it had when the job started; site-3 had no session then.
+    Each site holds the token that the parent stated for it; it stated none for site-3. The parent states the
+    sites of ``lost_for_good`` as lost: nothing brings those back.
     """
     clock = ManualClock()
     reconnected = []
-    clients = [Client(site, "" if site == SITE_WITHOUT_SESSION else f"token-of-{site}") for site in JOB_SITES]
+    clients = [Client(site, "" if site == SITE_WITHOUT_TOKEN else f"token-of-{site}") for site in JOB_SITES]
     roster = JobRoster(
         "job-1",
         clients,
@@ -127,8 +132,21 @@ def _roster_with_every_site_lost_by_silence():
         fire_event=lambda event_type, site: reconnected.append(site) if event_type == RECONNECTED else None,
         clock=clock.monotonic,
     )
-    for site in JOB_SITES:
-        roster.report_suspect(site, "missing job on client")
+    roster.apply_update(
+        {
+            RosterKey.VERSION: 0,
+            RosterKey.MIN_SITES: None,
+            RosterKey.REQUIRED_SITES: [],
+            RosterKey.SITES: {
+                site: (
+                    _stated(Liveness.LOST, RosterReason.CJ_ENDED)
+                    if site in lost_for_good
+                    else _stated(Liveness.SUSPECT, RosterReason.JOB_NOT_LISTED)
+                )
+                for site in JOB_SITES
+            },
+        }
+    )
     clock.advance(60.0)
     roster.poll()
     assert _statuses(roster) == [SiteStatus.LOST] * 3
@@ -233,11 +251,12 @@ def test_liveness_identity_is_the_message_origin(request_kind, monkeypatch):
         pytest.param("site-1.job-2", "token-of-site-1", None, id="origin_of_another_job"),
         pytest.param("site-1", "token-of-site-1", None, id="origin_is_no_job_cell"),
         pytest.param(None, "token-of-site-1", None, id="no_origin"),
-        pytest.param("site-3.job-1", "", None, id="site_without_session_at_start"),
+        pytest.param("site-1.job-1", 7, None, id="token_is_no_text"),
+        pytest.param("site-3.job-1", "", None, id="site_without_token"),
     ],
 )
 def test_job_cell_request_needs_origin_and_start_token(topic, origin, token, served_site, monkeypatch):
-    """A task request or a result is served for the job cell of a participant that shows the token it had at job start."""
+    """A task request or a result is served for the job cell of a participant that shows the token the parent stated."""
     roster, reconnected = _roster_with_every_site_lost_by_silence()
     agent, engine, command, _ = _server_job_with(roster, monkeypatch)
 
@@ -257,6 +276,63 @@ def test_job_cell_request_needs_origin_and_start_token(topic, origin, token, ser
         # A request that is not served is no sign of life of any site.
         assert _statuses(roster) == [SiteStatus.LOST] * 3
         assert reconnected == []
+
+
+def test_lost_site_is_not_served(monkeypatch):
+    """The job process of a site that the parent states as lost is told to end its run, and its results are refused."""
+    roster, reconnected = _roster_with_every_site_lost_by_silence(lost_for_good=["site-1"])
+    agent, _, command, _ = _server_job_with(roster, monkeypatch)
+
+    task = agent.execute_command(_job_cell_request("get_task", "site-1.job-1", "token-of-site-1"))
+    result = agent.execute_command(_job_cell_request("submit_update", "site-1.job-1", "token-of-site-1"))
+    roster.poll()
+
+    assert task.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
+    assert task.payload.get_header(ServerCommandKey.TASK_NAME) == SpecialTaskName.END_RUN
+    assert task.payload.get_header(FLContextKey.TASK_ID) == ""
+    # The site reads the answer as it reads any task.
+    assert task.payload.get_peer_context() is not None
+    assert result.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.AUTHENTICATION_ERROR
+    assert result.get_header(MessageHeaderKey.ERROR) == "site site-1 is no longer part of this job"
+    command.process.assert_not_called()
+    # A request that is refused is no sign of life.
+    assert (roster.status("site-1"), roster.serves("site-1"), reconnected) == (SiteStatus.LOST, False, [])
+
+    # A site that is lost only because it was silent is served, and it is back with its request.
+    served = agent.execute_command(_job_cell_request("get_task", "site-2.job-1", "token-of-site-2"))
+    roster.poll()
+
+    assert served.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
+    (processed,) = command.process.call_args_list
+    assert processed.kwargs["data"].get_header(ServerCommandKey.FL_CLIENT) is roster.client_of_origin("site-2.job-1")
+    assert (roster.status("site-2"), reconnected) == (SiteStatus.SUSPECT, ["site-2"])
+
+
+@pytest.mark.parametrize("topic", ["get_task", "submit_update"])
+def test_lost_site_that_does_not_show_its_token_learns_nothing(topic, monkeypatch):
+    roster, _ = _roster_with_every_site_lost_by_silence(lost_for_good=["site-1"])
+    agent, engine, command, _ = _server_job_with(roster, monkeypatch)
+
+    reply = agent.execute_command(_job_cell_request(topic, "site-1.job-1", "token-of-a-later-session"))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.AUTHENTICATION_ERROR
+    assert reply.get_header(MessageHeaderKey.ERROR) == "Request from client: missing client token"
+    command.process.assert_not_called()
+    engine.new_context.assert_not_called()
+
+
+def test_aux_request_of_a_lost_site_is_not_refused():
+    roster, reconnected = _roster_with_every_site_lost_by_silence(lost_for_good=["site-1"])
+    agent, engine, _, fl_ctx = _server_job_with(roster)
+    request = _job_cell_request("__job_heartbeat__", "site-1.job-1")
+
+    with patch("nvflare.private.fed.server.server_command_agent.gen_new_peer_ctx", return_value=FLContext()):
+        reply = agent.aux_communicate(request)
+    roster.poll()
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
+    engine.dispatch.assert_called_once_with(topic="__job_heartbeat__", request=request.payload, fl_ctx=fl_ctx)
+    assert (roster.status("site-1"), reconnected) == (SiteStatus.LOST, [])
 
 
 @pytest.mark.parametrize("token", [None, "token-of-a-later-session", "token-of-site-2"])
@@ -440,7 +516,6 @@ def test_server_job_handles_only_sent_commands():
         "reset_errors",
         "configure_job_log",
         "app_command",
-        "handle_dead_job",
         "get_task",
         "submit_update",
     }

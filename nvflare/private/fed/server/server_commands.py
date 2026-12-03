@@ -209,38 +209,6 @@ class SubmitUpdateCommand(CommandProcessor):
         return reply
 
 
-class HandleDeadJobCommand(CommandProcessor):
-    """Takes the report of the parent process that a site may have left the job."""
-
-    def get_command_name(self) -> str:
-        """To get the command name.
-
-        Returns: ServerCommandNames.HANDLE_DEAD_JOB
-
-        """
-        return ServerCommandNames.HANDLE_DEAD_JOB
-
-    def process(self, data: Shareable, fl_ctx: FLContext):
-        """Hands the report to the roster of the job.
-
-        Args:
-            data: carries the name of the site and the reason of the report
-            fl_ctx: FLContext
-
-        Returns: an empty reply
-
-        """
-        client_name = data.get_header(ServerCommandKey.FL_CLIENT)
-        reason = data.get_header(ServerCommandKey.REASON)
-        engine = fl_ctx.get_engine()
-        roster = engine.job_roster if engine else None
-        if roster is None:
-            self.logger.info(f"ignored report about site {client_name} ({reason}): the run has not started")
-        else:
-            roster.report_suspect(client_name, reason)
-        return ""
-
-
 class ShowStatsCommand(CommandProcessor):
     """To implement the show_stats command."""
 
@@ -404,7 +372,6 @@ class ServerCommands(object):
         GetRunInfoCommand(),
         GetTaskCommand(),
         SubmitUpdateCommand(),
-        HandleDeadJobCommand(),
         ShowStatsCommand(),
         GetErrorsCommand(),
         ResetErrorsCommand(),

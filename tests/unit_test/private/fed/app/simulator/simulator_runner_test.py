@@ -64,7 +64,7 @@ from nvflare.private.fed.client import client_runner as client_runner_module
 from nvflare.private.fed.client.client_runner import ClientRunner
 from nvflare.private.fed.server import server_runner as server_runner_module
 from nvflare.private.fed.server.fed_server import BaseServer
-from nvflare.private.fed.server.job_roster import RosterReason, SiteStatus
+from nvflare.private.fed.server.job_roster import JobRoster, SiteStatus
 from nvflare.private.fed.server.server_app_runner import ServerAppRunner
 from nvflare.private.fed.server.server_json_config import WorkFlow
 from nvflare.private.fed.simulator.simulator_const import SimulatorConstants
@@ -75,6 +75,7 @@ from tests.timing_utils import (
     WAIT_TIMEOUT,
     CheckedThread,
     ManualClock,
+    ObservedLock,
     ThreadGroup,
     isolate_time,
     join_thread,
@@ -1387,22 +1388,85 @@ class TestSimulatorRunner:
         assert runner._get_server_run_status() == expected_status
 
     @pytest.mark.parametrize(
-        "end_reason, roster_reason",
+        "end_reason, violations",
         [
-            (ClientEndReason.UNSAFE_JOB, RosterReason.UNSAFE_JOB),
-            (ClientEndReason.FATAL_SYSTEM_ERROR, RosterReason.CJ_ENDED),
-            (None, RosterReason.CJ_ENDED),
+            (ClientEndReason.UNSAFE_JOB, ["site site-1 rejected the job as unsafe: "]),
+            (ClientEndReason.FATAL_SYSTEM_ERROR, []),
+            (None, []),
         ],
     )
-    def test_failed_client_is_reported_to_the_roster_of_the_server_run_as_lost(self, end_reason, roster_reason):
+    def test_failed_client_is_stated_to_the_roster_of_the_server_run_as_lost(self, end_reason, violations):
         runner = SimulatorRunner(job_folder="", workspace="")
-        runner.server = MagicMock()
+        clients = [FLClient(site, f"token-of-{site}") for site in ("site-1", "site-2", "site-3")]
+        found, fired = [], []
+        roster = JobRoster(
+            SimulatorConstants.JOB_NAME,
+            clients,
+            grace=60.0,
+            on_violation=found.append,
+            fire_event=lambda event_type, arg: fired.append((event_type, arg)),
+        )
+        runner.server = SimpleNamespace(engine=SimpleNamespace(job_roster=roster))
 
         runner._report_failed_client("site-1", end_reason)
+        runner._report_failed_client("site-1", end_reason)
+        roster.poll()
 
-        runner.server.engine.job_roster.report_suspect.assert_called_once_with("site-1", roster_reason)
-        # Its worker is not started again, so the site is never only suspected.
-        assert roster_reason in RosterReason.LOST_REASONS
+        # Its worker is not started again: the site is lost for good, never only suspected.
+        assert (roster.status("site-1"), roster.serves("site-1")) == (SiteStatus.LOST, False)
+        assert [roster.status(site) for site in ("site-2", "site-3")] == [SiteStatus.ACTIVE] * 2
+        assert found == violations
+        assert fired.count((EventType.CLIENT_DISCONNECTED, "site-1")) == 1
+
+        # The loss of another site is one more statement, whatever was stated before.
+        runner._report_failed_client("site-2", None)
+
+        assert [roster.status(site) for site in ("site-1", "site-2", "site-3")] == [
+            SiteStatus.LOST,
+            SiteStatus.LOST,
+            SiteStatus.ACTIVE,
+        ]
+        assert found == violations
+
+    def test_failed_clients_of_two_gpu_groups_are_stated_one_after_the_other(self, monkeypatch):
+        runner = SimulatorRunner(job_folder="", workspace="")
+        clients = [FLClient(site, f"token-of-{site}") for site in ("site-1", "site-2", "site-3")]
+        found = []
+        roster = JobRoster(
+            SimulatorConstants.JOB_NAME,
+            clients,
+            grace=60.0,
+            on_violation=found.append,
+            fire_event=lambda event_type, site: None,
+        )
+        runner.server = SimpleNamespace(engine=SimpleNamespace(job_roster=roster))
+        statement_lock = runner._roster_statement_lock = ObservedLock()
+        first_is_applying, second_is_applying, release_first = (threading.Event() for _ in range(3))
+        apply_update = roster.apply_update
+
+        def gated_apply_update(update):
+            if first_is_applying.is_set():
+                second_is_applying.set()
+            else:
+                first_is_applying.set()
+                release_first.wait()
+            return apply_update(update)
+
+        monkeypatch.setattr(roster, "apply_update", gated_apply_update)
+
+        with ThreadGroup(release_first) as group:
+            group.start(runner._report_failed_client, "site-1", None)
+            assert first_is_applying.wait(WAIT_TIMEOUT)
+            group.start(runner._report_failed_client, "site-2", ClientEndReason.UNSAFE_JOB)
+            wait_for(lambda: statement_lock.blocked.is_set() or second_is_applying.is_set())
+            assert not second_is_applying.is_set()
+
+        assert [roster.status(site) for site in ("site-1", "site-2", "site-3")] == [
+            SiteStatus.LOST,
+            SiteStatus.LOST,
+            SiteStatus.ACTIVE,
+        ]
+        assert found == ["site site-2 rejected the job as unsafe: "]
 
     @pytest.mark.parametrize(
         "gpus, expected_gpus",

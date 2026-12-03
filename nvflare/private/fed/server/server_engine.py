@@ -577,9 +577,10 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
         """Takes the participants of the job from the answer of the parent process to the hello of this job process.
 
         The clients of this process are from then on the participants, by name, whatever became of them. Each
-        holds the token of the session that its site had when the parent answered; a site that had none holds an
-        empty token. The roster of the job starts from the state and the site policy that the parent stated. A
-        site policy that this state already violates stops the run; it is not an error of the answer.
+        holds the session token that the parent stated for it; a site without one holds an empty token. The
+        roster of the job starts from the state and the site policy that the parent stated, and from then on
+        it follows the state that the parent sends with the answers to the probes of this process. A site
+        policy that the stated state already violates stops the run; it is not an error of the answer.
 
         Args:
             reply: the payload of the answer
@@ -597,6 +598,10 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
 
         self.client_manager.set_clients({client.name: client for client in clients})
         self.job_roster = roster
+        link = self.server.parent_link
+        # Read on the thread that sends the probes: one attribute, no lock.
+        link.roster_version = lambda: roster.version
+        link.on_roster = roster.apply_update
 
     def get_participating_clients(self) -> Dict[str, Client]:
         """Returns the clients of the job that this process runs, by name."""
@@ -639,19 +644,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
     def get_client_disconnect_time(self, client_name: str) -> Optional[float]:
         roster = self.job_roster
         return roster.get_disconnect_time(client_name) if roster else None
-
-    def notify_dead_job(self, job_id: str, client_name: str, reason: str):
-        shareable = Shareable()
-        shareable.set_header(ServerCommandKey.FL_CLIENT, client_name)
-        shareable.set_header(ServerCommandKey.REASON, reason)
-        self.send_command_to_child_runner_process(
-            job_id=job_id,
-            command_name=ServerCommandNames.HANDLE_DEAD_JOB,
-            command_data=shareable,
-            timeout=0.0,
-            optional=True,
-        )
-        self.logger.warning(f"notified SJ of dead-job: {job_id=}; {client_name=}; {reason=}")
 
     def send_command_to_child_runner_process(
         self, job_id: str, command_name: str, command_data, timeout=5.0, optional=False

@@ -26,7 +26,7 @@ import threading
 import pytest
 
 from nvflare.apis.event_type import EventType
-from nvflare.apis.fl_constant import AdminCommandNames, FLContextKey, ServerCommandNames, SiteType
+from nvflare.apis.fl_constant import AdminCommandNames, FLContextKey, SiteType
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import JobMetaKey, RunStatus
 from nvflare.apis.job_launcher_spec import JobReturnCode, publish_job_handle
@@ -68,7 +68,6 @@ START = f"cp:{TrainingTopic.START_JOB}"
 ABORT = f"cp:{TrainingTopic.ABORT}"
 DELETE_RUN = f"cp:{TrainingTopic.DELETE_RUN}"
 SJ_ABORT = f"sj:{AdminCommandNames.ABORT}"
-DEAD_JOB = f"sj:{ServerCommandNames.HANDLE_DEAD_JOB}"
 
 SUBMITTED = RunStatus.SUBMITTED.value
 DISPATCHED = RunStatus.DISPATCHED.value
@@ -918,16 +917,16 @@ def test_no_reply_site_stays_tracked(rig, caplog):
 
     assert rig.status(job_id) == RUNNING
     assert f"start job ({job_id}): 1 of 2 client(s) did not start the job: site-2: no reply" in caplog.text
-    assert rig.view(job_id).unhealthy == {"site-2": RosterReason.START_NO_REPLY}
+    assert rig.site_states(job_id) == {"site-2": RosterReason.START_NO_REPLY}
     assert rig.view(job_id).participants == set(rig.sites)
     # Its reservation is given back; a site that did start the job consumed it.
     assert _cancelled(rig) == ["site-2"]
     # It may run a job process: it is not told to stop it, and its report of the end is taken.
     assert rig.runner.get_abort_jobs("site-2", [job_id]) == []
     assert rig.heartbeat("site-2", [job_id]) == []
-    assert rig.view(job_id).unhealthy == {}
+    assert rig.site_states(job_id) == {}
     rig.client_report("site-2", job_id, reason=ClientEndReason.CRASHED, detail="execution_exception: crashed")
-    assert rig.view(job_id).unhealthy == {"site-2": RosterReason.CJ_ENDED}
+    assert rig.site_states(job_id) == {"site-2": RosterReason.CJ_ENDED}
     assert rig.runner.get_abort_jobs("site-2", [job_id]) == [job_id]
 
 
@@ -940,7 +939,7 @@ def test_site_without_session_at_the_start_did_not_answer(make_rig):
 
     assert rig.told(START, job_id) == ["site-1", "site-2"]
     assert rig.status(job_id) == RUNNING
-    assert rig.view(job_id).unhealthy == {"site-3": RosterReason.START_NO_REPLY}
+    assert rig.site_states(job_id) == {"site-3": RosterReason.START_NO_REPLY}
 
 
 @pytest.mark.parametrize(
@@ -984,7 +983,7 @@ def test_start_policy_matches_deploy_policy(make_rig, step, loss, policy, violat
         if step == "deploy":
             assert rig.view(job_id).participants == {"site-1"}
         else:
-            assert list(rig.view(job_id).unhealthy) == ["site-2"]
+            assert list(rig.site_states(job_id)) == ["site-2"]
         return
     cause = rig.view(job_id).end_cause
     assert (cause.status, cause.source, cause.reason) == (
@@ -1018,7 +1017,7 @@ def test_start_reply_without_error_prefix_but_with_an_error_code_is_a_failed_sta
 
     # The site answered, and it did not start the job: it is not waited for, its reservation is given back.
     assert rig.status(job_id) == RUNNING
-    assert rig.view(job_id).unhealthy == {"site-2": RosterReason.START_FAILED}
+    assert rig.site_states(job_id) == {"site-2": RosterReason.START_FAILED}
     assert rig.view(job_id).unstarted_sites == {"site-2"}
     assert _cancelled(rig) == ["site-2"]
     assert f"start job ({job_id}): 1 of 2 client(s) did not start the job: site-2: {detail}" in caplog.text
@@ -1040,16 +1039,14 @@ def test_client_report_during_start_does_not_fail_start(make_rig):
     rig.admit()
 
     assert rig.status(job_id) == RUNNING
-    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.CJ_ENDED}
-    # Until the start is committed the server job sees no loss; from then on it learns it.
+    assert rig.site_states(job_id) == {"site-1": RosterReason.CJ_ENDED}
+    # Until the start is committed the server job sees no loss; from then on it learns it with its next probe.
     ok = {RosterKey.STATE: Liveness.OK, RosterKey.REASON: "", RosterKey.DETAIL: ""}
     assert during_start["roster"][RosterKey.VERSION] == 0
     assert during_start["roster"][RosterKey.SITES] == {"site-1": ok, "site-2": ok}
     roster = rig.sj_probe(job_id, 0).roster
     assert roster[RosterKey.VERSION] > 0
     assert roster[RosterKey.SITES]["site-1"][RosterKey.STATE] == Liveness.LOST
-    assert rig.sent(DEAD_JOB, job_id=job_id, site="site-1")[0]["reason"] == RosterReason.CJ_ENDED
-    rig.timeline.assert_before("store:RUNNING", DEAD_JOB, job_id=job_id)
     # The site that ended is not told to stop; its reservation was taken by the start it answered.
     assert rig.sent(ABORT) == []
     assert _cancelled(rig) == []
@@ -1069,7 +1066,6 @@ def test_client_report_during_start_fails_a_start_that_needs_the_site(make_rig):
     assert rig.meta(job_id)[JobMetaKey.END_CAUSE.value]["reason"] == "1 usable site(s) < min_sites 2; lost: ['site-1']"
     assert rig.told(ABORT, job_id) == ["site-2"]
     assert len(rig.sent(SJ_ABORT, job_id=job_id)) == 1
-    assert rig.sent(DEAD_JOB) == []
     assert rig.registry.views() == []
 
 
@@ -1165,17 +1161,6 @@ def test_failing_job_started_handler_does_not_fail_the_start(rig, monkeypatch):
 
     assert rig.status(job_id) == RUNNING
     assert rig.view(job_id).end_cause is None
-
-
-def test_start_window_losses_are_fed_after_running_is_committed(rig):
-    rig.transport.silence(START, "site-2")
-
-    job_id = rig.run_job()
-
-    assert [(told["site"], told["reason"]) for told in rig.sent(DEAD_JOB, job_id=job_id)] == [
-        ("site-2", RosterReason.START_NO_REPLY)
-    ]
-    rig.timeline.assert_before("store:RUNNING", DEAD_JOB, job_id=job_id)
 
 
 # Stop, failure and unwind

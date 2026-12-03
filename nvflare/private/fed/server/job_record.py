@@ -194,6 +194,8 @@ class Site:
     client: Optional[dict] = None  # the client dict of a participant; None for a site that takes no part in the job
     suspect: str = ""  # RosterReason of the standing suspicion
     lost: str = ""  # RosterReason of the final loss
+    # The session token that the participant held when the job was deployed to it. Kept in memory only.
+    deploy_token: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -431,7 +433,8 @@ class RecordView:
     accepts_site_events: bool
     job_clients: list  # the client dicts of the participants
     unstarted_sites: frozenset  # names of the sites that never got a job process
-    unhealthy: Mapping[str, str]  # participant name to the RosterReason of its loss or standing suspicion
+    # participant name to the session token that it held when the job was deployed to it
+    deploy_tokens: Mapping[str, str] = field(repr=False)
 
 
 def _view(s: JobRecord) -> RecordView:
@@ -462,7 +465,7 @@ def _view(s: JobRecord) -> RecordView:
         accepts_site_events=s.accepts_site_events,
         job_clients=client_dicts(s),
         unstarted_sites=frozenset(site.name for site in s.sites.values() if site.state in _NEVER_STARTED),
-        unhealthy={site.name: site.lost or site.suspect for site in s.sites.values() if site.lost or site.suspect},
+        deploy_tokens={site.name: site.deploy_token for site in s.sites.values() if site.deploy_token},
     )
 
 
@@ -1235,6 +1238,7 @@ class JobRegistry:
             if client is not None:
                 site.state = SiteState.DEPLOYED
                 site.client = client.to_dict()
+                site.deploy_token = client.get_token() or ""
                 continue
             site.state = SiteState.DEPLOY_FAILED
             site.detail = event.failed.get(site.name) or (

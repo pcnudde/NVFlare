@@ -97,14 +97,6 @@ class SystemCommandModule(CommandModule, CommandUtil):
                     authz_func=self.authorize_server_operation,
                     visible=True,
                 ),
-                CommandSpec(
-                    name="dead",
-                    description="send dead client msg to SJ",
-                    usage="dead <client-name>",
-                    handler_func=self.dead_client,
-                    authz_func=self.must_be_project_admin,
-                    visible=False,
-                ),
             ],
         )
 
@@ -349,13 +341,3 @@ class SystemCommandModule(CommandModule, CommandUtil):
                     versions[client_name] = {"error": "No replies"}
 
         conn.append_dict(versions, meta=make_meta(MetaStatusValue.OK))
-
-    def dead_client(self, conn: Connection, args: List[str]):
-        if len(args) != 3:
-            conn.append_error(f"Usage: {args[0]} client_name job_id")
-            return
-        client_name = args[1]
-        job_id = args[2]
-        engine = conn.app_ctx
-        engine.notify_dead_job(job_id, client_name, f"AdminCommand: {args[0]}")
-        conn.append_string(f"called notify_dead_job for client {client_name=} {job_id=}")

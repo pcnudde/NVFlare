@@ -32,7 +32,7 @@ from types import SimpleNamespace
 import pytest
 
 from nvflare.apis.event_type import EventType
-from nvflare.apis.fl_constant import AdminCommandNames, FLContextKey, ServerCommandNames
+from nvflare.apis.fl_constant import AdminCommandNames, FLContextKey
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import JobMetaKey, RunStatus
 from nvflare.apis.job_launcher_spec import JobReturnCode
@@ -77,7 +77,6 @@ START = f"cp:{TrainingTopic.START_JOB}"
 ABORT = f"cp:{TrainingTopic.ABORT}"
 DELETE_RUN = f"cp:{TrainingTopic.DELETE_RUN}"
 SJ_ABORT = f"sj:{AdminCommandNames.ABORT}"
-DEAD_JOB = f"sj:{ServerCommandNames.HANDLE_DEAD_JOB}"
 
 SUBMITTED = RunStatus.SUBMITTED.value
 DISPATCHED = RunStatus.DISPATCHED.value
@@ -1009,10 +1008,10 @@ def test_disabled_or_suspect_site_does_not_hold_the_close(rig, site_2):
     if site_2 == "suspect":
         rig.heartbeat("site-2", [job_id])
         rig.heartbeat("site-2", [])
-        assert rig.view(job_id).unhealthy == {"site-2": RosterReason.JOB_NOT_LISTED}
+        assert rig.site_states(job_id) == {"site-2": RosterReason.JOB_NOT_LISTED}
     else:
         rig.runner._dispatch(job_id, SiteLost("site-2", RosterReason.CLIENT_DISABLED))
-        assert rig.view(job_id).unhealthy == {"site-2": RosterReason.CLIENT_DISABLED}
+        assert rig.site_states(job_id) == {"site-2": RosterReason.CLIENT_DISABLED}
     rig.sj_report(job_id)
     rig.client_report("site-1", job_id)
 
@@ -1025,27 +1024,28 @@ def test_disabled_or_suspect_site_does_not_hold_the_close(rig, site_2):
 
 
 @pytest.mark.parametrize("loss", ["lost_report", "reregistered", "logout"])
-def test_client_loss_after_completed_report_keeps_completed(rig, loss):
+def test_client_loss_after_completed_report_keeps_completed(rig, caplog, loss):
     job_id = rig.run_job()
     rig.sj_report(job_id)
     rig.sj_exit(job_id, 0)
     rig.client_report("site-1", job_id)
 
-    if loss == "reregistered":
-        rig.register("site-2")
-    if loss == "logout":
-        rig.logout("site-2")
-    else:
-        assert rig.heartbeat("site-2", []) == []
+    with caplog.at_level(logging.INFO):
+        if loss == "reregistered":
+            rig.register("site-2")
+        if loss == "logout":
+            rig.logout("site-2")
+        else:
+            assert rig.heartbeat("site-2", []) == []
     assert rig.runner.get_abort_jobs("site-2", [job_id]) == []
 
     # What happens to a site after the run completed changes nothing; its report is waited for until the grace.
     assert rig.view(job_id).phase is Phase.ENDING
-    assert rig.view(job_id).unhealthy == {}
+    assert not [record for record in caplog.records if f"job {job_id}: site " in record.getMessage()]
     rig.clock.advance(CFG.client_end_grace)
     assert rig.run_due() == 1 and rig.run_close() == 1
     assert rig.history(job_id) == [SUBMITTED, DISPATCHED, RUNNING, COMPLETED]
-    assert rig.sent(ABORT) == [] and rig.sent(DEAD_JOB) == []
+    assert rig.sent(ABORT) == []
 
 
 # The close worker

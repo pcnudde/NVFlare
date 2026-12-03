@@ -34,7 +34,7 @@ import shutil
 import tempfile
 import threading
 import time
-from typing import Callable, Iterable, Optional, Tuple
+from typing import Callable, Iterable, Mapping, Optional, Tuple
 
 import nvflare
 from nvflare.apis.event_type import EventType
@@ -192,11 +192,18 @@ def _lifecycle_config() -> LifecycleConfig:
     )
 
 
-def _stop_directive(answer: SJAnswer) -> dict:
-    """Returns the part of a reply to a server job process that tells it to stop; empty when it may go on."""
-    if answer.stop is None:
-        return {}
-    return {JobProcessReplyKey.STOP: answer.stop, JobProcessReplyKey.DETAIL: answer.detail}
+def sj_reply_content(answer: SJAnswer) -> dict:
+    """Returns what a reply to a server job process carries of the answer of the runner.
+
+    That is the stop directive when the process must stop, and the roster of the job when the answer has one.
+    """
+    content = {}
+    if answer.stop is not None:
+        content[JobProcessReplyKey.STOP] = answer.stop
+        content[JobProcessReplyKey.DETAIL] = answer.detail
+    if answer.roster is not None:
+        content[ServerCommandKey.ROSTER] = answer.roster
+    return content
 
 
 def _site_change(event) -> Tuple[str, str]:
@@ -501,6 +508,11 @@ class JobRunner(FLComponent):
         """Returns those of the jobs that the site says it runs and that it has to stop."""
         return self.registry.abort_jobs(site, job_ids)
 
+    def deploy_tokens(self, job_id: str) -> Mapping[str, str]:
+        """Returns the session token that each participant of the job held when the job was deployed to it."""
+        view = self.registry.view(job_id)
+        return view.deploy_tokens if view is not None else {}
+
     # Messages of the server job process and of the client sites
 
     def on_sj_hello(self, job_id: str, version: Optional[str]) -> SJAnswer:
@@ -529,7 +541,7 @@ class JobRunner(FLComponent):
             resolved = self.registry.wait_cause_resolved(job_id, REPORT_RESOLVE_WAIT)
             if resolved in (Resolved.FAILED, Resolved.TIMEOUT):
                 return CellReturnCode.SERVICE_UNAVAILABLE, {}
-        return CellReturnCode.OK, _stop_directive(answer)
+        return CellReturnCode.OK, sj_reply_content(answer)
 
     def on_sj_probe(self, job_id: str, roster_version: Optional[int]) -> SJAnswer:
         """Answers a server job process that asks whether this server still owns it.
@@ -553,8 +565,7 @@ class JobRunner(FLComponent):
         """Takes the list of jobs that a site says it runs."""
         for view in self.registry.views():
             if view.accepts_site_events and site in view.participants:
-                if not self._dispatch(view.job_id, SiteHeartbeat(site, view.job_id in job_ids)):
-                    self._feed_site_state(view.job_id, site)
+                self._dispatch(view.job_id, SiteHeartbeat(site, view.job_id in job_ids))
 
     def _accept_resource_report(self, job_id: str, site: str, resource_report) -> str:
         if resource_report is None:
@@ -566,17 +577,6 @@ class JobRunner(FLComponent):
                 f"Failed to accept resource report for job/client {job_id}/{site}: {secure_format_exception(e)}"
             )
             return RESOURCE_REPORT_SERVER_ERROR
-
-    def _feed_site_state(self, job_id: str, site: str) -> None:
-        """Tells the server job process of a started job that a site is suspected or lost."""
-        view = self.registry.view(job_id)
-        if view is not None and view.admission is None and site in view.unhealthy:
-            self.engine.notify_dead_job(job_id, site, view.unhealthy[site])
-
-    def _feed_unhealthy_sites(self, job_id: str) -> None:
-        view = self.registry.view(job_id)
-        for site in sorted(view.unhealthy) if view is not None else ():
-            self._feed_site_state(job_id, site)
 
     # Events and effects
 
@@ -604,7 +604,6 @@ class JobRunner(FLComponent):
     def _log_site_change(self, job_id: str, event) -> None:
         state, reason = _site_change(event)
         self.logger.info(f"job {job_id}: site {event.site} is {state}" + (f" ({reason})" if reason else ""))
-        self._feed_site_state(job_id, event.site)
 
     def _persist_cause(self, job_id: str, effect: PersistCause) -> None:
         cause = effect.cause

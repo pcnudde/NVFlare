@@ -616,10 +616,7 @@ class JobAdmission:
             self._guarded(
                 job_id, "fire the job started event", runner.fire_job_event, EventType.JOB_STARTED, job_id, fl_ctx
             )
-        next_step = runner._dispatch(job_id, Started(committed))
-        if committed:
-            self._guarded(job_id, "report the sites lost during the start", runner._feed_unhealthy_sites, job_id)
-        return next_step
+        return runner._dispatch(job_id, Started(committed))
 
     def _unwind(self, job: Job, sites: Dict[str, DispatchInfo], step: Unwind, fl_ctx: FLContext):
         job_id, plan = job.job_id, step.plan

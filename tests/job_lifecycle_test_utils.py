@@ -82,7 +82,7 @@ from nvflare.private.fed.server.fed_server import FederatedServer
 from nvflare.private.fed.server.job_archive import ArchiveState, archive_meta
 from nvflare.private.fed.server.job_cmds import JobCommandModule
 from nvflare.private.fed.server.job_record import LifecycleConfig, StopSource
-from nvflare.private.fed.server.job_roster import RosterReason
+from nvflare.private.fed.server.job_roster import Liveness, RosterKey
 from nvflare.private.fed.server.job_runner import JobRunner
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.server.run_manager import RunManager
@@ -435,6 +435,21 @@ def job_content(files, folder="job"):
         for path, text in files.items():
             archive.writestr(f"{folder}/{path}", text)
     return data.getvalue()
+
+
+def _command_detail(command_data):
+    """What the timeline keeps of a command to a server job process."""
+    if isinstance(command_data, Shareable) and command_data.get_header(ServerCommandKey.REASON) is not None:
+        return {"reason": command_data.get_header(ServerCommandKey.REASON)}
+    return {}
+
+
+def _probed_roster(runner, job_id):
+    """The sites of the roster that the server job of the job gets when it probes with a version it never holds."""
+    roster = runner.on_sj_probe(job_id, -1).roster
+    if roster is None:
+        raise AssertionError(f"the server job of job {job_id} gets no roster: the job is not tracked or has ended")
+    return roster[RosterKey.SITES]
 
 
 def release_workspace(runner):
@@ -1216,12 +1231,7 @@ class _ServerProcess:
     def _command_server_job(self, job_id, command_name, command_data, timeout=5.0, optional=False):
         """In place of ``ServerEngine.send_command_to_child_runner_process``; the server job answers nothing."""
         self.require_alive()
-        detail = {}
-        if isinstance(command_data, Shareable):
-            for name, header in (("site", ServerCommandKey.FL_CLIENT), ("reason", ServerCommandKey.REASON)):
-                if command_data.get_header(header) is not None:
-                    detail[name] = command_data.get_header(header)
-        self._transport.to_server_job(job_id, command_name, **detail)
+        self._transport.to_server_job(job_id, command_name, **_command_detail(command_data))
 
 
 class SPScenario:
@@ -1511,12 +1521,12 @@ class SPScenario:
         return any(not worker.done for worker in self._threads.workers(self._server, name))
 
     def sj_liveness(self, job_id):
-        """What the server job was told about each site: ``ok``, ``suspect`` or ``lost``."""
-        liveness = dict.fromkeys(self.sites, "ok")
-        for told in self.sent(f"sj:{ServerCommandNames.HANDLE_DEAD_JOB}"):
-            if told["job_id"] == job_id:
-                liveness[told["site"]] = "lost" if told["reason"] in RosterReason.LOST_REASONS else "suspect"
-        return liveness
+        """What the server job learns about each participant with its next probe: ``ok``, ``suspect`` or ``lost``.
+
+        Until the start of the job is committed every participant shows as ``ok``. The server job of a job
+        that the server does not track, or that has its end cause, learns nothing any more: asking fails.
+        """
+        return {site: entry[RosterKey.STATE] for site, entry in _probed_roster(self._server.runner, job_id).items()}
 
     def stop_targets(self, job_id):
         """The sites that were told to stop their client job of the job."""
@@ -1792,6 +1802,19 @@ class RunnerRig:
     def sj_probe(self, job_id, roster_version=None):
         return self.runner.on_sj_probe(job_id, roster_version)
 
+    def site_states(self, job_id):
+        """The participants that the server job learns to be suspected or lost with its next probe, with the reason.
+
+        Until the start of the job is committed there are none: the server job is shown every participant as
+        ok. The server job of a job that the server does not track, or that has its end cause, learns nothing
+        any more: asking fails.
+        """
+        return {
+            site: entry[RosterKey.REASON]
+            for site, entry in _probed_roster(self.runner, job_id).items()
+            if entry[RosterKey.STATE] != Liveness.OK
+        }
+
     def client_report(
         self, site, job_id, reason=ClientEndReason.RUN_ENDED, detail="completed: ", final=True, report=None
     ):
@@ -1907,12 +1930,7 @@ class RunnerRig:
 
     def _command_server_job(self, job_id, command_name, command_data, timeout=5.0, optional=False):
         """In place of ``ServerEngine.send_command_to_child_runner_process``; the server job answers nothing."""
-        detail = {"timeout": timeout}
-        if isinstance(command_data, Shareable):
-            for name, header in (("site", ServerCommandKey.FL_CLIENT), ("reason", ServerCommandKey.REASON)):
-                if command_data.get_header(header) is not None:
-                    detail[name] = command_data.get_header(header)
-        self.transport.to_server_job(job_id, command_name, **detail)
+        self.transport.to_server_job(job_id, command_name, timeout=timeout, **_command_detail(command_data))
 
     def _site_request(self, site, **headers):
         return new_cell_message(

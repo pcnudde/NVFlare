@@ -25,7 +25,7 @@ import pytest
 
 import nvflare
 from nvflare.apis.event_type import EventType
-from nvflare.apis.fl_constant import AdminCommandNames, ConfigVarName, FLContextKey, ServerCommandNames, SystemConfigs
+from nvflare.apis.fl_constant import AdminCommandNames, ConfigVarName, FLContextKey, SystemConfigs
 from nvflare.apis.fl_context import FLContext, FLContextManager
 from nvflare.apis.job_def import JobMetaKey, RunStatus
 from nvflare.apis.job_launcher_spec import JobReturnCode
@@ -73,7 +73,6 @@ DEPLOY = f"cp:{TrainingTopic.DEPLOY}"
 START = f"cp:{TrainingTopic.START_JOB}"
 ABORT = f"cp:{TrainingTopic.ABORT}"
 SJ_ABORT = f"sj:{AdminCommandNames.ABORT}"
-DEAD_JOB = f"sj:{ServerCommandNames.HANDLE_DEAD_JOB}"
 
 SUBMITTED = RunStatus.SUBMITTED.value
 DISPATCHED = RunStatus.DISPATCHED.value
@@ -127,8 +126,8 @@ def _without_statistics(rig, monkeypatch):
     monkeypatch.setattr(rig.runner.resource_stats, "start_job", unavailable)
 
 
-def _dead_job_reports(rig, job_id):
-    return [(told["site"], told["reason"]) for told in rig.sent(DEAD_JOB, job_id=job_id)]
+def _sent_to_server_jobs(rig):
+    return [told for told in rig.sent() if told["kind"].startswith("sj:")]
 
 
 # Stop requests
@@ -718,26 +717,16 @@ def test_client_failure_report_marks_the_site_lost_only(rig):
 
     status = rig.client_report("site-1", job_id, ClientEndReason.CRASHED, "execution_exception: crashed")
 
-    # Whether the job goes on without the site is for the server job to decide: it is told, nothing else happens.
+    # Whether the job goes on without the site is for the server job to decide: it learns the loss with its next
+    # probe, and nothing else happens.
     assert status == RESOURCE_REPORT_NOT_PROVIDED
     assert rig.view(job_id).end_cause is None
-    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.CJ_ENDED}
-    assert _dead_job_reports(rig, job_id) == [("site-1", RosterReason.CJ_ENDED)]
-    assert rig.sent(ABORT) == [] and rig.sent(SJ_ABORT) == []
+    assert rig.site_states(job_id) == {"site-1": RosterReason.CJ_ENDED}
+    assert rig.sent(ABORT) == [] and _sent_to_server_jobs(rig) == []
     assert rig.status(job_id) == RUNNING
     # The site is told to stop the job, should it still list it.
     assert rig.heartbeat("site-1", [job_id]) == [job_id]
     assert rig.heartbeat("site-2", [job_id]) == []
-
-
-def test_unsafe_report_stops_the_job_through_the_interim_feed(rig):
-    job_id = rig.run_job()
-
-    rig.client_report("site-1", job_id, ClientEndReason.UNSAFE_JOB, "execution_exception: bad component", final=False)
-
-    assert _dead_job_reports(rig, job_id) == [("site-1", RosterReason.UNSAFE_JOB)]
-    assert rig.view(job_id).end_cause is None
-    assert rig.sent(ABORT) == [] and rig.sent(SJ_ABORT) == []
 
 
 def test_client_report_is_idempotent_per_site(rig):
@@ -750,9 +739,9 @@ def test_client_report_is_idempotent_per_site(rig):
     again = rig.client_report("site-1", job_id, ClientEndReason.RUN_ENDED, "completed: ", report=report)
 
     assert (early, first, again) == (RESOURCE_REPORT_NOT_PROVIDED, RESOURCE_REPORT_ACCEPTED, RESOURCE_REPORT_DUPLICATE)
-    # The site is lost with its first message; the later ones change nothing and are told to nobody.
+    # The site is lost with its first message; the later ones change nothing.
     assert rig.sj_probe(job_id, 0).roster[RosterKey.VERSION] == version
-    assert _dead_job_reports(rig, job_id) == [("site-1", RosterReason.CJ_ENDED)]
+    assert rig.site_states(job_id) == {"site-1": RosterReason.CJ_ENDED}
     assert rig.view(job_id).end_cause is None
 
 
@@ -760,12 +749,12 @@ def test_client_report_is_idempotent_per_site(rig):
 def test_client_report_of_a_site_without_job_process_is_ignored(rig, site):
     rig.transport.refuse(START, "site-2", "no gpu")
     job_id = rig.run_job()
-    told = _dead_job_reports(rig, job_id)
+    version = rig.sj_probe(job_id, 0).roster[RosterKey.VERSION]
 
     rig.client_report(site, job_id, ClientEndReason.CRASHED, "execution_exception")
 
-    assert rig.view(job_id).unhealthy == {"site-2": RosterReason.START_FAILED}
-    assert _dead_job_reports(rig, job_id) == told
+    assert rig.site_states(job_id) == {"site-2": RosterReason.START_FAILED}
+    assert rig.sj_probe(job_id, version).roster is None
 
 
 def test_client_report_for_a_job_without_record_answers_the_resource_report_only(rig):
@@ -789,31 +778,7 @@ def test_resource_report_that_cannot_be_taken_does_not_lose_the_client_report(ri
 
     assert status == RESOURCE_REPORT_SERVER_ERROR
     assert f"Failed to accept resource report for job/client {job_id}/site-1: RuntimeError" in caplog.text
-    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.CJ_ENDED}
-
-
-def test_interim_liveness_feed_repeats_on_heartbeat(rig):
-    job_id = rig.run_job()
-    assert rig.heartbeat("site-1", [job_id]) == [] and _dead_job_reports(rig, job_id) == []
-
-    # A site whose heartbeat does not list the job any more is suspected, and reported with each heartbeat.
-    rig.heartbeat("site-2", [])
-    rig.heartbeat("site-2", [])
-    suspected = ("site-2", RosterReason.JOB_NOT_LISTED)
-    assert _dead_job_reports(rig, job_id) == [suspected, suspected]
-
-    # The suspicion ends when the site lists the job again; nothing is told then, as nothing was before.
-    rig.heartbeat("site-2", [job_id])
-    rig.heartbeat("site-2", [job_id])
-    assert rig.view(job_id).unhealthy == {}
-    assert _dead_job_reports(rig, job_id) == [suspected, suspected]
-
-    # A site that is lost is reported with each of its heartbeats as well.
-    rig.client_report("site-1", job_id, ClientEndReason.CRASHED, "execution_exception", final=False)
-    rig.heartbeat("site-1", [job_id])
-    lost = ("site-1", RosterReason.CJ_ENDED)
-    assert _dead_job_reports(rig, job_id) == [suspected, suspected, lost, lost]
-    assert rig.sent(DEAD_JOB)[0]["timeout"] == 0.0
+    assert rig.site_states(job_id) == {"site-1": RosterReason.CJ_ENDED}
 
 
 def _session_lost(rig, job_id):
@@ -846,17 +811,25 @@ def _reports_the_end(rig, job_id):
         (_reports_the_end, Liveness.LOST, RosterReason.CJ_ENDED),
     ],
 )
-def test_change_of_a_site_is_logged_once_and_told_to_the_server_job(rig, caplog, change, state, reason):
+def test_change_of_a_site_is_logged_once_and_shown_to_the_server_job_with_its_next_probe(
+    rig, caplog, change, state, reason
+):
     job_id = rig.run_job()
+    held_by_the_server_job = rig.sj_probe(job_id, -1).roster[RosterKey.VERSION]
 
     with caplog.at_level(logging.INFO):
         change(rig, job_id)
+        changed = rig.sj_probe(job_id, held_by_the_server_job).roster
         change(rig, job_id)
 
     changes = [record.getMessage() for record in caplog.records if f"job {job_id}: site " in record.getMessage()]
     assert changes == [f"job {job_id}: site site-2 is {state} ({reason})"]
-    assert rig.view(job_id).unhealthy == {"site-2": reason}
-    assert _dead_job_reports(rig, job_id)[0] == ("site-2", reason)
+    assert changed[RosterKey.VERSION] > held_by_the_server_job
+    assert (changed[RosterKey.SITES]["site-2"][RosterKey.STATE], rig.site_states(job_id)) == (state, {"site-2": reason})
+    # A server job that holds the changed roster gets none again, however often the change is stated: nothing is
+    # sent to it for a change either.
+    assert rig.sj_probe(job_id, changed[RosterKey.VERSION]).roster is None
+    assert _sent_to_server_jobs(rig) == []
     assert rig.view(job_id).end_cause is None
 
 
@@ -878,19 +851,21 @@ def test_heartbeat_of_a_site_touches_only_the_jobs_it_takes_part_in(make_rig):
     assert rig.heartbeat("site-3", []) == []
     assert rig.heartbeat("site-9", [job_id]) == [job_id]
 
-    assert rig.view(job_id).unhealthy == {}
-    assert rig.sent(DEAD_JOB) == []
+    assert rig.site_states(job_id) == {}
 
 
-def test_site_events_of_an_ended_job_are_not_fed(rig):
+def test_site_events_of_an_ended_job_change_no_site(rig, caplog):
     job_id = rig.run_job()
     rig.sj_report(job_id)
 
-    rig.heartbeat("site-2", [])
-    rig.client_report("site-1", job_id, ClientEndReason.CRASHED, "execution_exception")
+    with caplog.at_level(logging.INFO):
+        rig.heartbeat("site-2", [])
+        rig.client_report("site-1", job_id, ClientEndReason.CRASHED, "execution_exception")
 
-    assert rig.view(job_id).unhealthy == {}
-    assert rig.sent(DEAD_JOB) == []
+    # The server job of a job that has its end cause gets no roster any more; no change of a site is logged.
+    assert not [record for record in caplog.records if f"job {job_id}: site " in record.getMessage()]
+    assert rig.sj_probe(job_id, -1).roster is None
+    assert _sent_to_server_jobs(rig) == []
 
 
 # Start, workers and configuration

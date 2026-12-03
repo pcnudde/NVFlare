@@ -27,7 +27,7 @@ import nvflare
 from nvflare.apis.client import Client, ClientDictKey, ClientPropKey
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import (
-    AdminCommandNames,
+    ConfigVarName,
     ConnPropKey,
     FLContextKey,
     MachineStatus,
@@ -35,6 +35,7 @@ from nvflare.apis.fl_constant import (
     SecureTrainConst,
     ServerCommandKey,
     ServerCommandNames,
+    SystemConfigs,
 )
 from nvflare.apis.fl_context import FLContext, FLContextManager
 from nvflare.apis.job_def import JobMetaKey, RunStatus
@@ -45,6 +46,7 @@ from nvflare.fuel.common.excepts import ConfigError
 from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.defs import CellChannelTopic, MessageHeaderKey, MessagePropKey
 from nvflare.fuel.f3.cellnet.defs import ReturnCode as F3ReturnCode
+from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.f3.cellnet.identity import ADMIN_LISTENER_KEY
 from nvflare.fuel.f3.drivers.driver_params import DriverParams
 from nvflare.fuel.f3.endpoint import Endpoint, EndpointState
@@ -63,21 +65,29 @@ from nvflare.private.defs import (
 )
 from nvflare.private.fed.authenticator import MISSING_CLIENT_FQCN
 from nvflare.private.fed.resource_stats.coordinator import RESOURCE_REPORT_NOT_PROVIDED
-from nvflare.private.fed.server import fed_server
+from nvflare.private.fed.server import fed_server, server_engine
 from nvflare.private.fed.server.auth_registry import NonRegularAuthRegistry
 from nvflare.private.fed.server.client_manager import ClientManager
 from nvflare.private.fed.server.fed_server import DEFAULT_SERVICE_SESSION_ID, BaseServer, FederatedServer
 from nvflare.private.fed.server.job_record import LifecycleConfig, StopSource
-from nvflare.private.fed.server.job_roster import JobRoster, Liveness, RosterKey, RosterReason, SiteStatus
+from nvflare.private.fed.server.job_roster import (
+    SUSPECT_MIN_GRACE,
+    JobRoster,
+    Liveness,
+    RosterKey,
+    RosterReason,
+    SiteStatus,
+)
+from nvflare.private.fed.server.parent_link import ParentLink
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
-from nvflare.private.fed.server.server_commands import GetTaskCommand
+from nvflare.private.fed.server.server_commands import GetTaskCommand, ServerCommands
 from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.server.server_json_config import ServerJsonConfigurator
 from nvflare.private.fed.server.server_runner import ServerRunner
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
 from nvflare.private.fed.utils.fed_utils import job_process_version_error
 from tests.job_lifecycle_test_utils import RIG_WATCHDOG, RunnerRig
-from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup, join_thread, wait_for
+from tests.timing_utils import WAIT_TIMEOUT, ManualClock, ObservedLock, ThreadGroup, join_thread, wait_for
 
 
 @pytest.fixture(scope="module")
@@ -211,6 +221,7 @@ def _parent_command(
     payload=None,
     version=None,
     token="test-token",
+    roster_version=None,
 ):
     headers = {
         MessageHeaderKey.ORIGIN: origin,
@@ -221,6 +232,8 @@ def _parent_command(
     }
     if version is not None:
         headers[CellMessageHeaderKeys.NVFLARE_VERSION] = version
+    if roster_version is not None:
+        headers[CellMessageHeaderKeys.ROSTER_VERSION] = roster_version
     request = new_cell_message(headers, payload)
     if peer:
         request.set_prop(MessagePropKey.ENDPOINT, Endpoint(peer))
@@ -256,12 +269,75 @@ def rig(make_rig):
     return make_rig()
 
 
+def _probe(rig, job_id, held=-1):
+    """The answer of the server parent to a probe of the job's server job that holds roster version ``held``."""
+    reply = rig.server._listen_command(_server_job_command(job_id, ServerCommandNames.HEARTBEAT, roster_version=held))
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    return reply.payload
+
+
+def _site_entry(state=Liveness.OK, reason="", detail=""):
+    return {RosterKey.STATE: state, RosterKey.REASON: reason, RosterKey.DETAIL: detail}
+
+
+class _JobCellToParent:
+    """The job cell of a server job process, whose requests to the parent reach the server parent of a rig at once."""
+
+    def __init__(self, rig, job_id):
+        self._rig = rig
+        self._fqcn = FQCN.join([FQCN.ROOT_SERVER, job_id])
+
+    def send_request(self, target, channel, topic, request, timeout, optional=False):
+        assert (target, channel) == (FQCN.ROOT_SERVER, CellChannel.SERVER_PARENT_LISTENER)
+        request.set_header(MessageHeaderKey.ORIGIN, self._fqcn)
+        request.set_header(MessageHeaderKey.TOPIC, topic)
+        request.set_prop(MessagePropKey.ENDPOINT, Endpoint(self._fqcn))
+        return self._rig.server._listen_command(request)
+
+
+@pytest.fixture
+def server_job_of():
+    """Makes the server job process of a job of a rig, up to the answer to its hello; it runs nothing.
+
+    Returns: a function (rig, job id) -> (the server of the job process, its link to the parent)
+    """
+    servers = []
+
+    def make(rig, job_id):
+        server = FederatedServer(
+            project_name=rig.PROJECT, args=SimpleNamespace(set=[], workspace=None, config_folder="", job_id=job_id)
+        )
+        servers.append(server)
+        cell = _JobCellToParent(rig, job_id)
+        link = ParentLink(cell, job_id, server.end_cause, server.stop_run)
+        server.parent_link = link
+        hello = cell.send_request(
+            FQCN.ROOT_SERVER,
+            CellChannel.SERVER_PARENT_LISTENER,
+            ServerCommandNames.GET_CLIENTS,
+            new_cell_message(
+                {CellMessageHeaderKeys.JOB_ID: job_id, CellMessageHeaderKeys.NVFLARE_VERSION: nvflare.__version__}, {}
+            ),
+            timeout=1.0,
+        )
+        assert hello.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+        server.engine.set_job_participants(hello.payload)
+        return server, link
+
+    yield make
+    for server in servers:
+        if server.engine.job_roster is not None:
+            server.engine.job_roster.close()
+        server.engine.close()
+
+
 @RIG_WATCHDOG
 def test_get_clients_reply_is_keyed_by_name_and_includes_lost_sites(make_rig):
     rig = make_rig(sites=("site-1", "site-2", "site-3"))
     job_id = rig.run_job()
     assert rig.sj_hello(job_id).reject is None
     rig.client_report("site-2", job_id, ClientEndReason.CRASHED, "execution_exception: crashed")
+    tokens_at_deploy = {site: rig.token(site) for site in rig.sites}
     rig.logout("site-3")
 
     reply = rig.server._listen_command(_server_job_command(job_id))
@@ -286,8 +362,69 @@ def test_get_clients_reply_is_keyed_by_name_and_includes_lost_sites(make_rig):
         "site-3": (Liveness.OK, ""),
     }
     assert (roster[RosterKey.MIN_SITES], roster[RosterKey.REQUIRED_SITES]) == (1, [])
-    # The server job gets the session that each participant holds now; one without a session has no entry.
-    assert payload[ServerCommandKey.CLIENT_TOKENS] == {"site-1": rig.token("site-1"), "site-2": rig.token("site-2")}
+    # The server job gets the session that each participant holds now; for one without a session, the session
+    # that it held when the job was deployed to it.
+    assert payload[ServerCommandKey.CLIENT_TOKENS] == tokens_at_deploy
+
+
+@RIG_WATCHDOG
+def test_participant_without_session_at_the_hello_is_served_with_the_token_it_held_at_deploy(
+    make_rig, server_job_of, monkeypatch
+):
+    """A site whose session is gone when the server job starts, and comes back with its token, is not locked out."""
+    rig = make_rig(sites=("site-1", "site-2", "site-3"))
+    job_id = rig.submit()
+    held_at_deploy = rig.token("site-3")
+    rig.during("launch_sj", lambda: rig.logout("site-3"))
+    rig.admit()
+    assert rig.engine.get_client_from_name("site-3") is None
+
+    server, _ = server_job_of(rig, job_id)
+
+    site_3 = server.engine.get_participating_clients()["site-3"]
+    assert site_3.get_token() == held_at_deploy
+    # The job process of the site shows that token: the server job serves its task request.
+    served = MagicMock()
+    served.process.return_value = Shareable()
+    monkeypatch.setattr(ServerCommands, "get_command", lambda name: served)
+    monkeypatch.setattr(server, "authentication_check", lambda request: None)
+    task_request = new_cell_message(
+        {
+            MessageHeaderKey.TOPIC: ServerCommandNames.GET_TASK,
+            MessageHeaderKey.ORIGIN: f"site-3.{job_id}",
+            CellMessageHeaderKeys.TOKEN: held_at_deploy,
+        },
+        Shareable(),
+    )
+
+    reply = ServerCommandAgent(server.engine, MagicMock()).execute_command(task_request)
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    assert served.process.call_args.kwargs["data"].get_header(ServerCommandKey.FL_CLIENT) is site_3
+
+
+@RIG_WATCHDOG
+def test_participant_that_registered_again_before_the_hello_gets_the_token_of_its_new_session(rig):
+    job_id = rig.submit()
+    held_at_deploy = rig.token("site-2")
+    rig.during("launch_sj", lambda: rig.register("site-2"))
+    rig.admit()
+
+    reply = rig.server._listen_command(_server_job_command(job_id, version=nvflare.__version__))
+
+    tokens = reply.payload[ServerCommandKey.CLIENT_TOKENS]
+    assert tokens == {"site-1": rig.token("site-1"), "site-2": rig.token("site-2")}
+    assert tokens["site-2"] != held_at_deploy
+
+
+@RIG_WATCHDOG
+def test_deploy_time_token_of_a_participant_is_neither_stored_nor_printed(rig):
+    job_id = rig.run_job()
+
+    assert rig.runner.deploy_tokens(job_id) == {site: rig.token(site) for site in rig.sites}
+    assert rig.runner.deploy_tokens("job-without-record") == {}
+    for kept in (str(rig.meta(job_id)), repr(rig.view(job_id))):
+        assert not [site for site in rig.sites if rig.token(site) in kept]
 
 
 @RIG_WATCHDOG
@@ -397,6 +534,50 @@ def test_server_job_probe_is_answered_with_the_stop_of_its_job(rig):
     assert [reply.get_header(MessageHeaderKey.RETURN_CODE) for reply in (running, stopped)] == [F3ReturnCode.OK] * 2
     assert running.payload == {}
     assert stopped.payload == {
+        JobProcessReplyKey.STOP: EndReason.STOP_REQUESTED,
+        JobProcessReplyKey.DETAIL: "aborted by admin",
+    }
+
+
+@RIG_WATCHDOG
+def test_probe_reply_carries_roster_only_when_stale(rig):
+    job_id = rig.submit()
+    during_start = {}
+
+    def lose_site_1():
+        rig.client_report("site-1", job_id, ClientEndReason.CRASHED, "execution_exception: crashed")
+        during_start["stale"] = _probe(rig, job_id, held=-1)
+        during_start["current"] = _probe(rig, job_id, held=0)
+
+    rig.during("start_clients", lose_site_1)
+    rig.admit()
+
+    # Until the start is committed the server job is shown version 0 with every site ok.
+    assert during_start["stale"] == {
+        ServerCommandKey.ROSTER: {
+            RosterKey.VERSION: 0,
+            RosterKey.MIN_SITES: 1,
+            RosterKey.REQUIRED_SITES: [],
+            RosterKey.SITES: {"site-1": _site_entry(), "site-2": _site_entry()},
+        }
+    }
+    assert during_start["current"] == {}
+
+    # The server job holds version 0 from its hello: its first probe after the start brings the loss.
+    roster = _probe(rig, job_id, held=0)[ServerCommandKey.ROSTER]
+    assert roster[RosterKey.VERSION] > 0
+    assert roster[RosterKey.SITES] == {
+        "site-1": _site_entry(Liveness.LOST, RosterReason.CJ_ENDED, "execution_exception: crashed"),
+        "site-2": _site_entry(),
+    }
+    assert _probe(rig, job_id, held=roster[RosterKey.VERSION]) == {}
+    # A probe that states no version, or none that can be one, gets no roster.
+    for no_version in (None, "0", 0.0, True):
+        assert _probe(rig, job_id, held=no_version) == {}
+
+    # A job that has its end cause loses no site any more: its server job gets the stop, and no roster.
+    rig.stop(job_id, reason="aborted by admin")
+    assert _probe(rig, job_id, held=0) == {
         JobProcessReplyKey.STOP: EndReason.STOP_REQUESTED,
         JobProcessReplyKey.DETAIL: "aborted by admin",
     }
@@ -705,19 +886,25 @@ def test_start_run_returns_when_the_run_is_over_before_its_thread_start_returns(
 _JOB_SITES = ("site-1", "site-2", "site-3")
 
 
-def _hello_answer(job_id, min_sites=None, required_sites=()):
+def _stated_roster(version, lost=(), min_sites=None, required_sites=()):
+    """The roster of the three sites as a parent process states it: ok, but for the sites it holds as lost."""
+    return {
+        RosterKey.VERSION: version,
+        RosterKey.MIN_SITES: min_sites,
+        RosterKey.REQUIRED_SITES: list(required_sites),
+        RosterKey.SITES: {
+            site: _site_entry(Liveness.LOST, RosterReason.CJ_ENDED) if site in lost else _site_entry()
+            for site in _JOB_SITES
+        },
+    }
+
+
+def _hello_answer(job_id, **site_policy):
     """The answer of a parent process to the hello of its server job: three sites that it holds as ok."""
     return {
         ServerCommandKey.JOB_ID: job_id,
         ServerCommandKey.CLIENTS: [{ClientDictKey.NAME: site} for site in _JOB_SITES],
-        ServerCommandKey.ROSTER: {
-            RosterKey.VERSION: 0,
-            RosterKey.MIN_SITES: min_sites,
-            RosterKey.REQUIRED_SITES: list(required_sites),
-            RosterKey.SITES: {
-                site: {RosterKey.STATE: Liveness.OK, RosterKey.REASON: "", RosterKey.DETAIL: ""} for site in _JOB_SITES
-            },
-        },
+        ServerCommandKey.ROSTER: _stated_roster(0, **site_policy),
         ServerCommandKey.CLIENT_TOKENS: {site: f"token-of-{site}" for site in _JOB_SITES},
     }
 
@@ -726,7 +913,8 @@ def _server_job(monkeypatch, job_id, run, hello=None):
     """A server job process on its real engine, with three sites, whose runner only does what ``run`` does.
 
     The sites are the participants of ``hello``, the answer of the parent process to the hello of the job
-    process. Without one they are registered with the server of the job process itself, as in the simulator.
+    process, and that parent goes on owning the job. Without an answer the sites are registered with the
+    server of the job process itself, as in the simulator.
 
     Returns: (server, runner, run manager, the three clients)
     """
@@ -738,6 +926,7 @@ def _server_job(monkeypatch, job_id, run, hello=None):
         clients = [Client(site, f"token-of-{site}") for site in _JOB_SITES]
         server.client_manager.set_clients({client.token: client for client in clients})
     else:
+        server.parent_link = SimpleNamespace(owner_gone=Event(), probe=lambda: None, contact=lambda period: period)
         server.engine.set_job_participants(hello)
     run_manager = MagicMock()
     run_manager.new_context.side_effect = FLContextManager(
@@ -815,22 +1004,21 @@ def _site_policy_violated(violation):
 def test_start_run_judges_a_lost_site_by_the_site_policy_of_the_hello_roster(
     monkeypatch, site_policy, lost, expected_cause
 ):
-    """With a parent process, sites that the parent reports lost end the run only when the site policy rules it out.
+    """With a parent process, sites that the parent states as lost end the run only when the site policy rules it out.
 
-    The policy is the one of the roster in the parent's answer to the hello. Each violation comes with the
-    second loss: the policy tolerates the first one. The run ends as completed after its reports, so a loss that
-    does not stop it shows as that cause.
+    The policy is the one of the roster that the parent states, with its answer to the hello and with each
+    answer to a probe. Each violation comes with the second loss: the policy tolerates the first one. The run
+    ends as completed after the losses, so a loss that does not stop it shows as that cause.
     """
 
     def run(server):
-        for site in lost:
-            server.engine.job_roster.report_suspect(site, RosterReason.CJ_ENDED)
+        for count in range(1, len(lost) + 1):
+            # what the link to the parent does with the roster of an answer to a probe
+            server.parent_link.on_roster(_stated_roster(count, lost[:count], **site_policy))
         server.end_cause.set(*_WORKFLOWS_DONE)
 
     server, runner, run_manager, _ = _server_job(monkeypatch, "job-1", run, _hello_answer("job-1", **site_policy))
-    assert server.engine.job_roster.version == 0
-    # a parent that goes on owning the job
-    server.parent_link = SimpleNamespace(owner_gone=Event(), probe=lambda: None, contact=lambda period: period)
+    assert server.parent_link.roster_version() == server.engine.job_roster.version == 0
 
     _start_run(server, "job-1")
 
@@ -1704,13 +1892,6 @@ def _abort_jobs(reply):
     return reply.get_header(CellMessageHeaderKeys.ABORT_JOBS)
 
 
-def _told_to_server_job(rig, job_id):
-    """What the server job of the job was told about its sites: (site, reason) in order."""
-    return [
-        (told["site"], told["reason"]) for told in rig.sent(f"sj:{ServerCommandNames.HANDLE_DEAD_JOB}", job_id=job_id)
-    ]
-
-
 @RIG_WATCHDOG
 def test_heart_beat_abort_jobs(rig):
     job_id = rig.run_job()
@@ -1733,7 +1914,7 @@ def test_heartbeat_without_a_list_of_jobs_lists_none(rig, job_ids):
     reply = rig.server.client_heartbeat(request)
 
     assert _abort_jobs(reply) is None
-    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.JOB_NOT_LISTED}
+    assert rig.site_states(job_id) == {"site-1": RosterReason.JOB_NOT_LISTED}
 
 
 @RIG_WATCHDOG
@@ -1742,29 +1923,30 @@ def test_heartbeat_that_does_not_list_a_job_suspects_the_site_until_it_lists_the
 
     # The site answered the start request: its client parent knows the job from then on.
     assert _abort_jobs(_heartbeat(rig, "site-1", [])) is None
-    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.JOB_NOT_LISTED}
-    assert _told_to_server_job(rig, job_id) == [("site-1", RosterReason.JOB_NOT_LISTED)]
+    suspected = _probe(rig, job_id, held=0)[ServerCommandKey.ROSTER]
+    assert suspected[RosterKey.SITES]["site-1"] == _site_entry(Liveness.SUSPECT, RosterReason.JOB_NOT_LISTED)
 
-    # The server job is told again with every heartbeat, for as long as the suspicion stands.
+    # A suspicion that stands is no news: the server job that knows of it gets nothing with the next heartbeats.
     _heartbeat(rig, "site-1", [])
-    assert _told_to_server_job(rig, job_id) == [("site-1", RosterReason.JOB_NOT_LISTED)] * 2
+    assert _probe(rig, job_id, held=suspected[RosterKey.VERSION]) == {}
     _heartbeat(rig, "site-1", [job_id])
-    assert rig.view(job_id).unhealthy == {}
-    assert len(_told_to_server_job(rig, job_id)) == 2
+    cleared = _probe(rig, job_id, held=suspected[RosterKey.VERSION])[ServerCommandKey.ROSTER]
+    assert cleared[RosterKey.VERSION] > suspected[RosterKey.VERSION]
+    assert cleared[RosterKey.SITES]["site-1"] == _site_entry()
 
 
 @RIG_WATCHDOG
 def test_heartbeat_of_a_site_that_did_not_answer_the_start_request_makes_it_a_participant_that_runs_the_job(rig):
     rig.transport.silence(f"cp:{TrainingTopic.START_JOB}", "site-1")
     job_id = rig.run_job()
-    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.START_NO_REPLY}
+    assert rig.site_states(job_id) == {"site-1": RosterReason.START_NO_REPLY}
 
     # Not listing the job is no news about a site that never said it has the job.
     assert _abort_jobs(_heartbeat(rig, "site-1", [])) is None
-    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.START_NO_REPLY}
+    assert rig.site_states(job_id) == {"site-1": RosterReason.START_NO_REPLY}
 
     assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) is None
-    assert rig.view(job_id).unhealthy == {}
+    assert rig.site_states(job_id) == {}
 
 
 @RIG_WATCHDOG
@@ -1789,33 +1971,41 @@ def test_reregistered_site_is_suspected_by_name(rig):
     for site in rig.sites:
         _heartbeat(rig, site, [job_id])
     old_token = rig.token("site-1")
+    held_by_the_server_job = _probe(rig, job_id)[ServerCommandKey.ROSTER][RosterKey.VERSION]
 
     rig.register("site-1")
     assert rig.token("site-1") != old_token
     reply = _heartbeat(rig, "site-1", [])
 
-    # The new session of the site runs no client job: the job has lost what the old session ran.
+    # The new session of the site runs no client job: the job has lost what the old session ran, and the
+    # server job learns that with its next probe.
     assert _abort_jobs(reply) is None
-    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.JOB_NOT_LISTED}
-    assert _told_to_server_job(rig, job_id) == [("site-1", RosterReason.JOB_NOT_LISTED)]
+    roster = _probe(rig, job_id, held=held_by_the_server_job)[ServerCommandKey.ROSTER]
+    assert roster[RosterKey.VERSION] > held_by_the_server_job
+    assert roster[RosterKey.SITES] == {
+        "site-1": _site_entry(Liveness.SUSPECT, RosterReason.JOB_NOT_LISTED),
+        "site-2": _site_entry(),
+    }
     rig.stop(job_id)
     assert sorted(rig.told(f"cp:{TrainingTopic.ABORT}", job_id)) == ["site-1", "site-2"]
 
 
 @RIG_WATCHDOG
-def test_site_without_session_is_suspected_in_the_jobs_it_takes_part_in(make_rig):
+def test_site_without_session_is_suspected_in_the_jobs_it_takes_part_in(make_rig, caplog):
     rig = make_rig(sites=("site-1", "site-2", "site-3"))
     with_site_2 = rig.run_job()
     without_site_2 = rig.run_job(**{JobMetaKey.DEPLOY_MAP.value: {"app": ["server", "site-1", "site-3"]}})
     ended = rig.run_job()
     rig.sj_report(ended, EndOutcome.COMPLETED)
 
-    assert rig.server.logout_client(rig.token("site-2")).name == "site-2"
+    with caplog.at_level(logging.INFO):
+        assert rig.server.logout_client(rig.token("site-2")).name == "site-2"
 
-    assert rig.view(with_site_2).unhealthy == {"site-2": RosterReason.NO_SESSION}
-    assert _told_to_server_job(rig, with_site_2) == [("site-2", RosterReason.NO_SESSION)]
+    assert rig.site_states(with_site_2) == {"site-2": RosterReason.NO_SESSION}
+    assert rig.site_states(without_site_2) == {}
     # A job that has its end cause loses no site any more.
-    assert rig.view(without_site_2).unhealthy == {} and rig.view(ended).unhealthy == {}
+    changed = [record.getMessage() for record in caplog.records if ": site site-2 is " in record.getMessage()]
+    assert changed == [f"job {with_site_2}: site site-2 is {Liveness.SUSPECT} ({RosterReason.NO_SESSION})"]
     assert rig.view(ended).end_cause.status == RunStatus.FINISHED_COMPLETED
 
 
@@ -1858,13 +2048,111 @@ def test_job_outcome_of_a_client_marks_the_site_lost_and_leaves_the_job_to_the_s
 
     assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
     assert reply.payload == {JobOutcomeMsgKey.RESOURCE_REPORT_STATUS: RESOURCE_REPORT_NOT_PROVIDED}
-    # The server parent ends no job for a client: the server job decides with the site policy of the job.
+    # The server parent ends no job for a client: the server job decides with the site policy of the job, once
+    # its next probe brought it the loss with what the site said.
     assert rig.view(job_id).end_cause is None and rig.status(job_id) == RunStatus.RUNNING
-    assert rig.view(job_id).unhealthy == {"site-1": lost_as}
-    assert _told_to_server_job(rig, job_id) == [("site-1", lost_as)]
-    assert rig.sent(f"sj:{AdminCommandNames.ABORT}") == [] and rig.sent(f"cp:{TrainingTopic.ABORT}") == []
+    assert _probe(rig, job_id, held=0)[ServerCommandKey.ROSTER][RosterKey.SITES] == {
+        "site-1": _site_entry(Liveness.LOST, lost_as, "execution_exception: what went wrong"),
+        "site-2": _site_entry(),
+    }
+    assert not [told for told in rig.sent() if told["kind"].startswith("sj:")]
+    assert rig.sent(f"cp:{TrainingTopic.ABORT}") == []
     # The site said that its client job is gone: it is told to stop whatever it still lists.
     assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) == [job_id]
+
+
+def _unsafe_outcome(rig, site, job_id, detail):
+    """The site reports that its client job rejected the job as unsafe; it is the early message, not the final one."""
+    request = _job_outcome_request(
+        rig.token(site),
+        origin=site,
+        **{
+            JobOutcomeMsgKey.JOB_ID: job_id,
+            JobOutcomeMsgKey.OUTCOME: EndOutcome.EXECUTION_EXCEPTION,
+            JobOutcomeMsgKey.REASON: ClientEndReason.UNSAFE_JOB,
+            JobOutcomeMsgKey.DETAIL: detail,
+            JobOutcomeMsgKey.FINAL: False,
+        },
+    )
+    assert rig.server.process_job_outcome(request).get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+
+
+@RIG_WATCHDOG
+@pytest.mark.parametrize("min_sites", [1, 2])
+def test_unsafe_report_after_start_reaches_the_server_job_roster(make_rig, server_job_of, min_sites):
+    """A site that rejects a running job as unsafe ends the job in the server job, whatever the site policy tolerates."""
+    rig = make_rig(sites=("site-1", "site-2", "site-3"), min_sites=min_sites)
+    job_id = rig.run_job()
+    server, link = server_job_of(rig, job_id)
+    link.probe()
+    assert not server.end_cause.is_set()
+
+    _unsafe_outcome(rig, "site-1", job_id, "component X is not authorized")
+
+    # The server parent ends nothing: the next probe of the server job carries the site as lost.
+    assert rig.view(job_id).end_cause is None and rig.status(job_id) == RunStatus.RUNNING
+    stated = _probe(rig, job_id, held=0)[ServerCommandKey.ROSTER][RosterKey.SITES]["site-1"]
+    assert stated == _site_entry(
+        Liveness.LOST, RosterReason.UNSAFE_JOB, "execution_exception: component X is not authorized"
+    )
+
+    link.probe()
+
+    cause = server.end_cause
+    assert (cause.outcome, cause.reason, cause.detail) == (
+        EndOutcome.EXECUTION_EXCEPTION,
+        EndReason.SITE_POLICY_VIOLATED,
+        "site site-1 rejected the job as unsafe: execution_exception: component X is not authorized",
+    )
+    assert server.engine.job_roster.serves("site-1") is False
+    assert server.engine.get_client_disconnect_time("site-1") is not None
+
+
+@RIG_WATCHDOG
+def test_stale_heartbeat_after_start_is_not_a_loss_with_fail_fast(make_rig, server_job_of, monkeypatch):
+    """A heartbeat that a site built before it got the start request does not end a job that tolerates no loss.
+
+    The site answered the start request, so its heartbeat without the job suspects it at once. A fail-fast job
+    configures no grace for a missing site; the server job keeps a suspected site for the shortest grace all
+    the same, and the next heartbeat of the site withdraws the suspicion well within it.
+    """
+    clock = ManualClock()
+    get_float_var = server_engine.ConfigService.get_float_var
+    grace_read = []
+
+    def fail_fast(name, conf, default):
+        if name != ConfigVarName.DEAD_CLIENT_GRACE_PERIOD:
+            return get_float_var(name=name, conf=conf, default=default)
+        grace_read.append(conf)
+        return 0.0
+
+    monkeypatch.setattr(server_engine.ConfigService, "get_float_var", fail_fast)
+    monkeypatch.setattr(
+        server_engine, "JobRoster", lambda *args, **kwargs: JobRoster(*args, clock=clock.monotonic, **kwargs)
+    )
+    rig = make_rig(min_sites=2)
+    job_id = rig.run_job()
+    server, link = server_job_of(rig, job_id)
+    roster = server.engine.job_roster
+    assert grace_read == [SystemConfigs.APPLICATION_CONF]
+
+    assert _abort_jobs(_heartbeat(rig, "site-1", [])) is None
+    link.probe()
+    assert roster.status("site-1") == SiteStatus.SUSPECT
+
+    # one heartbeat period of the site and one probe period of the server job later
+    clock.advance(13.0)
+    roster.poll()
+    assert roster.status("site-1") == SiteStatus.SUSPECT
+    assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) is None
+    link.probe()
+    clock.advance(SUSPECT_MIN_GRACE)
+    roster.poll()
+
+    assert roster.status("site-1") == SiteStatus.ACTIVE
+    assert server.engine.get_client_disconnect_time("site-1") is None
+    assert (roster.violation, server.end_cause.is_set()) == (None, False)
+    assert rig.view(job_id).end_cause is None
 
 
 @pytest.mark.parametrize("final, expected_final", [(None, True), (True, True), (False, False)])

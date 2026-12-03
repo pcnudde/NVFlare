@@ -38,14 +38,16 @@ from nvflare.fuel.hci.proto import MetaKey, MetaStatusValue
 from nvflare.fuel.sec.admin_audit import AdminContext, audit_context, snapshot
 from nvflare.private.admin_defs import Message, MsgHeader
 from nvflare.private.admin_defs import ReturnCode as AdminReturnCode
-from nvflare.private.defs import RequestHeader, TrainingTopic
+from nvflare.private.defs import ClientEndReason, RequestHeader, TrainingTopic
 from nvflare.private.fed.server.admin import check_client_replies
 from nvflare.private.fed.server.fed_server import FederatedServer
+from nvflare.private.fed.server.job_roster import RosterReason
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.utils.job_cert_utils import find_job_cert
 from nvflare.private.scheduler_constants import ShareableHeader
 from tests.job_lifecycle_test_utils import (
     COMPLETED,
+    EXECUTION_EXCEPTION,
     WORKSPACE_STORED,
     FakeSJHandle,
     FakeTransport,
@@ -951,6 +953,40 @@ def test_rig_site_that_logged_out_has_no_session_and_one_that_registered_again_a
     assert rig.engine.get_client_from_name("site-1") is None
 
 
+def test_rig_site_states_are_what_the_next_probe_of_the_server_job_carries(rig):
+    job_id = rig.submit()
+    during_start = []
+
+    def lose_site_1():
+        rig.client_report("site-1", job_id, ClientEndReason.CRASHED, "execution_exception: crashed")
+        during_start.append(rig.site_states(job_id))
+
+    rig.during("start_clients", lose_site_1)
+    rig.admit()
+
+    # A loss during the start is shown to the server job once the start is committed.
+    assert during_start == [{}]
+    assert rig.site_states(job_id) == {"site-1": RosterReason.CJ_ENDED}
+    rig.heartbeat("site-2", [])
+    assert rig.site_states(job_id) == {"site-1": RosterReason.CJ_ENDED, "site-2": RosterReason.JOB_NOT_LISTED}
+    rig.heartbeat("site-2", [job_id])
+    assert rig.site_states(job_id) == {"site-1": RosterReason.CJ_ENDED}
+
+    # Asking is not a probe that the server job made: it holds no version, and nothing is sent or stored for it.
+    sent, stored = rig.sent(), rig.meta(job_id)
+    rig.site_states(job_id)
+    assert (rig.sent(), rig.meta(job_id)) == (sent, stored)
+
+
+def test_rig_site_states_of_a_job_whose_server_job_gets_no_roster_fail(rig):
+    job_id = rig.run_job()
+    rig.sj_report(job_id)
+
+    for without_roster in (job_id, "job-that-is-not-tracked"):
+        with pytest.raises(AssertionError, match="gets no roster"):
+            rig.site_states(without_roster)
+
+
 def test_rig_server_job_threads_run_when_the_test_runs_them(rig):
     job_id = rig.run_job()
     rig.stop(job_id)
@@ -1225,6 +1261,22 @@ def test_scenario_waits_for_the_client_reports_of_a_completed_job(scenario):
     scenario.settle()
     assert scenario.status(job_id) == RunStatus.FINISHED_COMPLETED
     assert scenario.tracked() == set()
+
+
+def test_scenario_server_job_liveness_is_what_its_next_probe_carries(scenario):
+    job_id = run_job(scenario)
+    assert scenario.sj_liveness(job_id) == {"site-1": "ok", "site-2": "ok"}
+
+    scenario.client_outcome("site-1", job_id, EXECUTION_EXCEPTION)
+    scenario.heartbeat("site-2", [])
+
+    assert scenario.sj_liveness(job_id) == {"site-1": "lost", "site-2": "suspect"}
+    assert not [kind for kind in scenario.timeline.kinds(job_id=job_id) if kind.startswith("sj:")]
+
+    scenario.sj_report(job_id, COMPLETED)
+    for without_roster in (job_id, "job-that-is-not-tracked"):
+        with pytest.raises(AssertionError, match="gets no roster"):
+            scenario.sj_liveness(without_roster)
 
 
 def test_scenario_close_ends_the_server_threads_without_a_further_write(tmp_path, monkeypatch):
