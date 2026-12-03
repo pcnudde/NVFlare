@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from contextlib import suppress
-from typing import List, Optional
+from typing import List, Optional, Set, Tuple
 
 from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
@@ -53,9 +53,13 @@ class ClientManager:
         # TODO:: remove min num clients
         self.min_num_clients = min_num_clients
         self.max_num_clients = max_num_clients
-        self.clients = dict()  # token => Client
+        # token => Client of the sessions of the registered clients; in a server job process, which no client
+        # registers with: name => Client of the participants of its job
+        self.clients = dict()
         self.name_to_clients = dict()  # name => Client
         self.disabled_clients = set()
+        # disabled since site_sets() was last called; a client that is enabled again stays in it until then
+        self._disabled_since_site_sets = set()
         self.disabled_clients_file = None
         self.cred_keeper = CredKeeper()
         self.lock = threading.Lock()
@@ -141,6 +145,8 @@ class ClientManager:
                         self.name_to_clients[client.name] = client
                     self.logger.error(f"failed to persist disabled-client state for {client_name}: {ex}")
                     raise
+                if not already_disabled:
+                    self._disabled_since_site_sets.add(client_name)
                 outcome = "unchanged" if already_disabled and not removed_clients else "applied"
         finally:
             # Record the persisted fact after releasing the policy lock and before
@@ -521,6 +527,20 @@ class ClientManager:
         """
         with self.lock:
             return [client for client in self.clients.values() if client.last_connect_time < before]
+
+    def site_sets(self) -> Tuple[Set[str], Set[str]]:
+        """Get the names of the sites that hold a session and the names of the disabled sites.
+
+        A site that was disabled since the previous call is among the disabled names of this call also when
+        it has been enabled again, so the caller sees every disable once.
+
+        Returns:
+            (names with a session, disabled names), taken in one hold of the client table lock
+        """
+        with self.lock:
+            disabled = self.disabled_clients | self._disabled_since_site_sets
+            self._disabled_since_site_sets.clear()
+            return set(self.name_to_clients), disabled
 
     def get_min_clients(self):
         return self.min_num_clients

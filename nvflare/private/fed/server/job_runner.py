@@ -34,7 +34,7 @@ import shutil
 import tempfile
 import threading
 import time
-from typing import Callable, Iterable, Mapping, Optional, Tuple
+from typing import AbstractSet, Callable, Iterable, Mapping, Optional, Tuple
 
 import nvflare
 from nvflare.apis.event_type import EventType
@@ -158,6 +158,11 @@ _OBSOLETE_APPLICATION_CONF_VARS = (
         "strict_start_job_reply_check",
         ConfigService.get_bool_var,
         "min_sites and required sites are always enforced at job start",
+    ),
+    (
+        "sync_client_jobs_require_previous_report",
+        ConfigService.get_bool_var,
+        "a site that acknowledged a job and no longer lists it is always reported to the job as suspected",
     ),
 )
 
@@ -566,6 +571,21 @@ class JobRunner(FLComponent):
         for view in self.registry.views():
             if view.accepts_site_events and site in view.participants:
                 self._dispatch(view.job_id, SiteHeartbeat(site, view.job_id in job_ids))
+
+    def reconcile_site_sessions(self, sessions: AbstractSet[str], disabled: AbstractSet[str]) -> None:
+        """Takes the sites that hold a session and the sites that are disabled.
+
+        A participant of a job that is disabled is lost for the job. A participant without a session is
+        suspected until a heartbeat of the site lists the job again.
+        """
+        for view in self.registry.views():
+            if not view.accepts_site_events:
+                continue
+            for site in view.participants:
+                if site in disabled:
+                    self._dispatch(view.job_id, SiteLost(site, RosterReason.CLIENT_DISABLED))
+                elif site not in sessions:
+                    self._dispatch(view.job_id, SiteSuspected(site, RosterReason.NO_SESSION))
 
     def _accept_resource_report(self, job_id: str, site: str, resource_report) -> str:
         if resource_report is None:

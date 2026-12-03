@@ -201,15 +201,18 @@ class FedJob:
             mandatory_clients: mandatory clients to run the job (optional)
             meta_props: additional meta properties for the job (optional)
             execution_lifetime: client compute lifetime, 'job' (default) or 'task'.
-            fail_fast: if True, sets dead_client_grace_period to 0 so that a client already
-                reported dead is declared disconnected on the next monitor tick (~0.2 s) rather
-                than after the default 60-second grace period. The job then aborts only when the
-                normal deployment policy is violated: alive clients drop below min_clients, all
-                clients die, or a mandatory client is lost. In the common development scenario
-                where min_clients equals the total number of enrolled clients, this means an
-                immediate abort on any client failure; when min_clients < total enrolled, the
-                disconnect is simply detected faster without necessarily aborting the job.
-                When False (the default), the existing dead-client grace period behaviour applies.
+            fail_fast: if True, sets dead_client_grace_period to 0, which acts as its minimum of
+                30 seconds: a client that the server only suspects (it restarted, lost its session
+                or stopped listing the job) is declared disconnected after 30 seconds without a
+                request from its job process rather than after the default 60 seconds. A client
+                whose job process ended (crash, failure, rejected job) or that was disabled is
+                declared disconnected at once, with or without fail_fast. The job then ends only
+                when the normal deployment policy is violated: alive clients drop below
+                min_clients, all clients are lost, or a mandatory client is lost. In the common
+                development scenario where min_clients equals the total number of enrolled
+                clients, this means that the job ends on any client failure; when min_clients <
+                total enrolled, the job goes on without the client.
+                When False (the default), the default dead-client grace period applies.
 
         """
         check_job_name("name", name)
@@ -651,12 +654,14 @@ class FedJob:
     def _apply_fail_fast(self, server_config: ServerAppConfig):
         """Inject fail_fast configuration into the server app config.
 
-        When fail_fast is enabled, sets dead_client_grace_period to 0 so a client
-        already reported dead is declared disconnected on the next monitor tick
-        instead of after the default 60-second grace period. The job still aborts
-        only when the normal deployment policy is violated (alive < min_clients,
-        all dead, or a required client lost) - this only changes how quickly that
-        check trips.
+        When fail_fast is enabled, sets dead_client_grace_period to 0, which acts as
+        its minimum of 30 seconds: a client that the server only suspects is declared
+        disconnected after 30 seconds without a request from its job process instead
+        of after the default 60 seconds. A client whose job process ended or that was
+        disabled is declared disconnected at once in either case. The job still ends
+        only when the normal deployment policy is violated (alive < min_clients, all
+        lost, or a required client lost) - this only changes how quickly that check
+        trips for a suspected client.
 
         Args:
             server_config: the ServerAppConfig to update.

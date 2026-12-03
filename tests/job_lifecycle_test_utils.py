@@ -764,6 +764,17 @@ class _SweepStop(threading.Event):
         self.loop.wake()
 
 
+class _OnePass:
+    """In place of the stop event of the client sweep: the sweep ends after one pass."""
+
+    def __init__(self):
+        self._waits = 0
+
+    def wait(self, timeout=None):
+        self._waits += 1
+        return self._waits > 1
+
+
 class _AdmissionWake:
     """In place of the event that job admission waits on between two looks for a job to admit.
 
@@ -1636,7 +1647,8 @@ class RunnerRig:
     Nothing runs unless the test asks for it: ``boot`` does what a server
     parent does at its start with the stored jobs, ``admit`` runs one admission
     pass, ``run_due`` the deadlines that have passed, ``run_close`` the close
-    worker, ``sj_exit`` and ``run_sj_threads`` the threads of a server job.
+    worker, ``sweep`` one pass of the client sweep, ``sj_exit`` and
+    ``run_sj_threads`` the threads of a server job.
     Policy time moves only by ``clock.advance``. ``during`` names what the
     test does while a step of an admission pass is in flight.
     """
@@ -1859,6 +1871,14 @@ class RunnerRig:
         token = self._tokens.pop(site)
         self.server.client_manager.remove_client(token)
         self.server.admin_server.client_dead(token)
+
+    def sweep(self):
+        """Run one pass of the client sweep of the server on the calling thread."""
+        stop_event, self.server._stop_event = self.server._stop_event, _OnePass()
+        try:
+            self.server.client_cleanup()
+        finally:
+            self.server._stop_event = stop_event
 
     # observations
 

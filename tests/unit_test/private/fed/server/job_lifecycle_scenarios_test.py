@@ -464,13 +464,7 @@ def test_reregistered_site_reaches_the_server_job(sp):
     assert sp.stop_targets(job) == set(sp.sites)
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        pytest.param("disable", marks=pytest.mark.xfail(strict=True, reason="H2")),
-        pytest.param("remove", marks=pytest.mark.xfail(strict=True, reason="H2")),
-    ],
-)
+@pytest.mark.parametrize("command", ["disable", "remove"])
 def test_disabled_or_removed_site_reaches_the_server_job(sp, command):
     job = run_job(sp)
     for site in sp.sites:

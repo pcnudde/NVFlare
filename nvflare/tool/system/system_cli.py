@@ -105,7 +105,10 @@ def def_system_cli_parser(system_parser):
     _system_sub_cmd_parsers[CMD_SYSTEM_RESTART] = p
 
     # disable-client
-    p = sub.add_parser(CMD_SYSTEM_DISABLE_CLIENT, help="disable a client from reconnecting")
+    p = sub.add_parser(
+        CMD_SYSTEM_DISABLE_CLIENT,
+        help="disable a client from reconnecting, remove it from running jobs and stop its client jobs",
+    )
     p.add_argument("client_name", help="name of the client to disable")
     p.add_argument("--force", action="store_true")
     add_startup_kit_selection_args(p)
@@ -649,7 +652,10 @@ def cmd_system_disable_client(args):
     )
 
     client_name = args.client_name
-    _confirm_or_force(f"Really disable client '{client_name}'?", args)
+    _confirm_or_force(
+        f"Really disable client '{client_name}'? It is removed from running jobs and its client jobs are stopped.",
+        args,
+    )
 
     try:
         with _system_session(args) as sess:

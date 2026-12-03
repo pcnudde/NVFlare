@@ -18,7 +18,7 @@ import os
 import socket
 import threading
 import time
-from typing import Dict, Mapping, Optional
+from typing import Dict, Mapping, Optional, Set
 
 import nvflare
 from nvflare.apis.client import Client, ClientDictKey
@@ -76,8 +76,7 @@ from nvflare.security.logging import secure_format_exception, secure_log_traceba
 from nvflare.widgets.fed_event import ServerFedEventRunner
 
 from .client_manager import ClientManager
-from .job_record import SiteSuspected, StopSource
-from .job_roster import RosterReason
+from .job_record import StopSource
 from .job_runner import sj_reply_content
 from .run_manager import RunManager
 from .server_engine import ServerEngine
@@ -98,6 +97,14 @@ def _reported_text(value, max_length: int) -> str:
     if not isinstance(value, str):
         return ""
     return "".join(char if char.isprintable() else " " for char in value[:max_length])
+
+
+def _listed_job_ids(heartbeat: Message) -> Set[str]:
+    """Returns the ids of the jobs that the sender of a heartbeat says it runs; none when it sent no list of ids."""
+    job_ids = heartbeat.get_header(CellMessageHeaderKeys.JOB_IDS)
+    if not isinstance(job_ids, (list, tuple, set)):
+        return set()
+    return {job_id for job_id in job_ids if isinstance(job_id, str)}
 
 
 def _parse_ip_address(host: str):
@@ -285,11 +292,12 @@ class BaseServer:
     def client_cleanup(self):
         """Sweeps the client table once per sweep interval until the server stops."""
         while not self._stop_event.wait(_SWEEP_INTERVAL):
-            try:
-                self.remove_dead_clients()
-            except Exception as e:
-                self.logger.error(f"client sweep step failed: {secure_format_exception(e)}")
-                secure_log_traceback(self.logger)
+            for step in (self.remove_dead_clients, self.reconcile_job_sites):
+                try:
+                    step()
+                except Exception as e:
+                    self.logger.error(f"client sweep step failed: {secure_format_exception(e)}")
+                    secure_log_traceback(self.logger)
 
     def set_admin_server(self, admin_server):
         self.admin_server = admin_server
@@ -314,20 +322,14 @@ class BaseServer:
             The client that held the session; None when the token has no session.
         """
         client = self.client_manager.remove_client(token)
-        if client:
-            if self.admin_server:
-                self.admin_server.client_dead(token)
-            self.notify_dead_client(client)
+        if client and self.admin_server:
+            self.admin_server.client_dead(token)
         return client
 
-    def notify_dead_client(self, client):
-        """Called to do further processing of the dead client
+    def reconcile_job_sites(self):
+        """Compares the sites of the jobs that this server runs with the sessions that the sites hold.
 
-        Args:
-            client: the dead client
-
-        Returns:
-
+        A server that runs no job of its own has nothing to compare.
         """
         pass
 
@@ -1015,8 +1017,9 @@ class FederatedServer(BaseServer):
             token = request.get_header(CellMessageHeaderKeys.TOKEN)
             client_name = request.get_header(CellMessageHeaderKeys.CLIENT_NAME)
             client_fqcn = request.get_header(MessageHeaderKey.ORIGIN)
+            job_ids = _listed_job_ids(request)
             if self.client_manager.is_client_disabled(client_name):
-                return make_cellnet_reply(rc=F3ReturnCode.UNAUTHENTICATED, error=f"Client '{client_name}' is disabled")
+                return self._disabled_reply(job_ids, f"Client '{client_name}' is disabled")
             reactivated = self.client_manager.heartbeat(
                 token,
                 client_name,
@@ -1029,9 +1032,7 @@ class FederatedServer(BaseServer):
                 self._wake_job_admission()
             unauthenticated = fl_ctx.get_prop(FLContextKey.UNAUTHENTICATED, None)
             if isinstance(unauthenticated, str) and unauthenticated:
-                return make_cellnet_reply(rc=F3ReturnCode.UNAUTHENTICATED, error=str(unauthenticated))
-            job_ids = request.get_header(CellMessageHeaderKeys.JOB_IDS)
-            job_ids = set(job_ids) if isinstance(job_ids, (list, tuple, set)) else set()
+                return self._disabled_reply(job_ids, unauthenticated)
             job_runner = self.engine.job_runner
             if not fl_ctx.get_prop(FLContextKey.COMMUNICATION_ERROR):
                 if self.admin_server:
@@ -1054,14 +1055,18 @@ class FederatedServer(BaseServer):
             self.engine.fire_event(EventType.CLIENT_HEARTBEAT_PROCESSED, fl_ctx=fl_ctx)
             return reply
 
-    def notify_dead_client(self, client):
-        """Tells the jobs that the client takes part in that the client has no session any more."""
-        job_runner = self.engine.job_runner
-        if job_runner is None:
-            return
-        for view in job_runner.registry.views():
-            if view.accepts_site_events and client.name in view.participants:
-                job_runner._dispatch(view.job_id, SiteSuspected(client.name, RosterReason.NO_SESSION))
+    @staticmethod
+    def _disabled_reply(job_ids: Set[str], error: str) -> Message:
+        """Rejects the heartbeat of a disabled site and tells the site to stop every job that it lists."""
+        reply = make_cellnet_reply(rc=F3ReturnCode.UNAUTHENTICATED, error=error)
+        if job_ids:
+            reply.set_header(CellMessageHeaderKeys.ABORT_JOBS, sorted(job_ids))
+        return reply
+
+    def reconcile_job_sites(self):
+        """Tells the job runner which sites hold a session and which sites are disabled."""
+        sessions, disabled = self.client_manager.site_sets()
+        self.engine.job_runner.reconcile_site_sessions(sessions, disabled)
 
     def stop_run(self, outcome: str, reason: str, detail: str = "") -> bool:
         """Records why the run of this job process ends, and stops the run if it has started.

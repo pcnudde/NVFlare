@@ -232,6 +232,74 @@ def test_get_expired_clients_reads_the_client_table_under_its_lock():
     assert expired == [joining]
 
 
+def test_site_sets_are_the_names_with_a_session_and_the_disabled_names():
+    manager = ClientManager(project_name="project", min_num_clients=1, max_num_clients=10)
+    for name in ("site-1", "site-2", "site-3"):
+        _register_in_full(manager, name, "org")
+    manager.remove_client(manager.get_client_from_name("site-2").token)
+    manager.disable_client("site-3")
+    manager.disable_client("site-that-never-registered")
+
+    sessions, disabled = manager.site_sets()
+
+    assert (sessions, disabled) == ({"site-1"}, {"site-3", "site-that-never-registered"})
+    # The caller gets sets of its own: what it does with them does not reach the client table.
+    sessions.clear()
+    disabled.clear()
+    assert manager.site_sets() == ({"site-1"}, {"site-3", "site-that-never-registered"})
+
+    manager.enable_client("site-3")
+    assert manager.site_sets() == ({"site-1"}, {"site-that-never-registered"})
+
+
+def test_site_sets_name_a_site_that_was_disabled_and_enabled_again_since_the_previous_call_once():
+    manager = ClientManager(project_name="project", min_num_clients=1, max_num_clients=10)
+    manager.disable_client("site-1")
+    manager.site_sets()
+
+    manager.disable_client("site-1")
+    manager.enable_client("site-1")
+    assert manager.site_sets() == (set(), set()), "a site that the previous call named was named again"
+
+    manager.disable_client("site-1")
+    manager.enable_client("site-1")
+    manager.disable_client("site-2")
+
+    assert manager.site_sets() == (set(), {"site-1", "site-2"})
+    assert manager.site_sets() == (set(), {"site-2"})
+
+
+def test_site_sets_do_not_name_a_site_whose_disable_was_not_stored():
+    manager = ClientManager(project_name="project", min_num_clients=1, max_num_clients=10)
+    manager._save_disabled_clients = MagicMock(side_effect=OSError("disk full"))
+
+    with pytest.raises(OSError):
+        manager.disable_client("site-1")
+
+    assert manager.site_sets() == (set(), set())
+
+
+def test_site_sets_are_read_in_one_hold_of_the_client_table_lock():
+    manager = ClientManager(project_name="project", min_num_clients=1, max_num_clients=10)
+    manager.lock = ObservedLock()
+    joining = _client_last_heard_at("site-joining", 99.0)
+    read = []
+
+    with ThreadGroup() as threads:
+        with manager.lock:
+            reader = threads.start(lambda: read.append(manager.site_sets()))
+            wait_for(
+                lambda: manager.lock.blocked.is_set() or not reader.is_alive(),
+                message="the reader neither finished nor reached the client table lock",
+            )
+            assert manager.lock.blocked.is_set(), "the client table was read while another thread held its lock"
+            manager.clients[joining.token] = joining
+            manager.name_to_clients[joining.name] = joining
+            manager.disabled_clients.add("site-disabled")
+
+    assert read == [({"site-joining"}, {"site-disabled"})]
+
+
 def test_enable_client_persists_and_allows_client(tmp_path):
     disabled_file = tmp_path / "disabled_clients.json"
     manager = ClientManager(project_name="project", min_num_clients=1, max_num_clients=10)

@@ -765,15 +765,13 @@ def test_sweep_survives_step_failure_and_concurrent_mutation(monkeypatch, caplog
     server.set_admin_server(admin_server)
 
     passes = []
-    remove_dead_clients = server.remove_dead_clients
 
     def fail_the_first_pass():
         passes.append(None)
         if len(passes) == 1:
             raise RuntimeError("job table changed during the sweep")
-        remove_dead_clients()
 
-    server.remove_dead_clients = fail_the_first_pass
+    server.reconcile_job_sites = fail_the_first_pass
 
     with ThreadGroup() as threads:
         sweep = threads.start(server.client_cleanup)
@@ -838,12 +836,10 @@ def test_sweep_logs_out_the_other_dead_clients_when_one_logout_fails(caplog):
 def test_logout_of_a_token_without_a_session_tells_nobody():
     server = _server_with_fake_engine()
     server.set_admin_server(MagicMock())
-    server.notify_dead_client = MagicMock()
 
     assert server.logout_client("unknown-token") is None
 
     server.admin_server.client_dead.assert_not_called()
-    server.notify_dead_client.assert_not_called()
 
 
 @pytest.mark.parametrize("stop", ["fl_shutdown", "close"])
@@ -1676,7 +1672,7 @@ class TestFederatedServer:
                     CellMessageHeaderKeys.SSID: "ssid",
                     CellMessageHeaderKeys.CLIENT_NAME: "client_name",
                     CellMessageHeaderKeys.PROJECT_NAME: "project_name",
-                    CellMessageHeaderKeys.JOB_IDS: [],
+                    CellMessageHeaderKeys.JOB_IDS: ["job-b", "job-a"],
                 },
                 Shareable(),
             )
@@ -1685,7 +1681,17 @@ class TestFederatedServer:
 
             assert result.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.UNAUTHENTICATED
             assert "disabled" in result.get_header(MessageHeaderKey.ERROR)
+            # The client takes the header only as a list.
+            abort_jobs = result.get_header(CellMessageHeaderKeys.ABORT_JOBS)
+            assert abort_jobs == ["job-a", "job-b"] and type(abort_jobs) is list
             assert "token" not in server.client_manager.clients
+            assert server.engine.job_runner.mock_calls == []
+
+            request.set_header(CellMessageHeaderKeys.JOB_IDS, [])
+            result = server.client_heartbeat(request)
+
+            assert result.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.UNAUTHENTICATED
+            assert result.get_header(CellMessageHeaderKeys.ABORT_JOBS) is None
             assert server.engine.job_runner.mock_calls == []
 
     def test_heartbeat_after_restart_restores_org_from_direct_mtls_peer(self):
@@ -1892,6 +1898,10 @@ def _abort_jobs(reply):
     return reply.get_header(CellMessageHeaderKeys.ABORT_JOBS)
 
 
+def _site_changes(caplog, job_id):
+    return [record.getMessage() for record in caplog.records if f"job {job_id}: site " in record.getMessage()]
+
+
 @RIG_WATCHDOG
 def test_heart_beat_abort_jobs(rig):
     job_id = rig.run_job()
@@ -1915,6 +1925,18 @@ def test_heartbeat_without_a_list_of_jobs_lists_none(rig, job_ids):
 
     assert _abort_jobs(reply) is None
     assert rig.site_states(job_id) == {"site-1": RosterReason.JOB_NOT_LISTED}
+
+
+@RIG_WATCHDOG
+def test_heartbeat_entry_that_is_no_job_id_is_ignored(rig):
+    job_id = rig.run_job()
+    request = _heartbeat_request("site-1", rig.token("site-1"))
+    request.set_header(CellMessageHeaderKeys.JOB_IDS, [job_id, 7, None, ["job-b"], "job-a"])
+
+    reply = rig.server.client_heartbeat(request)
+
+    assert _abort_jobs(reply) == ["job-a"]
+    assert rig.site_states(job_id) == {}
 
 
 @RIG_WATCHDOG
@@ -2000,6 +2022,10 @@ def test_site_without_session_is_suspected_in_the_jobs_it_takes_part_in(make_rig
 
     with caplog.at_level(logging.INFO):
         assert rig.server.logout_client(rig.token("site-2")).name == "site-2"
+        # Nobody is told when a session ends: the sweep finds the participants that have none.
+        assert rig.site_states(with_site_2) == {}
+        rig.sweep()
+        rig.sweep()
 
     assert rig.site_states(with_site_2) == {"site-2": RosterReason.NO_SESSION}
     assert rig.site_states(without_site_2) == {}
@@ -2009,11 +2035,107 @@ def test_site_without_session_is_suspected_in_the_jobs_it_takes_part_in(make_rig
     assert rig.view(ended).end_cause.status == RunStatus.FINISHED_COMPLETED
 
 
-def test_dead_client_is_ignored_by_a_server_without_job_runner():
-    server = _server_with_fake_engine()
-    server.engine.job_runner = None
+@RIG_WATCHDOG
+def test_disabled_site_is_lost_and_told_to_stop(rig, caplog):
+    job_id = rig.run_job()
+    for site in rig.sites:
+        _heartbeat(rig, site, [job_id])
+    held_by_the_server_job = _probe(rig, job_id)[ServerCommandKey.ROSTER][RosterKey.VERSION]
 
-    server.notify_dead_client(_client("site-1"))
+    rig.engine.disable_clients(["site-1"])
+    with caplog.at_level(logging.INFO):
+        rig.sweep()
+        rig.sweep()
+
+    assert rig.site_states(job_id) == {"site-1": RosterReason.CLIENT_DISABLED}
+    assert _site_changes(caplog, job_id) == [
+        f"job {job_id}: site site-1 is {Liveness.LOST} ({RosterReason.CLIENT_DISABLED})"
+    ]
+    roster = _probe(rig, job_id, held=held_by_the_server_job)[ServerCommandKey.ROSTER]
+    assert roster[RosterKey.SITES] == {
+        "site-1": _site_entry(Liveness.LOST, RosterReason.CLIENT_DISABLED),
+        "site-2": _site_entry(),
+    }
+
+    # The client parent of a disabled site keeps sending heartbeats: the rejection names every job it lists.
+    reply = rig.server.client_heartbeat(_heartbeat_request("site-1", rig.token("site-1"), job_ids=[job_id, "job-b"]))
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.UNAUTHENTICATED
+    assert reply.get_header(MessageHeaderKey.ERROR) == "Client 'site-1' is disabled"
+    abort_jobs = reply.get_header(CellMessageHeaderKeys.ABORT_JOBS)
+    assert abort_jobs == sorted([job_id, "job-b"]) and type(abort_jobs) is list
+
+    # A site that is enabled again does not come back into the job that it lost.
+    rig.engine.enable_clients(["site-1"])
+    assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) == [job_id]
+    rig.sweep()
+    assert rig.site_states(job_id) == {"site-1": RosterReason.CLIENT_DISABLED}
+
+
+@RIG_WATCHDOG
+@pytest.mark.parametrize("heartbeat_while_disabled", [True, False])
+def test_site_that_is_enabled_again_before_the_next_sweep_is_lost_all_the_same(rig, heartbeat_while_disabled):
+    job_id = rig.run_job()
+    for site in rig.sites:
+        _heartbeat(rig, site, [job_id])
+    token = rig.token("site-1")
+
+    rig.engine.disable_clients(["site-1"])
+    if heartbeat_while_disabled:
+        reply = rig.server.client_heartbeat(_heartbeat_request("site-1", token, job_ids=[job_id]))
+        assert reply.get_header(CellMessageHeaderKeys.ABORT_JOBS) == [job_id]
+    rig.engine.enable_clients(["site-1"])
+    rig.sweep()
+
+    assert rig.site_states(job_id) == {"site-1": RosterReason.CLIENT_DISABLED}
+    # The heartbeat of the site gives it its session back, and the job that it lost is not among the jobs it may run.
+    reply = rig.server.client_heartbeat(_heartbeat_request("site-1", token, job_ids=[job_id]))
+    assert _abort_jobs(reply) == [job_id]
+    rig.sweep()
+    assert rig.site_states(job_id) == {"site-1": RosterReason.CLIENT_DISABLED}
+
+
+@RIG_WATCHDOG
+def test_removed_site_recovers_on_next_heartbeat(rig, caplog):
+    job_id = rig.run_job()
+    for site in rig.sites:
+        _heartbeat(rig, site, [job_id])
+
+    rig.engine.remove_clients([rig.token("site-1")])
+    with caplog.at_level(logging.INFO):
+        rig.sweep()
+
+        assert rig.site_states(job_id) == {"site-1": RosterReason.NO_SESSION}
+
+        # The client parent of the site still runs: its next heartbeat brings the session back under its token.
+        assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) is None
+        rig.sweep()
+
+    assert rig.site_states(job_id) == {}
+    assert _site_changes(caplog, job_id) == [
+        f"job {job_id}: site site-1 is {Liveness.SUSPECT} ({RosterReason.NO_SESSION})",
+        f"job {job_id}: site site-1 is {Liveness.OK}",
+    ]
+    assert rig.sent(f"cp:{TrainingTopic.ABORT}") == []
+
+
+def test_site_disabled_while_its_heartbeat_is_handled_is_told_to_stop_its_jobs(monkeypatch):
+    server = _server_with_request_contexts()
+    client = _register(server, "site-a")
+    is_client_disabled = server.client_manager.is_client_disabled
+
+    def disable_after_the_check(client_name):
+        disabled = is_client_disabled(client_name)
+        server.client_manager.disable_client(client_name)
+        return disabled
+
+    monkeypatch.setattr(server.client_manager, "is_client_disabled", disable_after_the_check)
+
+    reply = server.client_heartbeat(_heartbeat_request("site-a", client.token, job_ids=["job-b", "job-a"]))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.UNAUTHENTICATED
+    assert reply.get_header(MessageHeaderKey.ERROR) == "Client 'site-a' is disabled"
+    assert reply.get_header(CellMessageHeaderKeys.ABORT_JOBS) == ["job-a", "job-b"]
+    assert server.engine.job_runner.mock_calls == []
 
 
 def _job_outcome_request(token, origin="site-1", **payload):

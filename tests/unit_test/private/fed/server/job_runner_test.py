@@ -868,6 +868,85 @@ def test_site_events_of_an_ended_job_change_no_site(rig, caplog):
     assert _sent_to_server_jobs(rig) == []
 
 
+def test_disable_client_marks_site_lost_in_running_job(make_rig, caplog):
+    rig = make_rig(sites=("site-1", "site-2", "site-3"))
+    with_site_2 = rig.run_job()
+    without_site_2 = rig.run_job(**{JobMetaKey.DEPLOY_MAP.value: {"app": ["server", "site-1", "site-3"]}})
+    ended = rig.run_job()
+    rig.sj_report(ended)
+
+    reply = rig.engine.disable_clients(["site-2"])
+    with caplog.at_level(logging.INFO):
+        rig.sweep()
+        rig.sweep()
+
+    assert reply == {
+        "clients": [
+            {
+                "client_name": "site-2",
+                "state": "disabled",
+                "already_disabled": False,
+                "active_session_removed": True,
+                "credential_revoked": False,
+                "rejoin_allowed": False,
+            }
+        ]
+    }
+    assert rig.site_states(with_site_2) == {"site-2": RosterReason.CLIENT_DISABLED}
+    assert rig.site_states(without_site_2) == {}
+    changes = [record.getMessage() for record in caplog.records if ": site site-2 is " in record.getMessage()]
+    assert changes == [f"job {with_site_2}: site site-2 is {Liveness.LOST} ({RosterReason.CLIENT_DISABLED})"]
+    # Whether the job goes on without the site is for its server job to say; the site has to stop what it runs.
+    assert rig.view(with_site_2).end_cause is None
+    assert rig.runner.get_abort_jobs("site-2", [with_site_2, without_site_2]) == sorted([with_site_2, without_site_2])
+    assert _sent_to_server_jobs(rig) == []
+
+
+def test_site_sessions_are_compared_by_name(make_rig):
+    rig = make_rig(sites=("site-1", "site-2", "site-3"))
+    job_id = rig.run_job()
+
+    rig.runner.reconcile_site_sessions(sessions={"site-1", "site-3", "site-9"}, disabled={"site-3", "site-8"})
+
+    assert rig.site_states(job_id) == {"site-2": RosterReason.NO_SESSION, "site-3": RosterReason.CLIENT_DISABLED}
+
+    # A session alone is no news about the client job of a site: its heartbeat has to list the job.
+    rig.runner.reconcile_site_sessions(sessions={"site-1", "site-2", "site-3"}, disabled=set())
+    assert rig.site_states(job_id) == {"site-2": RosterReason.NO_SESSION, "site-3": RosterReason.CLIENT_DISABLED}
+    rig.heartbeat("site-2", [job_id])
+    rig.heartbeat("site-3", [job_id])
+    assert rig.site_states(job_id) == {"site-3": RosterReason.CLIENT_DISABLED}
+
+    rig.runner.reconcile_site_sessions(sessions=set(), disabled={"site-1"})
+    assert rig.site_states(job_id) == {
+        "site-1": RosterReason.CLIENT_DISABLED,
+        "site-2": RosterReason.NO_SESSION,
+        "site-3": RosterReason.CLIENT_DISABLED,
+    }
+
+
+def test_site_sessions_are_not_compared_for_a_job_that_is_being_deployed_or_has_its_end_cause(rig, caplog):
+    def no_site_has_a_session():
+        rig.runner.reconcile_site_sessions(sessions=set(), disabled={"site-1"})
+
+    ended = rig.run_job()
+    rig.sj_report(ended)
+    deployed_meanwhile = rig.submit()
+    rig.during("deploy", no_site_has_a_session)
+
+    with caplog.at_level(logging.INFO):
+        rig.admit()
+        assert rig.site_states(deployed_meanwhile) == {}
+        no_site_has_a_session()
+
+    assert rig.site_states(deployed_meanwhile) == {
+        "site-1": RosterReason.CLIENT_DISABLED,
+        "site-2": RosterReason.NO_SESSION,
+    }
+    assert not [record for record in caplog.records if f"job {ended}: site " in record.getMessage()]
+    assert rig.sj_probe(ended, -1).roster is None
+
+
 # Start, workers and configuration
 
 
@@ -955,10 +1034,16 @@ def test_job_setting_that_makes_no_sense_is_refused(tmp_path, clean_config, name
         ({}, []),
         ({"client_outcome_wait_timeout": "600"}, ["client_outcome_wait_timeout"]),
         ({"strict_start_job_reply_check": "true"}, ["strict_start_job_reply_check"]),
+        ({"sync_client_jobs_require_previous_report": "false"}, ["sync_client_jobs_require_previous_report"]),
         ({"client_outcome_wait_timeout": "soon"}, ["client_outcome_wait_timeout"]),
+        ({"sync_client_jobs_require_previous_report": "sometimes"}, ["sync_client_jobs_require_previous_report"]),
         (
-            {"client_outcome_wait_timeout": "900", "strict_start_job_reply_check": "false"},
-            ["client_outcome_wait_timeout", "strict_start_job_reply_check"],
+            {
+                "client_outcome_wait_timeout": "900",
+                "strict_start_job_reply_check": "false",
+                "sync_client_jobs_require_previous_report": "true",
+            },
+            ["client_outcome_wait_timeout", "strict_start_job_reply_check", "sync_client_jobs_require_previous_report"],
         ),
     ],
 )
@@ -978,12 +1063,14 @@ def test_obsolete_config_is_warned_once(tmp_path, clean_config, monkeypatch, cap
 def test_obsolete_config_probe_keeps_value_type(clean_config, monkeypatch):
     monkeypatch.setenv("NVFLARE_STRICT_START_JOB_REPLY_CHECK", "false")
     monkeypatch.setenv("NVFLARE_CLIENT_OUTCOME_WAIT_TIMEOUT", "30")
+    monkeypatch.setenv("NVFLARE_SYNC_CLIENT_JOBS_REQUIRE_PREVIOUS_REPORT", "false")
     logger = MagicMock()
 
     jr.warn_obsolete_config_vars(logger)
 
-    assert logger.warning.call_count == 2
+    assert logger.warning.call_count == 3
     # Whoever still reads one of the settings gets it as the type it was read with before, not as its text.
     conf = SystemConfigs.APPLICATION_CONF
     assert ConfigService.get_bool_var("strict_start_job_reply_check", conf=conf, default=True) is False
     assert ConfigService.get_float_var("client_outcome_wait_timeout", conf=conf, default=900.0) == 30.0
+    assert ConfigService.get_bool_var("sync_client_jobs_require_previous_report", conf=conf, default=True) is False

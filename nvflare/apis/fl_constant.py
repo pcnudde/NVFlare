@@ -556,11 +556,8 @@ class ConfigVarName:
     # client and server: query interval for reliable message
     RM_QUERY_INTERVAL = "rm_query_interval"
 
-    # server: wait this long since client death report before treating the client as dead/disconnected
+    # server job: how long a suspected client may stay silent before it is lost; values below 30 act as 30
     DEAD_CLIENT_GRACE_PERIOD = "dead_client_grace_period"
-
-    # server: require prior positive job observation before reporting "missing job on client" as dead-job
-    SYNC_CLIENT_JOBS_REQUIRE_PREVIOUS_REPORT = "sync_client_jobs_require_previous_report"
 
     # server: validity in days of the per-job certificates issued at job deploy
     JOB_CERT_VALID_DAYS = "job_cert_valid_days"

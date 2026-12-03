@@ -953,6 +953,21 @@ def test_rig_site_that_logged_out_has_no_session_and_one_that_registered_again_a
     assert rig.engine.get_client_from_name("site-1") is None
 
 
+def test_rig_sweep_runs_one_pass_of_the_client_sweep_on_the_calling_thread(rig, monkeypatch):
+    stop_event = rig.server._stop_event
+    steps = []
+    for step in ("remove_dead_clients", "reconcile_job_sites"):
+        monkeypatch.setattr(rig.server, step, lambda step=step: steps.append((step, threading.current_thread())))
+
+    rig.sweep()
+    assert steps == [(step, threading.current_thread()) for step in ("remove_dead_clients", "reconcile_job_sites")]
+
+    rig.sweep()
+    assert len(steps) == 4
+    # The server keeps the event that ends its own sweep, and the rig has not set it.
+    assert rig.server._stop_event is stop_event and not stop_event.is_set()
+
+
 def test_rig_site_states_are_what_the_next_probe_of_the_server_job_carries(rig):
     job_id = rig.submit()
     during_start = []

@@ -721,7 +721,8 @@ class SessionSpec(ABC):
         Returns: None
 
         Note:
-            This does not stop the client, revoke credentials, or prevent reconnect.
+            This does not stop the client, revoke credentials, or prevent reconnect, and it does
+            not change running jobs: the client gets its session back with its next heartbeat.
             Use disable_client to prevent a client from reconnecting.
         """
         pass
@@ -729,6 +730,10 @@ class SessionSpec(ABC):
     @abstractmethod
     def disable_client(self, client_name: str) -> dict:
         """Disable a client from reconnecting to the system.
+
+        The client is removed from the jobs that are running: each of these jobs loses the client at
+        once and goes on or ends by its min_clients and mandatory clients, and the client is told to
+        stop its client jobs. Enabling the client again does not bring it back into these jobs.
 
         Args:
             client_name: name of the client to disable
