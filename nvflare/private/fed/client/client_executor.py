@@ -120,7 +120,6 @@ class _Call:
     def __init__(self, operation: Callable[[], object], wake: threading.Event):
         self.error: Optional[BaseException] = None
         self.done = threading.Event()
-        self.started_at = time.monotonic()
         self.done_at: Optional[float] = None
 
         def finish(error=None):
@@ -163,6 +162,7 @@ class _Execution:
     report_at: float = 0.0  # time.monotonic() when the report was accepted
     observe: Optional[_Call] = None  # handle.wait(); None = start one
     cancel: Optional[_Call] = None  # handle.terminate(); None = none wanted yet, or a retry is due
+    cancel_since: Optional[float] = None  # time.monotonic() of the first terminate; a retry does not move it
     # The server answered the early outcome message. Written by the monitor thread only, like the next field.
     early_sent: bool = False
     early_retry_at: float = 0.0  # time.monotonic() of the next attempt to send the early outcome message
@@ -978,6 +978,8 @@ class JobExecutor(ClientExecutor):
             return
         if ex.observe is not None and ex.observe.ok:
             return  # it has exited: never signal it
+        if ex.cancel_since is None:
+            ex.cancel_since = now
         ex.cancel = _Call(ex.handle.terminate, run.wake)
 
     def _record_cp_stop(self, run: _Run, reason: str, text: str) -> None:
@@ -1089,7 +1091,7 @@ class JobExecutor(ClientExecutor):
                 ):
                     ex.cancel = None  # it did not end the runtime: call it again
                 self._start_cancel_if_due(run, now)
-                observe, cancel, stop = ex.observe, ex.cancel, run.stop
+                observe, cancel, cancel_since, stop = ex.observe, ex.cancel, ex.cancel_since, run.stop
                 early = self._early_outcome_due(run, ex, now)
             cancelling = cancel is not None and not cancel.done.is_set()
             if exited and not cancelling and now >= poll_retry_at:
@@ -1116,17 +1118,16 @@ class JobExecutor(ClientExecutor):
                 unresolved = True
                 wake_at.append(poll_retry_at)
             if cancel is not None:
-                late = now >= cancel.started_at + limit
-                if cancelling:
-                    if late:
-                        unresolved = True  # its completion wakes the monitor
-                    else:
-                        wake_at.append(cancel.started_at + limit)
-                elif not exited:
+                if not cancelling and not exited:
                     if cancel.error is not None:
                         log_once("cancellation failed", cancel.error)
-                    unresolved = unresolved or late
-                    wake_at.append(cancel.done_at + interval)
+                    wake_at.append(cancel.done_at + interval)  # it did not end the runtime: it is called again
+                if cancelling or not exited:
+                    # Lateness counts from the first terminate of the execution, not from a retry.
+                    if now >= cancel_since + limit:
+                        unresolved = True  # a terminate that is still running wakes the monitor when it ends
+                    else:
+                        wake_at.append(cancel_since + limit)
             elif stop is not None and not exited:
                 wake_at.append(stop.kill_at)
             if not ex.early_sent and ex.early_retry_at > now:

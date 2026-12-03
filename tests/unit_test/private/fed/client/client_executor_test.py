@@ -3147,10 +3147,11 @@ def test_failed_launch_observes_published_handle_even_when_cancel_fails(tmp_path
 
 
 @pytest.mark.parametrize("blocked", ["terminate", "wait", "stop-before-publication"])
-def test_blocked_launcher_call_blocks_neither_the_start_nor_a_stop(tmp_path, blocked):
+def test_blocked_launcher_call_blocks_neither_the_start_nor_a_stop(tmp_path, clock, blocked):
     meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
     client.cell.get_fqcn.return_value = "site-1"
     executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    limit = executor.job_launch_cleanup_timeout = 7.0  # Before a kill that had no effect is retried.
     accepted = MagicMock(spec=JobHandleSpec)
     accepted.poll.return_value = JobReturnCode.ABORTED
     entered = threading.Event()
@@ -3193,6 +3194,13 @@ def test_blocked_launcher_call_blocks_neither_the_start_nor_a_stop(tmp_path, blo
         join_thread(starter)  # The start returned with the launcher call still gated.
         assert executor.get_run_processes_keys() == ["job-1"]
         run = run_record(executor, "job-1")
+        run.wait_until_sleeping_for(limit)
+        assert executor.check_status("job-1") == "starting"
+
+        clock.advance(limit)
+        run.wake_monitor()
+        wait_for(lambda: run.unresolved == "cleanup")  # The kill is unconfirmed, whether it hangs or had no effect.
+        assert executor.check_status("job-1") == "cleanup pending (age 0s)"
 
         stopper = threads.start(executor.stop_job, "job-1", STOP_REASON)
         join_thread(stopper)
@@ -3418,23 +3426,111 @@ def test_ineffective_terminate_is_retried_without_new_stop(tmp_path, clock, rais
 
     executor, client, runs, runtimes = _stoppable_job(tmp_path, status=ClientStatus.STARTING, on_terminate=terminate)
     run, runtime = runs["job-1"], runtimes["job-1"]
-    executor.job_launch_cleanup_timeout = 7.0
-    run.start_monitor()
-    run.wait_until_sleeping_for(None)
+    interval, limit = executor.job_cleanup_poll_interval, 7.0
+    executor.job_launch_cleanup_timeout = limit
+    with ThreadGroup(runtime.exited):
+        run.start_monitor()
+        run.wait_until_sleeping_for(None)
 
-    executor.stop_job("job-1", STOP_REASON)
+        executor.stop_job("job-1", STOP_REASON)
 
-    run.wait_until_sleeping_for(executor.job_cleanup_poll_interval)
-    assert runtime.terminate_count == 1
-    assert run.cancel.done.is_set()
+        wait_for(lambda: run.cancel.done.is_set())
+        run.wait_until_sleeping_for(limit)
+        assert runtime.terminate_count == 1
+        assert executor.check_status("job-1") == "starting"
 
-    clock.advance(executor.job_cleanup_poll_interval)
-    run.wake_monitor()
-    join_thread(run.monitor)
+        clock.advance(limit)
+        run.wake_monitor()
+        run.wait_until_sleeping_for(interval - limit)
+        assert executor.check_status("job-1") == "cleanup pending (age 0s)"
+        assert run.unresolved == "cleanup"
+        assert runtime.terminate_count == 1
+
+        clock.advance(interval - limit)
+        run.wake_monitor()
+        join_thread(run.monitor)
 
     assert runtime.terminate_count == 2
     assert run.released
     client.cell.fire_and_forget.assert_not_called()
+    assert _ended(client) == STOPPED_BY_SERVER
+
+
+class _PolicyTime:
+    """Lets the policy clock of one run pass as real time does: its monitor wakes at the deadlines it sleeps for.
+
+    For a run whose terminate calls return at once, and only while the test sends the run no other event.
+    """
+
+    def __init__(self, run, clock):
+        self._run = run
+        self._clock = clock
+        self._deadline = None  # of the sleep the monitor is in; None until the monitor is seen at rest
+
+    def _rest(self):
+        """Wait until the monitor sleeps with the latest terminate call seen, and keep the deadline of that sleep."""
+        self._run.wait_until_idle()
+        join_thread(self._run.cancel.thread)
+        timeout = self._run.wait_until_idle()
+        assert timeout is None or timeout > 0
+        self._deadline = float("inf") if timeout is None else self._clock.monotonic() + timeout
+
+    def elapse(self, seconds):
+        until = self._clock.monotonic() + seconds
+        while True:
+            if self._deadline is None:
+                self._rest()
+            now = self._clock.monotonic()
+            if self._deadline > until:
+                self._clock.advance(until - now)
+                return
+            self._clock.advance(self._deadline - now)
+            self._deadline = None
+            self._run.wake_monitor()
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["returns", "raises"])
+@pytest.mark.parametrize(
+    "interval, limit",
+    [(10.0, 10.0), (10.0, 4.0), (4.0, 10.0)],
+    ids=["limit-is-the-interval", "limit-before-the-first-retry", "limit-after-two-retries"],
+)
+def test_terminate_without_effect_is_shown_as_cleanup_pending(tmp_path, clock, caplog, raises, interval, limit):
+    def terminate(_runtime, _attempt):
+        if raises:
+            raise RuntimeError("backend refused")
+
+    executor, client, runs, runtimes = _stoppable_job(tmp_path, status=ClientStatus.STARTING, on_terminate=terminate)
+    run, runtime = runs["job-1"], runtimes["job-1"]
+    executor.job_cleanup_poll_interval = interval
+    executor.job_launch_cleanup_timeout = limit
+    policy_time = _PolicyTime(run, clock)
+    with ThreadGroup(runtime.exited):
+        run.start_monitor()
+        run.wait_until_sleeping_for(None)
+
+        executor.stop_job("job-1", STOP_REASON)  # Kills at once: the client job has not checked in.
+
+        policy_time.elapse(limit - 1)
+        assert executor.check_status("job-1") == "starting"
+        assert run.unresolved is None
+
+        policy_time.elapse(1)
+        assert executor.check_status("job-1") == "cleanup pending (age 0s)"
+        assert run.unresolved == "cleanup"
+        terminates = runtime.terminate_count
+
+        policy_time.elapse(2 * interval)
+        assert executor.check_status("job-1") == f"cleanup pending (age {2 * interval:.0f}s)"
+        assert runtime.terminate_count == terminates + 2  # The kill is still retried once per interval.
+        assert executor.get_run_processes_keys() == ["job-1"]
+        client.send_request_before_shutdown.assert_not_called()
+        critical = [record.getMessage() for record in caplog.records if record.levelname == "CRITICAL"]
+        assert len(critical) == 1 and "job job-1: cleanup unconfirmed" in critical[0]
+
+        runtime.exit()
+        join_thread(run.monitor)
+    assert run.released
     assert _ended(client) == STOPPED_BY_SERVER
 
 
@@ -3780,9 +3876,10 @@ def test_stop_retries_failed_observation_while_original_cancel_is_still_running(
     assert executor.get_run_processes_keys() == []
 
 
-def test_late_launch_cleanup_finalizes_without_stop(tmp_path):
+def test_late_launch_cleanup_finalizes_without_stop(tmp_path, clock):
     meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
     executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    limit = executor.job_launch_cleanup_timeout = 7.0  # Before the kill is retried.
     resources = MagicMock()
     adapter = ControlledProcessAdapter(lambda *_: None)  # Cancellation was ineffective.
     run_dir = tmp_path / "job-1"
@@ -3798,6 +3895,13 @@ def test_late_launch_cleanup_finalizes_without_stop(tmp_path):
         run = run_record(executor, "job-1")
         assert adapter.wait_entered.wait(5)
         assert run.cancel.done.wait(5)
+        run.wait_until_sleeping_for(limit)
+        assert executor.check_status("job-1") == "starting"
+
+        clock.advance(limit)
+        run.wake_monitor()
+        wait_for(lambda: run.unresolved == "cleanup")
+        assert executor.check_status("job-1") == "cleanup pending (age 0s)"
         assert adapter.terminate_count == adapter.wait_count == 1
         assert executor.get_run_processes_keys() == ["job-1"]
         resources.free_resources.assert_not_called()
