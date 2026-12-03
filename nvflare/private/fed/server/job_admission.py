@@ -588,6 +588,9 @@ class JobAdmission:
             # One launch creates one process: the handle that is tracked is the one the launch returns.
             publish(handle)
         exit_code = self._exit_code_at_launch(job_id, handle)
+        if exit_code is not None:
+            # No exit watcher is started for a process that has ended.
+            self._guarded(job_id, "remove tensor offload leftovers", runner._remove_tensor_offload_leftovers, job_id)
         return runner._dispatch(job_id, SJLaunched(handle, generation, exit_code, stats))
 
     def _start_clients(self, job: Job, sites: Dict[str, DispatchInfo], step: StartClients, fl_ctx: FLContext):

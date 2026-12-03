@@ -769,13 +769,48 @@ def test_watcher_removes_only_the_tensor_offload_roots_that_the_exited_server_jo
     assert other_job_root.exists() and other_server_root.exists() and client_root.exists()
 
 
-def test_failing_removal_of_tensor_offload_leftovers_does_not_lose_the_exit(rig, monkeypatch):
+@pytest.mark.parametrize("exit_at_launch", [ProcessExitCode.EXCEPTION, None], ids=["ended", "running"])
+def test_launch_removes_the_tensor_offload_root_of_a_server_job_that_ended_during_it(
+    rig, monkeypatch, tmp_path, exit_at_launch
+):
+    """No watcher is started for a server job process whose exit is read when its launch returns."""
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    rig.sj_exit_at_launch = exit_at_launch
+    job_id = rig.submit()
+    this_server = _tensor_offload_engine(rig.runner.workspace_root)
+    root_dir = Path(setup_tensor_disk_offload(engine=this_server, enabled=True, job_id=job_id).root_dir)
+    (root_dir / "chunk_0.safetensors").write_bytes(b"accepted update")
+    other_job_root = Path(
+        setup_tensor_disk_offload(engine=this_server, enabled=True, job_id=f"{job_id}_retry").root_dir
+    )
+
+    rig.admit()
+
+    ended = exit_at_launch is not None
+    assert (rig.view(job_id).sj_exit is not None) == ended
+    assert rig.spawner.held("sj-watch-") == ([] if ended else [f"sj-watch-{job_id}"])
+    assert root_dir.exists() != ended
+    assert other_job_root.exists()
+
+
+@pytest.mark.parametrize("exit_seen_by", ["watcher", "launch"])
+def test_failing_removal_of_tensor_offload_leftovers_does_not_lose_the_exit(rig, monkeypatch, caplog, exit_seen_by):
+    removals = []
+
+    def fail(job_id):
+        removals.append(job_id)
+        raise OSError("busy")
+
+    monkeypatch.setattr(rig.runner, "_remove_tensor_offload_leftovers", fail)
+    if exit_seen_by == "launch":
+        rig.sj_exit_at_launch = 1
     job_id = rig.run_job()
-    monkeypatch.setattr(rig.runner, "_remove_tensor_offload_leftovers", _fail(OSError("busy")))
+    if exit_seen_by == "watcher":
+        rig.sj_exit(job_id, 1)
 
-    rig.sj_exit(job_id, 1)
-
+    assert removals == [job_id]
     assert rig.view(job_id).sj_exit.code == 1
+    assert f"job {job_id}: cannot remove tensor offload leftovers: OSError" in caplog.text
 
 
 # The finalizer
