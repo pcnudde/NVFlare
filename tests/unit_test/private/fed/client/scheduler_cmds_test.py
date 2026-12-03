@@ -187,7 +187,7 @@ def test_repeat_start_rejects_registered_job_and_frees_only_retry_allocation(tmp
     old_resources = {"gpu": [0]}
     retry_resources = {"gpu": [1]}
     resource_manager.allocate_resources.return_value = retry_resources
-    executor = JobExecutor(MagicMock(), "startup")
+    executor = JobExecutor(MagicMock())
     registered_handle = MagicMock()
     owner = register_run(
         executor,
@@ -244,7 +244,7 @@ class _Site:
         self.app_dir = Path(workspace.get_app_dir("job-1"))
         self.app_dir.mkdir()
         self.client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-        self.executor = JobExecutor(self.client, workspace.get_startup_kit_dir())
+        self.executor = JobExecutor(self.client)
         self.launcher = MagicMock()
         self.resource_manager = MagicMock(spec=ResourceManagerSpec)
         self.resource_manager.allocate_resources.return_value = ALLOCATION

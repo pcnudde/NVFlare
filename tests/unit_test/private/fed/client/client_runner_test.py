@@ -263,7 +263,7 @@ def test_report_precedes_end_run_handlers(tmp_path, monkeypatch):
     with owned_monitors(monkeypatch):
         parent = MagicMock(client_name="site-1")
         parent.send_request_before_shutdown.return_value = server_reply()
-        executor = JobExecutor(client=parent, startup="startup")
+        executor = JobExecutor(client=parent)
         runtime = ControlledRuntime()
         run = register_run(executor, "job-1", runtime, launch_id="launch-1", workspace=str(tmp_path))
         run.start_monitor()
@@ -425,7 +425,7 @@ def test_abort_reason_header_reaches_the_cj():
     """Why the server stops a job travels with the stop: to the client parent, the client job and its end cause."""
     client = MagicMock()
     client.cell.get_fqcn.return_value = "site-1"
-    executor = JobExecutor(client=client, startup="startup")
+    executor = JobExecutor(client=client)
     register_run(executor, "job-1", MagicMock(), status=ClientStatus.STARTED)
     engine = MagicMock(spec=ClientEngineInternalSpec)
     engine.stop_job.side_effect = executor.stop_job

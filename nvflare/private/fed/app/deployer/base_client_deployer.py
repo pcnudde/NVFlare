@@ -23,7 +23,6 @@ from nvflare.private.fed.client.fed_client import FederatedClient
 class BaseClientDeployer:
     def __init__(self):
         """To init the BaseClientDeployer."""
-        self.multi_gpu = False
         self.outbound_filters = None
         self.inbound_filters = None
         self.federated_client = None

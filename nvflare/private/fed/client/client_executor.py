@@ -410,15 +410,14 @@ def launch_job(launcher, job_meta, fl_ctx):
 class JobExecutor(ClientExecutor):
     """Run the Client executor in a child process."""
 
-    def __init__(self, client, startup):
-        """To init the ProcessExecutor.
+    def __init__(self, client):
+        """To init the JobExecutor.
 
         Args:
-            startup: startup folder
+            client: the FederatedClient of this site
         """
         self.client = client
         self.logger = get_obj_logger(self)
-        self.startup = startup
         self.runs: Dict[str, _Run] = {}
         self._cpu_seen_job_launches: set[str] = set()
         # Keep heartbeat presence until the server's pending outcome is resolved.
@@ -590,7 +589,6 @@ class JobExecutor(ClientExecutor):
             self._cpu_seen_job_launches.add(job_id)
             self.runs[job_id] = run
         run.prior_attempt_incomplete |= _record_client_cpu_attempt(workspace, job_id, self.logger)
-        client.multi_gpu = False
 
         run.monitor = threading.Thread(target=self._monitor, args=(run,), name=f"cj-monitor-{job_id}", daemon=True)
         try:

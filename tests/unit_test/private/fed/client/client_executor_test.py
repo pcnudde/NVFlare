@@ -191,11 +191,11 @@ def _run_recovery(
     happen passes a short one. A test that counts terminate calls must not: a thread that is late by that
     time would see the kill repeated.
     """
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     ctx.set_prop(ReservedKey.IS_LEAF, is_leaf, private=False, sticky=True)
     client.cell.get_fqcn.return_value = "site-1"
     client.send_request_before_shutdown.return_value = server_reply()
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     executor.max_cj_restart_failures = limit
     if retry_interval is not None:
         executor.job_cleanup_poll_interval = retry_interval
@@ -416,7 +416,7 @@ def test_k8s_pending_timeout_is_reported_as_crashed_and_not_restarted(tmp_path, 
     handle = K8sJobHandle(job_id="job-1", api_instance=api, job_config=job_config, pending_timeout=0)
     client = MagicMock(client_name="site-1")
     client.send_request_before_shutdown.return_value = server_reply()
-    executor = JobExecutor(client, "startup")
+    executor = JobExecutor(client)
     assert executor.max_cj_restart_failures > 0
     run = register_run(executor, "job-1", handle, status=ClientStatus.STARTING)
 
@@ -650,8 +650,8 @@ def test_abort_while_replacement_launcher_has_not_returned(tmp_path):
 
 def test_stop_before_launch_creates_no_runtime(tmp_path):
     """A stop that is recorded before the launcher is called starts nothing, for a first launch and a replacement."""
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     launcher = MagicMock()
 
     runs = []
@@ -701,7 +701,7 @@ def test_replacement_inherits_environment_captured_at_start(tmp_path):
     Path(workspace.get_job_meta_path("job-2")).write_text(json.dumps({JobConstants.JOB_ID: "job-2"}))
     contexts = {"job-1": first_ctx, "job-2": first_ctx._get_ctx_manager().new_context()}
     client.cell.get_fqcn.return_value = "site-1"
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     executor.max_cj_restart_failures = 1
     resources = MagicMock()
 
@@ -782,7 +782,7 @@ def test_slow_handoff_preserves_its_report_without_skipping_another_job(tmp_path
     client = MagicMock(client_name="site-1")
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
     client.send_request_before_shutdown.return_value.payload = {}
-    executor = JobExecutor(client, "startup")
+    executor = JobExecutor(client)
     for job_id in ("job-1", "job-2"):
         write_terminal_handoff(
             tmp_path / job_id,
@@ -854,7 +854,7 @@ def _stoppable_job(tmp_path, status=ClientStatus.STARTED, job_ids=("job-1",), on
     client.client_name = "site-1"
     client.cell.get_fqcn.return_value = "site-1"
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    executor = JobExecutor(client=client, startup="startup")
+    executor = JobExecutor(client=client)
     runtimes = {job_id: ControlledRuntime(on_terminate=on_terminate) for job_id in job_ids}
     runs = {
         job_id: register_run(
@@ -878,7 +878,7 @@ def test_stop_kills_a_launching_job_without_telling_it(tmp_path):
 
 def test_stop_of_an_unregistered_job_reports_it_stopped():
     client = MagicMock()
-    executor = JobExecutor(client=client, startup="startup")
+    executor = JobExecutor(client=client)
 
     assert _engine(executor).stop_job("job-1", STOP_REASON) == "Client app already stopped."
     client.cell.fire_and_forget.assert_not_called()
@@ -1425,8 +1425,8 @@ def test_heartbeat_cleanup_never_blocks(tmp_path, clock):
 
 def test_start_app_preserves_individual_set_values(tmp_path):
     job_id = "job-1"
-    job_meta, workspace, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
-    executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+    job_meta, _, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
+    executor = JobExecutor(client=client)
     launcher = MagicMock()
     options = ["data_dir=/data/train set#1", "label=Alice's model", r"path=C:\data", "empty="]
     with (
@@ -1450,8 +1450,8 @@ def test_start_app_preserves_individual_set_values(tmp_path):
 
 def test_start_app_does_not_create_an_unused_client_parent_counter(tmp_path):
     job_id = "job-1"
-    job_meta, workspace, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
-    executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+    job_meta, _, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
+    executor = JobExecutor(client=client)
     launcher = MagicMock()
 
     def get_job_launcher(*_args, **_kwargs):
@@ -1476,8 +1476,8 @@ def test_start_app_does_not_create_an_unused_client_parent_counter(tmp_path):
 
 def test_start_app_removes_pending_process_when_launch_fails(tmp_path):
     job_id = "job-1"
-    job_meta, workspace, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
-    executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+    job_meta, _, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
+    executor = JobExecutor(client=client)
     launcher = MagicMock()
     monitors = []
 
@@ -1526,7 +1526,7 @@ def test_client_cpu_attempt_marker_survives_parent_restart_and_redeployment(tmp_
     launcher = MagicMock()
 
     def launch_with_fresh_parent():
-        executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+        executor = JobExecutor(client=client)
         with (
             patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
             manual_monitor(),
@@ -1558,9 +1558,9 @@ def test_client_cpu_attempt_marker_survives_parent_restart_and_redeployment(tmp_
 
 def test_client_cpu_attempt_marker_failure_does_not_claim_complete_or_block_launch(tmp_path, caplog):
     job_id = "job-1"
-    job_meta, workspace, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
+    job_meta, _, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
     launcher = MagicMock()
-    executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+    executor = JobExecutor(client=client)
 
     with (
         patch("nvflare.private.fed.client.client_executor.os.open", side_effect=OSError("disk unavailable")),
@@ -1595,8 +1595,8 @@ def test_client_cpu_attempt_marker_existing_file_is_prior_attempt(tmp_path):
 
 def test_stop_during_launch_kills_the_runtime_when_the_launcher_returns(tmp_path):
     job_id = "job-1"
-    job_meta, workspace, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
-    executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+    job_meta, _, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
+    executor = JobExecutor(client=client)
     job_handle = MagicMock(spec=JobHandleSpec)
     job_handle.poll.return_value = JobReturnCode.ABORTED
     launcher = MagicMock()
@@ -1634,8 +1634,8 @@ def test_stop_during_launch_kills_the_runtime_when_the_launcher_returns(tmp_path
 @pytest.mark.parametrize("abort_before_publish", [False, True], ids=["during_startup_wait", "before_publish"])
 def test_start_app_can_abort_published_runtime_before_launcher_returns(tmp_path, abort_before_publish):
     job_id = "job-1"
-    job_meta, workspace, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
-    executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+    job_meta, _, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
+    executor = JobExecutor(client=client)
     job_handle = MagicMock(spec=JobHandleSpec)
     launcher = MagicMock()
     failures = []
@@ -1671,9 +1671,9 @@ def test_start_app_can_abort_published_runtime_before_launcher_returns(tmp_path,
 @pytest.mark.parametrize("publish_early", [False, True], ids=["no-runtime", "runtime-published"])
 def test_failed_launch_restores_the_launch_context(tmp_path, publish_early):
     job_id = "job-1"
-    job_meta, workspace, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
+    job_meta, _, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+    executor = JobExecutor(client=client)
     launcher = MagicMock()
     handle = MagicMock(spec=JobHandleSpec)
     handle.poll.return_value = JobReturnCode.ABORTED
@@ -1723,8 +1723,8 @@ def test_failed_launch_restores_the_launch_context(tmp_path, publish_early):
 
 def test_start_app_removes_pending_handle_when_launcher_returns_no_handle(tmp_path):
     job_id = "job-1"
-    job_meta, workspace, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
-    executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+    job_meta, _, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
+    executor = JobExecutor(client=client)
     launcher = MagicMock()
     launcher.launch_job.return_value = None
 
@@ -1748,8 +1748,8 @@ def test_start_app_removes_pending_handle_when_launcher_returns_no_handle(tmp_pa
 
 def test_monitor_start_failure_rolls_back_before_launch(tmp_path):
     job_id = "job-1"
-    job_meta, workspace, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
-    executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+    job_meta, _, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
+    executor = JobExecutor(client=client)
     launcher = MagicMock()
 
     def start(thread):
@@ -1782,9 +1782,9 @@ def test_monitor_start_failure_rolls_back_before_launch(tmp_path):
 def test_terminal_handle_from_launcher_is_released_without_restart(tmp_path):
     """A launcher may return a handle whose runtime has already ended; the monitor releases it by its code."""
     job_id = "job-1"
-    job_meta, workspace, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
+    job_meta, _, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+    executor = JobExecutor(client=client)
     resources = MagicMock()
     terminal = MagicMock(spec=JobHandleSpec)
     terminal.poll.return_value = ProcessExitCode.EXCEPTION
@@ -1826,9 +1826,9 @@ def test_terminal_handle_from_launcher_is_released_without_restart(tmp_path):
 
 def test_launch_on_monitor_thread_carries_launch_context(tmp_path):
     """The monitor of the run makes the first launch, with what START_JOB prepared, and announces it."""
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     runtime = ControlledRuntime()
     launcher = MagicMock()
     seen = {}
@@ -1876,9 +1876,9 @@ def test_launch_on_monitor_thread_carries_launch_context(tmp_path):
 
 def test_failed_launch_after_publication_reaches_server(tmp_path):
     """A launch that fails once its runtime exists is accepted: the run stays owned until the kill is confirmed."""
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     resources = MagicMock()
     kill_entered, release_kill = threading.Event(), threading.Event()
 
@@ -1928,9 +1928,9 @@ def test_failed_launch_after_publication_reaches_server(tmp_path):
 
 def test_replacement_that_fails_before_the_start_reply_is_not_a_start_error(tmp_path):
     """A run that had a runtime is answered OK: a replacement that cannot be launched is the outcome of the run."""
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     resources = MagicMock()
     crashed = MagicMock(spec=JobHandleSpec)
     crashed.poll.return_value = ProcessExitCode.INFRASTRUCTURE_ERROR
@@ -1967,9 +1967,9 @@ def test_replacement_that_fails_before_the_start_reply_is_not_a_start_error(tmp_
 @pytest.mark.parametrize("answered", [False, True], ids=["while-start-job-waits", "after-start-job-was-answered"])
 def test_cp_job_completed_fired_once_for_failed_launch(tmp_path, answered):
     """A first launch without a runtime ends in JOB_COMPLETED only when START_JOB was answered OK, and then once."""
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     launcher = MagicMock()
     fail = threading.Event()
     monitors = []
@@ -2004,8 +2004,8 @@ def test_cp_job_completed_fired_once_for_failed_launch(tmp_path, answered):
 
 def test_start_app_does_not_replace_existing_launch_registration(tmp_path):
     job_id = "job-1"
-    job_meta, workspace, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
-    executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+    job_meta, _, client, fl_ctx = make_start_app_inputs(tmp_path, job_id)
+    executor = JobExecutor(client=client)
     existing_handle = MagicMock()
     register_run(executor, job_id, existing_handle, status=ClientStatus.STARTING)
     launcher = MagicMock()
@@ -2030,8 +2030,8 @@ def test_start_app_does_not_replace_existing_launch_registration(tmp_path):
 
 
 def test_start_app_does_not_replace_a_registration_made_while_it_prepares(tmp_path):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     other_handle = MagicMock()
     launcher = MagicMock()
 
@@ -2051,8 +2051,8 @@ def test_start_app_does_not_replace_a_registration_made_while_it_prepares(tmp_pa
 
 
 def test_start_app_is_refused_by_a_delete_that_begins_while_it_prepares(tmp_path):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     run_dir = tmp_path / "job-1"
     deleting, finish_delete = threading.Event(), threading.Event()
     rmtree = client_executor_module.shutil.rmtree
@@ -2116,7 +2116,7 @@ def test_start_app_allows_scheduler_metadata(tmp_path):
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
         manual_monitor(),
     ):
-        executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+        executor = JobExecutor(client=client)
         executor.start_app(
             client,
             job_id,
@@ -2167,7 +2167,7 @@ def test_start_app_uses_deployed_byoc_when_rewriting_job_meta(tmp_path, deployed
         patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
         manual_monitor(),
     ):
-        executor = JobExecutor(client=client, startup=workspace.get_startup_kit_dir())
+        executor = JobExecutor(client=client)
         executor.start_app(
             client,
             job_id,
@@ -2265,7 +2265,7 @@ def test_start_app_rejects_launch_metadata_drift(tmp_path, deployed_meta, start_
 
     with patch("nvflare.private.fed.client.client_executor.get_job_launcher") as get_job_launcher:
         with pytest.raises(RuntimeError, match=expected_key):
-            JobExecutor(client=client, startup=workspace.get_startup_kit_dir()).start_app(
+            JobExecutor(client=client).start_app(
                 client=client,
                 job_id=job_id,
                 job_meta=start_meta,
@@ -2294,7 +2294,7 @@ def test_wait_child_process_reports_terminal_outcome_to_server(report, return_co
     client = MagicMock()
     client.client_name = "site-1"
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    job_executor = JobExecutor(client=client, startup="startup")
+    job_executor = JobExecutor(client=client)
 
     job_handle = MagicMock()
     job_handle.wait.side_effect = lambda: report_end(job_executor, "job-1", *report, detail="how the run ended")
@@ -2356,7 +2356,7 @@ def test_wait_child_process_reports_terminal_outcome_to_server(report, return_co
     ],
 )
 def test_outcome_message_carries_the_code_that_stands_for_the_outcome(outcome, code):
-    executor = JobExecutor(client=MagicMock(), startup="startup")
+    executor = JobExecutor(client=MagicMock())
 
     message = executor._outcome_message("job-1", (*outcome, "detail"), final=True)
 
@@ -2371,7 +2371,7 @@ def test_final_outcome_is_sent_again_while_the_server_cannot_be_reached(monkeypa
         server_reply(ReturnCode.COMM_ERROR),
         server_reply(),
     ]
-    executor = JobExecutor(client=client, startup="startup")
+    executor = JobExecutor(client=client)
     run = register_run(executor, "job-1", MagicMock(), status=ClientStatus.STOPPED)
 
     run_monitor(executor, "job-1", client=client, resource_manager=MagicMock(), workspace="/tmp/ws", fl_ctx=MagicMock())
@@ -2396,7 +2396,7 @@ def test_final_outcome_gives_up_when_another_attempt_cannot_help(monkeypatch, re
     client = MagicMock(client_name="site-1")
     # Once the client shuts down, no request is sent and the caller gets no reply.
     client.send_request_before_shutdown.side_effect = [None if code is None else server_reply(code) for code in replies]
-    executor = JobExecutor(client=client, startup="startup")
+    executor = JobExecutor(client=client)
     run = register_run(executor, "job-1", MagicMock(), status=ClientStatus.STOPPED)
     fl_ctx = MagicMock()
 
@@ -2413,7 +2413,7 @@ def test_wait_child_process_retires_credentials_and_acknowledged_attempt_marker(
     client.client_name = "site-1"
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
     client.send_request_before_shutdown.return_value.payload = {JobOutcomeMsgKey.RESOURCE_REPORT_STATUS: report_status}
-    job_executor = JobExecutor(client=client, startup="startup")
+    job_executor = JobExecutor(client=client)
     job_executor._cpu_seen_job_launches.add("job-1")
     marker = tmp_path / _CPU_ATTEMPT_DIR / "job-1"
     marker.parent.mkdir()
@@ -2448,7 +2448,7 @@ def test_wait_child_process_retires_credentials_and_acknowledged_attempt_marker(
 def test_wait_child_process_retains_job_credential_when_wait_raises(tmp_path):
     client = MagicMock()
     client.client_name = "site-1"
-    job_executor = JobExecutor(client=client, startup="startup")
+    job_executor = JobExecutor(client=client)
     job_handle = MagicMock()
     job_handle.wait.side_effect = lambda: (_ for _ in ()).throw(RuntimeError("launcher lost the job"))
     job_handle.poll_interval = 0.01
@@ -2478,7 +2478,7 @@ def test_wait_child_process_retains_job_credential_when_wait_raises(tmp_path):
 def test_wait_child_process_without_registration_cannot_remove_credentials(tmp_path):
     client = MagicMock()
     client.client_name = "site-1"
-    job_executor = JobExecutor(client=client, startup="startup")
+    job_executor = JobExecutor(client=client)
     run = register_run(job_executor, "job-1", MagicMock(), client=client, workspace=str(tmp_path), fl_ctx=MagicMock())
     unregister_run(job_executor, "job-1")
     run_dir = tmp_path / "job-1"
@@ -2495,7 +2495,7 @@ def test_wait_child_process_preserves_launcher_infrastructure_error_over_rc_file
     client = MagicMock()
     client.client_name = "site-1"
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    job_executor = JobExecutor(client=client, startup="startup")
+    job_executor = JobExecutor(client=client)
     job_handle = MagicMock()
     job_handle.poll.return_value = ProcessExitCode.INFRASTRUCTURE_ERROR
     register_run(job_executor, "job-1", job_handle)
@@ -2533,7 +2533,7 @@ def test_wait_child_process_reports_how_the_run_ended(return_code, process_statu
     client = MagicMock()
     client.client_name = "site-1"
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    job_executor = JobExecutor(client=client, startup="startup")
+    job_executor = JobExecutor(client=client)
 
     # The kill of a stopped run is repeated after the handle's own poll interval when it has one: a handle
     # without the spec would bring one that is no number.
@@ -2564,7 +2564,7 @@ def test_wait_child_process_assembles_only_the_child_handoff():
     client = MagicMock()
     client.client_name = "site-1"
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    job_executor = JobExecutor(client=client, startup="startup")
+    job_executor = JobExecutor(client=client)
 
     job_handle = MagicMock()
     register_run(job_executor, "job-1", job_handle, status=ClientStatus.STARTED)
@@ -2607,7 +2607,7 @@ def test_wait_child_process_cleans_up_when_terminal_outcome_report_fails():
         raise RuntimeError("network unavailable")
 
     client.send_request_before_shutdown.side_effect = fail_request
-    job_executor = JobExecutor(client=client, startup="startup")
+    job_executor = JobExecutor(client=client)
 
     job_handle = MagicMock()
     register_run(job_executor, "job-1", job_handle)
@@ -2655,7 +2655,7 @@ def test_wait_child_process_releases_before_handoff_and_terminal_request(return_
     client = MagicMock()
     client.client_name = "site-1"
     client.send_request_before_shutdown.side_effect = lambda **_kwargs: order.append("send")
-    job_executor = JobExecutor(client=client, startup="startup")
+    job_executor = JobExecutor(client=client)
     job_handle = MagicMock()
     job_handle.wait.side_effect = lambda: order.append("wait")
     register_run(job_executor, "job-1", job_handle)
@@ -2712,7 +2712,7 @@ def test_wait_child_process_still_reports_outcome_when_resource_report_fails():
     client = MagicMock()
     client.client_name = "site-1"
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    job_executor = JobExecutor(client=client, startup="startup")
+    job_executor = JobExecutor(client=client)
     job_handle = MagicMock()
     register_run(job_executor, "job-1", job_handle, status=ClientStatus.STOPPED)
     fl_ctx = MagicMock()
@@ -2744,7 +2744,7 @@ def test_wait_child_process_skips_terminal_outcome_after_client_communication_st
     client = MagicMock()
     client.client_name = "site-1"
     client.send_request_before_shutdown.return_value = None
-    job_executor = JobExecutor(client=client, startup="startup")
+    job_executor = JobExecutor(client=client)
     job_handle = MagicMock()
     register_run(job_executor, "job-1", job_handle)
 
@@ -2781,7 +2781,7 @@ def test_start_app_rejects_cj_budget_drift(tmp_path):
     with open(workspace.get_job_meta_path("job-1"), "w") as stream:
         json.dump(deployed, stream)
     with pytest.raises(RuntimeError, match="cj_resource_spec"):
-        JobExecutor(client=client, startup=workspace.get_startup_kit_dir()).start_app(
+        JobExecutor(client=client).start_app(
             client, "job-1", job_meta, SimpleNamespace(workspace=str(tmp_path), set=[]), None, None, None, context
         )
 
@@ -2798,7 +2798,7 @@ def test_cj_admission_rejects_locally_resolved_resident_config(tmp_path):
     (config / "shadow" / "config_fed_client.json").write_text('{"execution_lifetime":"job"}')
     with patch("nvflare.private.fed.client.client_executor.get_job_launcher") as choose:
         with pytest.raises(ValueError, match="resolved client execution_lifetime"):
-            JobExecutor(client=client, startup=workspace.get_startup_kit_dir()).start_app(
+            JobExecutor(client=client).start_app(
                 client, "job-1", job_meta, SimpleNamespace(workspace=str(tmp_path), set=[]), None, None, None, context
             )
     choose.assert_not_called()
@@ -2831,7 +2831,7 @@ def test_shared_admission_rejects_unsupported_task_cj_before_launch(tmp_path, bu
     with patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher):
         with patch.object(TaskExecutionPolicy, "from_workspace", return_value=policy):
             with pytest.raises(RuntimeError, match="unsupported client-job/task launcher pairing"):
-                JobExecutor(client=client, startup=workspace.get_startup_kit_dir()).start_app(
+                JobExecutor(client=client).start_app(
                     client,
                     "job-1",
                     job_meta,
@@ -2881,7 +2881,7 @@ def test_shared_admission_reaches_matching_native_cj_launcher(tmp_path, mode, mo
     with patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher):
         with patch.object(TaskExecutionPolicy, "from_workspace", return_value=policy) as load_policy:
             with pytest.raises(RuntimeError, match="native launch boundary reached"):
-                JobExecutor(client=client, startup=workspace.get_startup_kit_dir()).start_app(
+                JobExecutor(client=client).start_app(
                     client,
                     "job-1",
                     job_meta,
@@ -2905,7 +2905,7 @@ def test_shared_admission_keeps_job_site_independent_of_another_sites_task_polic
     with patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher):
         with patch.object(TaskExecutionPolicy, "from_workspace") as native_policy:
             with pytest.raises(RuntimeError, match="resident launch boundary reached"):
-                JobExecutor(client=client, startup=workspace.get_startup_kit_dir()).start_app(
+                JobExecutor(client=client).start_app(
                     client,
                     "job-1",
                     job_meta,
@@ -2931,7 +2931,7 @@ def test_cp_admission_uses_shared_resource_lifetime_classifier(tmp_path):
         "nvflare.private.fed.client.client_executor.get_client_execution_lifetime", return_value="job"
     ) as classify:
         with pytest.raises(ValueError, match="resolved client execution_lifetime"):
-            JobExecutor(client=client, startup=workspace.get_startup_kit_dir()).start_app(
+            JobExecutor(client=client).start_app(
                 client, "job-1", job_meta, SimpleNamespace(workspace=str(tmp_path), set=[]), None, None, None, context
             )
     classify.assert_called_once_with({"execution_lifetime": "task"})
@@ -3123,8 +3123,8 @@ def _start_job(executor, client, meta, tmp_path, ctx, resources=None):
 @pytest.mark.parametrize("replacement", [False, True], ids=["initial", "replacement"])
 @pytest.mark.parametrize("failure", ["terminate", "wait", "query"])
 def test_launch_errors_retain_cleanup_owner_and_credentials(tmp_path, replacement, failure):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     resources = MagicMock()
     launcher = MagicMock()
     accepted = MagicMock(spec=JobHandleSpec)
@@ -3171,8 +3171,8 @@ def test_launch_errors_retain_cleanup_owner_and_credentials(tmp_path, replacemen
 @pytest.mark.parametrize("replacement", [False, True], ids=["initial", "replacement"])
 @pytest.mark.parametrize("failure", ["raise", "none", "event", "stop-before-publication"])
 def test_failed_launch_observes_published_handle_even_when_cancel_fails(tmp_path, replacement, failure):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     launcher = MagicMock()
     resources = MagicMock()
     accepted = MagicMock(spec=JobHandleSpec)
@@ -3252,9 +3252,9 @@ def test_failed_launch_observes_published_handle_even_when_cancel_fails(tmp_path
 
 @pytest.mark.parametrize("blocked", ["terminate", "wait", "stop-before-publication"])
 def test_blocked_launcher_call_blocks_neither_the_start_nor_a_stop(tmp_path, clock, blocked):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     client.cell.get_fqcn.return_value = "site-1"
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     limit = executor.job_launch_cleanup_timeout = 7.0  # Before a kill that had no effect is retried.
     accepted = MagicMock(spec=JobHandleSpec)
     accepted.poll.return_value = JobReturnCode.ABORTED
@@ -3321,8 +3321,8 @@ def test_blocked_launcher_call_blocks_neither_the_start_nor_a_stop(tmp_path, clo
 
 
 def test_failed_launch_with_a_confirmed_exit_is_released_and_reported(tmp_path):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     accepted = MagicMock(spec=JobHandleSpec)
     accepted.poll.return_value = JobReturnCode.SUCCESS
     accepted.terminate.side_effect = RuntimeError("cancel unavailable")
@@ -3354,7 +3354,7 @@ def test_launch_cleanup_wait_must_be_finite_and_positive(value):
         patch("nvflare.private.fed.client.client_executor.ConfigService.get_float_var", side_effect=setting),
         pytest.raises(ValueError, match="finite and positive"),
     ):
-        JobExecutor(MagicMock(), "startup")
+        JobExecutor(MagicMock())
 
 
 def test_client_job_end_timeout_is_a_site_setting():
@@ -3365,7 +3365,7 @@ def test_client_job_end_timeout_is_a_site_setting():
         return 45.0 if name == ConfigVarName.CLIENT_JOB_END_TIMEOUT else default
 
     with patch("nvflare.private.fed.client.client_executor.ConfigService.get_float_var", side_effect=setting):
-        executor = JobExecutor(MagicMock(), "startup")
+        executor = JobExecutor(MagicMock())
 
     assert executor.end_grace == 45.0
     assert requested["client_job_end_timeout"] == (["start_config", "resources_config"], 300.0)
@@ -3380,13 +3380,13 @@ def test_client_job_end_timeout_must_be_finite_and_nonnegative(value):
         patch("nvflare.private.fed.client.client_executor.ConfigService.get_float_var", side_effect=setting),
         pytest.raises(ValueError, match="client_job_end_timeout must be finite and nonnegative"),
     ):
-        JobExecutor(MagicMock(), "startup")
+        JobExecutor(MagicMock())
 
 
 @pytest.mark.parametrize("failed_call", ["terminate", "wait"])
 def test_launcher_call_that_cannot_start_is_retried_before_release(tmp_path, failed_call):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     if failed_call == "wait":
         # Only the retry of the observation confirms the exit. After a failed terminate the observation that
         # starts at once does, and the executor's own interval keeps a retry of the kill from coming first.
@@ -3432,9 +3432,9 @@ def test_launcher_call_that_cannot_start_is_retried_before_release(tmp_path, fai
 
 
 def test_stop_after_an_observation_error_still_tells_kills_and_observes(tmp_path, clock):
-    _, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    _, _, client, ctx = make_start_app_inputs(tmp_path)
     client.cell.get_fqcn.return_value = "site-1"
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     accepted = MagicMock(spec=JobHandleSpec)
     accepted.wait.side_effect = RuntimeError("query unavailable")
     accepted.terminate.side_effect = RuntimeError("cancel unavailable")
@@ -3712,8 +3712,8 @@ def test_outcome_failure_still_releases(tmp_path):
 @pytest.mark.parametrize("retained", [False, True], ids=["active", "retained"])
 def test_admin_delete_preserves_owned_run_files_and_credentials(tmp_path, retained):
     job_id = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
-    _, workspace, client, _ = make_start_app_inputs(tmp_path, job_id)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    _, _, client, _ = make_start_app_inputs(tmp_path, job_id)
+    executor = JobExecutor(client)
     owner = register_run(executor, job_id, MagicMock(), status=ClientStatus.STARTED)
     if retained:
         retain_unresolved(executor, job_id)
@@ -3733,8 +3733,8 @@ def test_admin_delete_preserves_owned_run_files_and_credentials(tmp_path, retain
 
 
 def test_unconfirmed_launch_cleanup_logs_original_launch_error(tmp_path, caplog):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     handle = MagicMock(spec=JobHandleSpec)
     handle.wait.side_effect = RuntimeError("observation unavailable")
     launcher = MagicMock()
@@ -3758,7 +3758,7 @@ def test_unconfirmed_launch_cleanup_logs_original_launch_error(tmp_path, caplog)
 
 def test_slow_run_delete_allows_heartbeat_status_notifications_and_other_launches(tmp_path):
     meta, workspace, client, ctx = make_start_app_inputs(tmp_path, "new-job")
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     register_run(executor, "other-job", status=ClientStatus.STARTING)
     deleting = tmp_path / "delete-me"
     deleting.mkdir()
@@ -3813,8 +3813,8 @@ def test_slow_run_delete_allows_heartbeat_status_notifications_and_other_launche
 
 
 def test_failed_run_delete_does_not_leave_job_fenced(tmp_path):
-    _, workspace, client, _ = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    _, _, client, _ = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
 
     for _ in range(2):  # A fenced job would refuse the second attempt as "deletion in progress".
         with (
@@ -3829,9 +3829,9 @@ def test_failed_run_delete_does_not_leave_job_fenced(tmp_path):
 def test_retained_stop_finishes_through_monitor(tmp_path, clock, caplog, cancel_error):
     import logging
 
-    _, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    _, _, client, ctx = make_start_app_inputs(tmp_path)
     client.cell.get_fqcn.return_value = "site-1"
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     accepted = MagicMock(spec=JobHandleSpec)
     accepted.poll.return_value = JobReturnCode.ABORTED
     observed = threading.Event()
@@ -3895,9 +3895,9 @@ def _failing_launch(adapter, error="startup failed after acceptance"):
 
 @pytest.mark.parametrize("raises", [False, True], ids=["ineffective-cancel", "cancel-error"])
 def test_stop_retries_finished_cancel_while_original_observation_is_still_running(tmp_path, raises):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     client.cell.get_fqcn.return_value = "site-1"
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     cancelled_again = threading.Event()
     resources = MagicMock()
 
@@ -3940,9 +3940,9 @@ def test_stop_retries_finished_cancel_while_original_observation_is_still_runnin
 
 
 def test_stop_retries_failed_observation_while_original_cancel_is_still_running(tmp_path):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     client.cell.get_fqcn.return_value = "site-1"
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     cancel_entered = threading.Event()
     release_cancel = threading.Event()
     observed_again = threading.Event()
@@ -3984,8 +3984,8 @@ def test_stop_retries_failed_observation_while_original_cancel_is_still_running(
 
 
 def test_late_launch_cleanup_finalizes_without_stop(tmp_path, clock):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     limit = executor.job_launch_cleanup_timeout = 7.0  # Before the kill is retried.
     resources = MagicMock()
     adapter = ControlledProcessAdapter(lambda *_: None)  # Cancellation was ineffective.
@@ -4038,8 +4038,8 @@ def test_composed_handle_retains_shared_ownership_until_physical_cleanup(tmp_pat
 
     launch_failed = launch_outcome != "completed-cj"
     late_handle = launch_outcome == "shutdown-during-launch"
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     executor.job_cleanup_poll_interval = 0.01
     resources = MagicMock()
     settled, pending = threading.Event(), threading.Event()
@@ -4135,8 +4135,8 @@ def test_composed_handle_retains_shared_ownership_until_physical_cleanup(tmp_pat
 
 
 def test_failed_observation_is_retried_after_the_poll_interval(tmp_path, clock):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     executor.job_cleanup_poll_interval = 17.0
     observing = threading.Event()
     resources = MagicMock()
@@ -4179,8 +4179,8 @@ def test_failed_observation_is_retried_after_the_poll_interval(tmp_path, clock):
 
 @pytest.mark.parametrize("release_error", [False, True])
 def test_monitor_commits_removal_before_slow_release_and_fences_the_directory(tmp_path, caplog, release_error):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     adapter = ControlledProcessAdapter(lambda *_: None)
     launcher = MagicMock()
     launcher.launch_job.return_value = ProcessHandle(process_adapter=adapter)
@@ -4231,7 +4231,7 @@ def test_cleanup_pending_age_and_reminders_are_rate_limited(tmp_path, monkeypatc
     clock = isolate_time(monkeypatch, "nvflare.private.fed.client.client_executor")
     now = [100.0]
     monkeypatch.setattr(clock, "monotonic", lambda: now[0])
-    executor = JobExecutor(MagicMock(), "startup")
+    executor = JobExecutor(MagicMock())
     register_run(executor, "job-1")
     retain_unresolved(executor, "job-1")
     caplog.clear()
@@ -4253,8 +4253,8 @@ def test_cleanup_pending_age_and_reminders_are_rate_limited(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("report_error", [False, True], ids=["acknowledged", "report-error"])
 def test_finalizing_job_stays_in_heartbeat_until_outcome_report_returns(tmp_path, report_error):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client)
     accepted = MagicMock(spec=JobHandleSpec)
     accepted.poll.return_value = JobReturnCode.SUCCESS
     waiter_entered = threading.Event()
@@ -4336,9 +4336,9 @@ def test_transient_observation_error_preserves_normal_cj_recovery(tmp_path, capl
 
 
 def test_observation_error_preserves_the_stop_grace(tmp_path, clock):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     client.cell.get_fqcn.return_value = "site-1"
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     accepted = MagicMock(spec=JobHandleSpec)
     accepted.poll.return_value = JobReturnCode.SUCCESS
     second_wait = threading.Event()
@@ -4391,10 +4391,10 @@ def test_observation_error_preserves_the_stop_grace(tmp_path, clock):
 
 @pytest.mark.parametrize("raises", [False, True], ids=["ineffective-stop", "stop-error"])
 def test_repeated_stop_retries_a_finished_terminate_after_an_observation_error(tmp_path, clock, raises):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     client.cell.get_fqcn.return_value = "site-1"
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     resources = MagicMock()
     observer_alive = threading.Event()
 
@@ -4446,10 +4446,10 @@ def test_repeated_stop_retries_a_finished_terminate_after_an_observation_error(t
 
 @pytest.mark.parametrize("stopped", [False, True], ids=["exits-by-itself", "stopped-by-the-server"])
 def test_failed_launch_outcome_is_mapped_after_late_completion(tmp_path, stopped):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     client.cell.get_fqcn.return_value = "site-1"
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     resources = MagicMock()
 
     def terminate(adapter, attempt):
@@ -4488,9 +4488,9 @@ def test_failed_launch_outcome_is_mapped_after_late_completion(tmp_path, stopped
 
 @pytest.mark.parametrize("status", [ClientStatus.STARTING, ClientStatus.STARTED, ClientStatus.STOPPED])
 def test_exit_during_a_blocked_terminate_is_not_released_before_the_terminate_returns(tmp_path, clock, status):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     client.cell.get_fqcn.return_value = "site-1"
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     resources = MagicMock()
     first_stop = threading.Event()
     finish_first_stop = threading.Event()
@@ -4548,9 +4548,9 @@ def test_exit_during_a_blocked_terminate_is_not_released_before_the_terminate_re
 
 @pytest.mark.parametrize("blocked", ["cancel", "observation"])
 def test_heartbeat_returns_while_the_backend_is_blocked(tmp_path, blocked):
-    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
     client.cell.get_fqcn.return_value = "site-1"
-    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    executor = JobExecutor(client)
     resources = MagicMock()
     cancellation_entered = threading.Event()
     release_cancel = threading.Event()

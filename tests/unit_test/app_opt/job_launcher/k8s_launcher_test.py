@@ -2024,7 +2024,7 @@ class TestK8sJobLauncherLaunchJob:
         launcher, mock_api = self._setup(patches, pending_timeout=120)
         mock_api.read_namespaced_pod.return_value = _make_resource_pending_pod()
         mock_time.time.return_value = 0.0
-        executor = JobExecutor(client=MagicMock(), startup="startup")
+        executor = JobExecutor(client=MagicMock())
         run = register_run(executor, _JOB_UUID, status=ClientStatus.STARTING)
 
         def stop():
@@ -4324,7 +4324,7 @@ def _monitor_cj(handle, tmp_path, stopped=False):
     from tests.client_executor_test_utils import register_run, registered_jobs, report_end, run_monitor, stub_launches
 
     client, ctx = MagicMock(), _make_launch_fl_ctx()
-    executor = JobExecutor(client, "startup")
+    executor = JobExecutor(client)
     executor.max_cj_restart_failures = 3
     register_run(executor, "job-1", handle, status=ClientStatus.STARTED, launcher=Mock(), stop_requested=stopped)
     replacement = MagicMock(spec=JobHandleSpec)

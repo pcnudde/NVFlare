@@ -265,7 +265,7 @@ def test_lost_docker_start_response_retains_owner_until_cleanup(
         from tests.client_executor_test_utils import LaunchAttempt
 
         client = SimpleNamespace(token="token", token_signature="signature", ssid="ssid")
-        executor = JobExecutor(client, p.workspace.get_startup_kit_dir())
+        executor = JobExecutor(client)
         p.context.set_prop(FLContextKey.ARGS, SimpleNamespace(set=[]), sticky=False)
         args = dict(p.context.get_prop(FLContextKey.JOB_PROCESS_ARGS))
         args.update(

@@ -79,7 +79,7 @@ class ClientEngine(ClientEngineInternalSpec, StreamableEngine):
         self.client_name = client.client_name
         self.args = args
         self.rank = rank
-        self.client_executor = JobExecutor(client, os.path.join(args.workspace, "startup"))
+        self.client_executor = JobExecutor(client)
         self.admin_agent = None
         self.aux_runner = AuxRunner(self)
         self.object_streamer = ObjectStreamer(self.aux_runner)

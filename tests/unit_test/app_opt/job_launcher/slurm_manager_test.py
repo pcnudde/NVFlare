@@ -877,7 +877,7 @@ def test_real_slurm_handle_cancel_observation_fits_default_parent_cleanup_bound(
     ]
     adapter.accounting_id = _query(LookupStatus.FOUND, _record(state="CANCELLED"))
     handle = manager.launch(_plan(tmp_path))
-    executor = JobExecutor(MagicMock(), str(tmp_path / "startup"))
+    executor = JobExecutor(MagicMock())
     assert executor.job_launch_cleanup_timeout == handle.poll_interval == 10.0
     run = register_run(executor, "job-1", handle, client=executor.client, workspace=str(tmp_path), fl_ctx=MagicMock())
 
