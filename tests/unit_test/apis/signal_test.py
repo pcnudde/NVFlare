@@ -19,6 +19,7 @@ import time
 
 import pytest
 
+from nvflare.apis import signal as signal_module
 from nvflare.apis.signal import Signal
 from nvflare.apis.utils.decomposers import flare_decomposers
 from nvflare.fuel.utils import fobs
@@ -67,6 +68,12 @@ def _observe_untriggered(monkeypatch, signal):
 
     monkeypatch.setattr(Signal, "triggered", property(triggered))
     return found
+
+
+def _hold(condition, acquired, release):
+    with condition:
+        acquired.set()
+        release.wait()
 
 
 def _fobs_round_trip(signal):
@@ -204,3 +211,32 @@ def test_signal_with_blocked_waiter_copies_to_independent_signal(monkeypatch, ma
         assert waiter.triggered is True
         assert waiter.returned_at - triggered_at < WAKE_BOUND
         assert (signal.value, clone.value) == ("original", "clone")
+
+
+def test_fork_hook_replaces_condition_held_by_thread_that_the_child_does_not_have(monkeypatch):
+    held_at_fork = threading.Condition()
+    monkeypatch.setattr(Signal, "_cond", held_at_fork)
+    signal = Signal()
+    found_untriggered = _observe_untriggered(monkeypatch, signal)
+    acquired = threading.Event()
+    release = threading.Event()
+
+    with ThreadGroup(release, _ReleaseWaiters(signal)) as group:
+        group.start(_hold, held_at_fork, acquired, release)
+        assert acquired.wait(WAIT_TIMEOUT), "condition was not acquired"
+
+        signal_module._renew_condition_after_fork()
+
+        assert Signal._cond is not held_at_fork, "child would block on the condition held at fork"
+
+        waiter = _Waiter(group, signal)
+        assert found_untriggered.wait(WAIT_TIMEOUT), "waiter did not start waiting"
+
+        triggered_at = time.monotonic()
+        signal.trigger("stop")
+        waiter.join()
+
+        assert waiter.triggered is True
+        assert waiter.returned_at - triggered_at < WAKE_BOUND
+        assert signal.value == "stop"
+        assert not release.is_set()

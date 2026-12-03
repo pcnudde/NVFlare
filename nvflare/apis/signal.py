@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import threading
 import time
 from typing import Optional
@@ -85,3 +86,13 @@ class Signal:
             return self._parent.triggered
         else:
             return False
+
+
+def _renew_condition_after_fork():
+    # Only the forking thread survives. A thread that was inside trigger or wait would
+    # leave the shared condition locked in the child, with nobody left to release it.
+    Signal._cond = threading.Condition()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_renew_condition_after_fork)
