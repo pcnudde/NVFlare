@@ -119,7 +119,7 @@ request with one of these topics is rejected as an unknown command:
 
 The admin commands ``check_status``, ``abort``, ``abort_job`` and ``shutdown``,
 the heartbeat a server job sends to its parent, and the ``EventType.ABORT_TASK``
-event are unchanged.
+event are kept.
 
 Constants removed from ``nvflare.apis.fl_constant``:
 
@@ -131,13 +131,16 @@ Constants removed from ``nvflare.apis.fl_constant``:
 - ``ReservedTopic`` loses ``ABORT_ASK``.
 - ``RunProcessKey`` loses ``LISTEN_PORT`` and ``CONNECTION``.
 - ``FLContextKey`` loses ``SNAPSHOT``.
+- ``ConfigVarName`` loses ``DEAD_CLIENT_CHECK_LEAD_TIME``. The job setting
+  ``dead_client_check_lead_time`` is ignored (see
+  :ref:`job_lifecycle_behavior_changes`).
 
 The ``delete_workspace`` admin command was disabled: the server never
 registered it, so no admin command goes away. Its handler and its entry in
 ``nvflare.security.security.COMMAND_CATEGORIES`` are removed. An authorization
 policy that still names the ``delete_workspace`` right stays valid; no command
 checks that right. The ``train.delete_run`` request that a client site handles
-is unchanged.
+is kept.
 
 ``RunStatus`` (``nvflare.apis.job_def``) loses ``APPROVED``. No FLARE code
 set or read this status.
@@ -159,6 +162,23 @@ method ``get_client_name_from_token``, and ``ServerEngine`` no longer
 implements it. No FLARE code called it. Identify a client by its name: call
 ``get_clients()`` and match on ``Client.name``. An engine class that still
 defines the method keeps working.
+
+``ServerEngineSpec`` also loses the abstract methods
+``sync_clients_from_main_process`` and ``update_job_run_status``, and
+``ServerEngine`` no longer implements them. They were steps of the server
+job process itself, and nothing calls them. A server job now takes its
+participants with ``ServerEngine.set_job_participants(reply)`` from the
+reply to its ``get_clients`` request, and the job process reports the end
+of its run to its parent itself. An engine class that still defines the two
+methods keeps working. The spec gains ``get_client_disconnect_time`` (see
+:ref:`job_lifecycle_behavior_changes`).
+
+``WFCommSpec`` (``nvflare.apis.wf_comm_spec``) and ``WFCommServer`` lose
+``process_dead_client_report`` and ``client_is_active``, and ``ServerRunner``
+loses ``handle_dead_job``. The server job keeps the clients that it has lost
+in one place for the whole job instead of one list for each workflow. Read
+them with ``get_client_disconnect_time``, which a controller, ``WFCommSpec``
+and the server engine have.
 
 ``CellChannelTopic`` (``nvflare.fuel.f3.cellnet.defs``) loses
 ``REPORT_JOB_FAILURE``, the 2.9 name of the topic on which a client site
@@ -271,6 +291,23 @@ could reach:
   ``AdminCommands.register_command`` are removed. A subclass that still defines
   ``abort_task`` keeps working; nothing calls it. ``JobExecutor`` also loses
   ``_get_job_launcher``, which nothing called.
+- ``ClientExecutor.abort_app(job_id)`` is replaced by the abstract
+  ``stop_job(job_id, reason)``: it records the stop and returns at once, with
+  whether a run is registered. A custom ``ClientExecutor`` must implement it.
+  ``abort_app`` of ``ClientEngineInternalSpec``, ``ClientEngine`` and
+  ``SimulatorParentClientEngine`` becomes ``stop_job(job_id, reason)`` as
+  well. ``JobExecutor.get_status`` and the ``JobExecutor.run_processes`` dict
+  are removed; use ``check_status(job_id)`` and ``get_run_processes_keys()``.
+- ``notify_job_status`` of ``ClientEngineInternalSpec``, ``ClientEngine`` and
+  ``JobExecutor`` takes ``(job_id, job_status, launch_id, version, body)`` and
+  returns the answer for the client job (was ``(job_id, job_status)``, without
+  a return value). ``ClientAppRunner.notify_job_status`` is removed.
+- The client job option ``app_runner_timeout`` (``--set``) and the ``time_out``
+  argument of ``ClientAppRunner`` are removed. They had no effect.
+- ``FederatedClientBase`` loses the attributes ``client_runner`` and
+  ``heartbeat_done``; ``Communicator.heartbeat_done`` stays.
+- ``nvflare.private.fed.client.client_executor`` loses
+  ``REPORTABLE_JOB_FAILURES``.
 - ``nvflare.private.defs`` loses ``TrainingTopic.START``, ``ABORT_TASK``,
   ``SET_JOB_ID`` and ``ALLOCATE_RESOURCE``, ``RequestHeader.CONTROL_COMMAND``,
   ``ControlCommandTopic`` and ``ControlCommandName``.
@@ -305,6 +342,29 @@ could reach:
   runner records how its run ended. ``FederatedServer`` has one in its
   ``end_cause`` attribute. ``ServerRunner.run`` no longer raises for a run that
   failed, and the ``fl_ctx`` argument of ``ServerRunner.abort`` is optional.
+- ``FederatedServer.abort_run``, ``stop_run_engine_cell`` and
+  ``_send_parent_heartbeat``, ``ServerEngine.ask_to_stop`` with the attribute
+  ``asked_to_stop``, and ``ServerEngineInternalSpec.ask_to_stop`` are removed.
+  To stop the run of a server job process call
+  ``FederatedServer.stop_run(outcome, reason, detail)``; it can be called from
+  any thread, also before the run starts.
+- ``nvflare.private.fed.server.server_commands.AbortCommand`` and
+  ``ServerCommandAgent.asked_to_stop`` are removed. ``ServerCommandAgent``
+  handles the ``abort`` of a server job itself and answers at once (was: the
+  string ``Aborted the run``, after waiting up to 30 seconds for the run to
+  stop).
+- ``ServerAppRunner`` loses ``sync_up_parents_process`` and
+  ``update_job_run_status``. ``SimulatorServerAppRunner`` is removed; use
+  ``ServerAppRunner``. ``SimulatorServerEngine`` no longer overrides
+  ``sync_clients_from_main_process`` and ``update_job_run_status``.
+- ``ServerAppRunner.start_server_app`` raises a failure to its caller and no
+  longer sets the sticky ``FLContextKey.FATAL_SYSTEM_ERROR``, logs the failure
+  or reports it (was: all three, then raised it again). The caller records it
+  with ``FederatedServer.stop_run``.
+- ``BaseServer.handlers`` is removed, with the ``handlers`` constructor
+  argument of ``BaseServer``, ``FederatedServer`` and ``SimulatorServer``. A
+  caller that passes ``handlers``, or a later argument by position, must drop
+  it.
 - ``CPTaskService`` (``nvflare.private.fed.task_worker.task_service``, new
   in 2.10) no longer has the class attribute ``closed_unknown_cancel_ok``
   of pre-release versions. Every task service settles a cancel of an unknown
@@ -356,16 +416,88 @@ Operators and site configuration
 - A job in which the task monitor of a workflow fails ends
   ``FINISHED:EXECUTION_EXCEPTION`` (was: the job did not end).
 - The server ends a job when a task data filter at a client raises
-  ``UnsafeJobError`` (was: that client ended its own run and sent no result).
-- On sites that run client jobs as processes or Docker containers, the site
-  reports the exit code of a client job (101 to 104) to the server as it is.
-  Before, a site that read one of these codes from the exit status of the
-  process handled it like exit code 1: the server was told 104 when the
-  client job had not checked in yet and 101 otherwise. The server acts on
-  the reported code as before, so the final status of such a job can differ.
-  A client job that exits with the unsafe component code (102) or the
-  configuration error code (103) is not started again by the client job
-  restart, which is new in 2.10.
+  ``UnsafeJobError`` on a task that the server job issued (was: that client
+  ended its own run and sent no result). For a task that a client job gets
+  from another client job, see the entry under "Executors, filters and
+  widgets".
+- A client site tells the server how the run of its client job ended, as an
+  outcome and a reason. It takes them from the report that the client job
+  sends to its client parent when its run ends. The exit code of the client
+  job counts only when it ended without that report and the site did not
+  stop it: 102 is reported as ``unsafe_job``, 103 as ``config_error``, 104
+  and 9 as ``infra_lost`` and any other code, also 0, as ``crashed``. Sites
+  that run client jobs as processes or Docker containers read the codes 101
+  to 104 from the exit status as they are. Before, the site reported the
+  exit code; a site that read 101 to 104 from the exit status handled it
+  like exit code 1, and for 1 the server was told 104 when the client job
+  had not checked in yet and 101 otherwise. A client job that exits with 0
+  without having reported the end of its run counts as failed (was: a
+  normal end). The final status of such jobs can differ.
+- The client job restart (new in 2.10) starts a new client job only for one
+  that ended without a report with exit code 1, 101 or 104, or that reported
+  a failed start (``boot_failed``) or a lost task execution
+  (``task_interrupted``). A client job that reported any other end, also a
+  fatal system error, an unsafe job or a job configuration error, is not
+  replaced, whatever its exit code.
+- New client site setting ``client_job_end_timeout``
+  (``ConfigVarName.CLIENT_JOB_END_TIMEOUT``; seconds, default 300; in the
+  ``local/resources.json`` or ``fed_client.json`` of the site, or
+  ``NVFLARE_CLIENT_JOB_END_TIMEOUT`` in the environment of the client). When
+  the server stops a client job that has already reported the end of its
+  run, the client kills it no earlier than this long after that report, so
+  that its ``END_RUN`` handlers and its log and result upload can finish
+  (was: 10 seconds after the stop request). A client job that has checked
+  in and has not reported is killed 10 seconds after the stop request, and
+  one that has not checked in at once, as before. The value must be finite
+  and not negative; the client does not start otherwise.
+- A client records a stop that the server requests for a client job, for
+  example for ``abort_job``, and answers it at once. The client job is told
+  to stop and is killed when its time is over, so the answer no longer means
+  that the client job is gone (was: the answer came when the client job had
+  ended or had been killed, up to 10 seconds later).
+- ``check_status client`` shows a job as ``cleanup pending (age Ns)`` after
+  a stop, and as ``observation pending (age Ns)`` otherwise, while the client
+  cannot confirm with its job launcher that the client job is gone (new in
+  2.10). The site keeps the resources of the job until then.
+- The NVFlare version of a client job must have the same ``major.minor`` as
+  the version of the client that starts it; versions without a
+  ``major.minor`` lead, such as untagged builds, must be equal. A client job
+  of another version, or one that does not state its version, is rejected,
+  killed and reported to the server as failed (``version_mismatch``).
+  Rebuild the job images of sites that run client jobs in containers when
+  the client is upgraded.
+- A client job ends its run when its client parent answers that it does not
+  track it: the client was restarted, or it has started a newer client job
+  for the job. A client job tells its parent its status again after every
+  reconnection. A client job whose parent process is gone, or does not
+  track it, has 10 seconds to end. After that it is forced to exit with
+  exit code 101, also when its ``END_RUN`` handlers or its result upload
+  have not finished (was: no limit).
+- ``notify_cp_retry_timeout`` in the job configuration (default 15 seconds)
+  also limits how long a client job waits for the connection to its client
+  parent before a status notification, and how long it repeats the report of
+  the end of its run (was: that report was sent once).
+- ``check_engine_frequency`` in ``fed_server.json`` (default 3 seconds) only
+  sets how often a server job asks its parent whether the run should go on.
+  A server job notices the end of its run at once (was: up to that many
+  seconds later). The first request to the parent is sent that many seconds
+  after the run starts (was: at once).
+- When the server process that started a server job is gone, the workflow
+  gets the abort signal and the run has at most 10 seconds for
+  ``ABOUT_TO_END_RUN`` and ``END_RUN`` before the process exits (was: the
+  workflow got no abort signal and the process ended about 6 to 10 seconds
+  later; a loss of the parent before the run started was ignored).
+- Simulator: when the server run has ended before the simulator starts the
+  clients, for example because it failed as it started, the clients are not
+  started and the simulator returns the status of the server run (was: the
+  clients were started for a run that had ended, or the simulator reported
+  ``Could not start the Server App.`` and returned 2). A simulator run
+  returns up to 3 seconds sooner after its server run ended.
+- A job process no longer calls ``stop()`` on its runner when it shuts down
+  normally. A client job that ends normally no longer logs
+  ``Client is stopping ...`` after its run. When the client parent stops a
+  client job, the job log shows the reason of the stop (was:
+  ``Received command to abort job``).
 - The client setting ``heart_beat_interval`` is used as given, with a minimum
   of 1 second. Before, the client waited ``2 * int(interval / 2)`` seconds:
   3 acted as 2, and a value below 2 sent heartbeats without a pause. A client
@@ -511,6 +643,45 @@ Workflows and controllers
   before the ``TIMEOUT`` of the relay (was: ``TIMEOUT``, or no end).
   ``broadcast_forever`` no longer ends when one target that never answered
   is lost; it ends ``CLIENT_DEAD`` when all its targets are lost.
+- ``dead_client_check_lead_time`` in the job configuration is ignored. A
+  task whose remaining clients are all lost ends ``CLIENT_DEAD`` at the next
+  check of the task monitor (was: not before the task was 30 seconds old).
+- The server job keeps the clients that it has lost in one place for the
+  whole job, not for each workflow. A client that was lost during one
+  workflow is still lost in the next, and ``get_client_disconnect_time``
+  gives the same answer in every workflow. ``CLIENT_DISCONNECTED`` and
+  ``CLIENT_RECONNECTED`` are fired once for each such change of a client in
+  the job, also while no workflow is running.
+- ``FLContextKey.DISCONNECTED_CLIENT_NAME`` and ``RECONNECTED_CLIENT_NAME``
+  are set only in the context of their ``CLIENT_DISCONNECTED`` or
+  ``CLIENT_RECONNECTED`` event (were sticky): read them in the event
+  handler. Both events are fired on a thread of the server job with a new
+  context, so ``CLIENT_RECONNECTED`` has no peer context (was: the context
+  of the client request that revived the client).
+- When a job loses clients that its site policy needs (``min_clients``,
+  ``mandatory_clients``, or every client), the ``FATAL_SYSTEM_ERROR`` event
+  text names the violation: ``Aborting job due to deployment policy
+  violation: <violation>`` (was: the same text without the violation). The
+  event is fired before the ``CLIENT_DISCONNECTED`` of the loss that caused
+  it (was: after it). The stop of the run is recorded before either event
+  is fired, so a handler can see them while the run is ending.
+- ``dead_client_grace_period`` in the job configuration acts as at least 30
+  seconds for a client that the server suspects to be lost. This includes
+  the 0 that ``fail_fast=True`` of the job API sets (was: the value was
+  used as given; with 0 the client was lost at the next check).
+- A request from the job process of a suspected client postpones the loss
+  of that client by ``dead_client_grace_period``; the suspicion stays until
+  the server withdraws it (was: the request took the client off the watch
+  list). Every authenticated request counts, also any aux message (was:
+  task requests, results, the runner sync, the job heartbeat and the task
+  check).
+- The server job logs these changes with a plain logger. The
+  ``WARNING_LOG_AVAILABLE`` and ``ERROR_LOG_AVAILABLE`` events are no longer
+  fired for a dead-client report and for the lines ``All clients are dead``,
+  ``Alive clients N < required min`` and ``Required client(s) dead``, so
+  ``show_errors`` does not list them. The violation is in the
+  ``FATAL_SYSTEM_ERROR`` event text and in the error that the server runner
+  logs for that event.
 - A task that the task monitor of a workflow cannot evaluate ends ``ERROR``.
   The first such failure is a system panic: ``FATAL_SYSTEM_ERROR`` is fired
   and the job ends ``FINISHED:EXECUTION_EXCEPTION``. The monitor keeps
@@ -524,7 +695,9 @@ Workflows and controllers
   starts (was: components saw ``START_RUN`` and nothing else).
 - A server run that is stopped before it starts fires no ``START_RUN``,
   ``ABOUT_TO_END_RUN`` or ``END_RUN``. The clients are still told to end the
-  run.
+  run. When the stop came before the server job got its participants, the
+  server job sends nothing to the clients; the server parent process stops
+  the client jobs.
 - After a system panic in a ``START_RUN`` handler of the server job no
   workflow is started, so ``START_WORKFLOW`` and ``END_WORKFLOW`` are not
   fired.
@@ -545,9 +718,49 @@ Executors, filters and widgets
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 - An ``UnsafeJobError`` from a task data filter no longer makes the client
-  job end its own run. The client job submits an ``UNSAFE_JOB`` result for
-  the task, as it does for an executor and for a task result filter, and the
-  server ends the job.
+  job end its own run for a task issued by the server job. The client job
+  submits an ``UNSAFE_JOB`` result for the task, as it does for an executor
+  and for a task result filter, and the server ends the job.
+- On a task that the server job did not issue (a task that another client
+  job sends directly, or one that is pulled from a parent client job), an
+  ``UnsafeJobError`` from a task data filter, an executor or a task result
+  filter ends the run of the client job once the task is answered
+  ``UNSAFE_JOB``. ``ABORT_TASK`` is fired with ``RUN_ABORT_REQUESTED`` true,
+  the site reports the end with the reason ``unsafe_job`` and the server
+  ends the job (was: only a task data filter ended the run, and the server
+  was not told; after an executor or a task result filter the run went on).
+  A later direct task to a site that has rejected the job is refused and
+  ends its run as well.
+- A failure that escapes the task loop of a client job, also ``SystemExit``
+  or ``KeyboardInterrupt`` raised by executor code, ends the run as a
+  failure of the site. The client job reports it, runs its end sequence and
+  exits through its normal path, and it is not started again (was: the
+  client job ended without the site being reported as failed, and an exit
+  request ended the process without its normal cleanup).
+- A system panic in a client job (``system_panic()``, which fires
+  ``FATAL_SYSTEM_ERROR``) ends the run as a failure of the site. The client
+  job reports it to its client parent, and the site tells the server at once
+  that the run failed, with the reason ``fatal_system_error`` (was: the
+  client job ended its own run and the site reported a normal end). The
+  process still exits with code 0, and the client job is not started again.
+  The final status of such a job can differ. Check components that call
+  ``system_panic()`` on a client.
+- ``sys.exit()`` or ``KeyboardInterrupt`` raised while a client job starts,
+  for example in a component constructor, ends the process with exit code
+  101 after the normal process cleanup (was: the process left with the code
+  given to ``sys.exit``, without that cleanup).
+- A client job reports the end of its run to its client parent before its
+  ``ABORT_TASK``, ``ABOUT_TO_END_RUN`` and ``END_RUN`` handlers run, and the
+  site tells the server about a failed run while the client job process
+  still exists. The server can act on the failure while these handlers run;
+  they have ``client_job_end_timeout`` to finish.
+- On a client site, ``AFTER_JOB_LAUNCH`` is fired on the thread that
+  monitors the run of the job (was: on the thread that handled the start
+  request). ``JOB_COMPLETED`` is now also fired, without an
+  ``AFTER_JOB_LAUNCH`` before it, for a job whose first launch failed after
+  the start request was answered. ``JOB_COMPLETED`` follows the report of
+  the outcome to the server, which is repeated when the server cannot be
+  reached, so it can come up to about 20 seconds later.
 - A task result that the client job cannot send, for example because it
   cannot be serialized, is replaced by an ``EXECUTION_EXCEPTION`` result for
   that task, and the client job goes on (was: the client job ended and the
@@ -614,6 +827,53 @@ Job launchers, job handles and task launchers
   ``add_task_job()`` raises ``RuntimeError`` once that shutdown has begun.
   ``ClientSlurmJobLauncher`` no longer has the ``_task_service`` attribute and
   no longer shuts its task service down itself.
+- A client site calls ``launch_job()`` of a job launcher on the thread that
+  monitors the run of the job, for the first launch and for every
+  replacement (was: on the thread that handled the start request). The
+  start request is answered when the launcher has published or returned a
+  job handle, or after 10 seconds without one. An error that
+  ``launch_job()`` raises before a handle exists still fails the start
+  request while the request waits; later it is reported to the server as
+  the outcome of the client job (``launch_failed``). A launcher that waits
+  for its runtime gives the handle to ``publish_job_handle()`` before it
+  waits.
+- When ``launch_job()`` of a job launcher raises on a client site, or
+  returns no handle, before a job handle was published, the error reply to
+  the start request reads ``NVFLARE_ERROR: Start job execution exception:
+  RuntimeError: job <job id>: launch failed: <ErrorType>: <text>.`` (was:
+  ``... exception: <ErrorType>: <text>.``). With secure logging
+  (``NVFLARE_SECURE_LOGGING``) the reply names ``RuntimeError`` instead of
+  the exception class of the launcher.
+- A client site can call ``terminate()`` of a job handle more than once: it
+  repeats the call after the ``poll_interval`` of the handle (10 seconds
+  when the handle has none) while the runtime has not ended. Make
+  ``terminate()`` safe to repeat. The private handle hook
+  ``_terminate_for_heartbeat_cleanup`` is no longer called; ``terminate()``
+  is the only way a site ends a client job. A Slurm client job that the
+  site stops because the server no longer runs its job therefore ends with
+  ``JobReturnCode.ABORTED`` (9; was 104).
+- A custom job launcher must pass the ``--set`` options of the job command
+  (``JobProcessArgs.OPTIONS``) to the client job unchanged. They carry
+  ``cj_launch_id``, the id of the launch (new in 2.10). A client job that
+  is started without it is not tracked by its client parent and ends its
+  run at its first status notification.
+- A server job process exits with code 101 when its run failed, and when a
+  failure followed a run that had completed (was 0, except for a failure
+  while the process started).
+- A server job process exits right after its end sequence. It no longer
+  stays for up to 6 more seconds (a 3 second loop tick and a 3 second
+  shutdown sleep). A custom job launcher must not rely on the process
+  outliving its last workflow.
+- A client job process exits right after its end sequence (was: after a
+  fixed 3 second wait). Non-daemon threads that job components left running
+  get 2 seconds to end before a job process is forced to exit (was: forced
+  exit at once).
+- A job process stops its run when the process that started it exits. A
+  custom launcher must keep that process alive for as long as the job
+  process, or run the job process in its own pid namespace (parent pid 0,
+  as the first process of a container), where the parent is not watched.
+  For a server job this now also holds while it boots (was: a parent that
+  exited before the run started was not noticed).
 
 Engines, job stores and schedulers
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -654,6 +914,12 @@ Engines, job stores and schedulers
   ``JobMetaKey`` members that a submitted job definition can set, and
   ``sanitize_submitted_job_meta(meta)``, which removes the other members
   from a meta.
+- ``ServerEngineSpec`` (``nvflare.apis.server_engine_spec``) gains
+  ``get_client_disconnect_time(client_name)``: the time at which a client of
+  the running job was lost, ``None`` while it is not lost. The method is not
+  abstract and returns ``None`` by default. The ``CLIENT_DEAD`` rule of the
+  task monitor and ``get_client_disconnect_time`` of a controller read it,
+  so a custom server engine that runs workflows should implement it.
 
 Messages between FLARE processes
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -665,9 +931,66 @@ read these messages.
 - Client to server, ``heart_beat``: the payload of every heartbeat carries
   the ``site_config`` of the client. A heartbeat whose token is registered
   to another client name is answered with a communication error. The client
-  reads the ``abort_jobs`` header of a reply before its return code.
-- Client to server, ``report_job_failure``: the ``code`` from a process or
-  Docker site is the exit code of the client job when that is 101 to 104.
+  reads the ``abort_jobs`` header of a reply before its return code. An
+  ``abort_jobs`` value that is not a list of job ids is ignored with a
+  warning (was: the heartbeat was logged as failed and sent again after 5
+  seconds).
+- Client to server, ``report_job_failure``: the payload carries ``outcome``
+  (``completed``, ``aborted`` or ``execution_exception``), ``reason`` (a
+  reason code such as ``run_ended``, ``stop_requested``, ``unsafe_job`` or
+  ``crashed``; was a text), ``detail`` and ``final``. ``code`` is derived
+  from the outcome and the reason. A failure that is final while the client
+  job process still exists is sent at once with ``final: false``. The last
+  message of a run has ``final: true`` and is sent up to three times when
+  the server cannot be reached.
+- Server job to its parent, ``heartbeat``: sent as a request (was: without
+  a reply), every ``check_engine_frequency`` seconds while the run goes on.
+  A ``stop`` in the reply payload tells the server job to stop its run:
+  ``stop_requested``, or another value when the parent does not track the
+  job. ``detail`` has the text.
+- Server job to its parent, ``get_clients``: the request carries the header
+  ``nvflare_version``. It is sent once the connection to the parent exists
+  and is repeated for up to 30 seconds. A ``stop`` in the reply payload
+  means that the run is not started, and an ``INVALID_REQUEST`` reply ends
+  the server job.
+- Server job to its parent, ``update_run_status``: sent as a request and
+  repeated until the parent answers it (was: once, without a reply). The
+  payload is the cause that ended the run (``outcome``, ``reason``,
+  ``detail``, ``time``) and ``execution_error`` (was: ``execution_error``
+  only). It is not sent for an end that the parent caused itself.
+- Server to server job, ``abort``: the request can carry the header
+  ``reason``. It is answered at once with the payload
+  ``{"outcome": ..., "reason": ...}`` (was: the string ``Aborted the run``,
+  when the run had stopped or 30 seconds had passed). An ``abort`` that
+  arrives before the run starts is kept, and the run is skipped.
+- Server to client, ``train.abort``: the request can carry the header
+  ``reason``. The reply is immediate and does not mean that the client job
+  has ended.
+- Server to client, ``train.start_job``: an OK reply means that the launch
+  of the client job is accepted, not that the job launcher has returned. A
+  launch that fails afterwards is reported with ``report_job_failure``. A
+  request for a job that is still registered on the site is always answered
+  with an error (was: ``Client app already started.`` for a client job that
+  had checked in).
+- Server to client, ``train.start_job`` for a job whose app is not deployed
+  on the site: the reply is ``NVFLARE_ERROR: Start job execution exception:
+  RuntimeError: Client app does not exist. Please deploy it before starting
+  client..`` (was: ``NVFLARE_ERROR: Client app does not exist. Please deploy
+  it before starting client.``), and the resources that the site allocated
+  for the request are freed (was: they stayed allocated).
+- Server to client, ``train.delete_run``: a job id that is not a valid job
+  id (``nvflare.apis.job_def.is_valid_job_id``) is answered
+  ``NVFLARE_ERROR: invalid job id``.
+- Client parent to client job, ``abort``: the payload is
+  ``{"reason": ...}`` (was empty).
+- Client job to its client parent, ``train.notify_job_status``: the request
+  carries the headers ``cj_launch_id`` and ``nvflare_version``, and for the
+  status ``STOPPED`` its body is the cause that ended the run (``outcome``,
+  ``reason``, ``detail``). The reply body is ``{"ack": ..., "detail": ...}``
+  with ``ack`` one of ``accepted``, ``not_tracked`` and ``rejected``. The
+  client job repeats a notification that is not answered, for up to
+  ``notify_cp_retry_timeout`` seconds, and sends its last status again after
+  a reconnection to the client parent.
 - Client job to server job, ``get_task``: a request that reaches a server
   job before its runner exists is answered with the ``__try_again__`` task
   and a wait of 1 second (was: an error reply).
