@@ -118,6 +118,7 @@ from nvflare.private.fed.server.job_record import (
     Tick,
     WatchFailed,
     boot_action,
+    sj_exit_was_observed,
 )
 from nvflare.private.fed.server.job_roster import Liveness, RosterReason
 from nvflare.private.fed.utils.end_cause import EndOutcome
@@ -461,14 +462,23 @@ class JobRunner(FLComponent):
             meta = cause.to_meta()
         if not job_manager.transition_status(job_id, _LEFT_UNFINISHED, cause.status, fl_ctx, extra_meta=meta):
             return
-        kept = f"; its run folder {run_dir} is kept" if run_dir else ""
-        self.logger.info(f"{found}: published as {cause.status.value} ({why}){kept}")
-        if run_dir:
+        published = f"{found}: published as {cause.status.value} ({why})"
+        # Only an exit that the server parent of the job saw rules out a server job process that still runs.
+        # Such a process needs the credential of the job to reach this server, which then tells it to stop.
+        sj_exited = action.kind is BootKind.PUBLISH and sj_exit_was_observed(job.meta)
+        if not run_dir:
+            self.logger.info(published)
+        elif sj_exited:
+            self.logger.info(f"{published}; its run folder {run_dir} is kept without the job credential")
             try:
-                # No job process that this server owns needs the credential of the job.
                 remove_job_cert(run_dir)
             except Exception as e:
                 self._log_failure(f"job {job_id}: cannot remove the job credential from {run_dir}", e)
+        else:
+            self.logger.info(
+                f"{published}; its run folder {run_dir} is kept as it is: "
+                "a server job process that still runs is told to stop when it connects"
+            )
 
     def _is_stored(self, job_id: str, fl_ctx: FLContext) -> bool:
         try:

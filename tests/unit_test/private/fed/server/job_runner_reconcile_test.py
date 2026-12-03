@@ -74,6 +74,9 @@ ARCHIVE = JobMetaKey.ARCHIVE.value
 EXIT_SEEN = SJExit(code=0, time=1.0).to_meta(None)
 EXIT_PRESUMED = SJExit(code=None, time=1.0, presumed=True).to_meta(None)
 
+CREDENTIAL = (b"cert", b"key")
+STAYS_FOR_SERVER_JOB = "is kept as it is: a server job process that still runs is told to stop when it connects"
+
 
 @pytest.fixture
 def start_server(tmp_path, monkeypatch):
@@ -122,8 +125,14 @@ def _leave_run_folder(rig, job_id):
     run_dir = Path(rig.run_dir(job_id))
     run_dir.mkdir(parents=True)
     (run_dir / "log.txt").write_text("log")
-    write_job_cert(str(run_dir), b"cert", b"key")
+    write_job_cert(str(run_dir), *CREDENTIAL)
     return run_dir
+
+
+def _credential(run_dir):
+    """The credential of a job in its run folder, as (certificate, key); None when the folder holds none."""
+    found = find_job_cert(str(run_dir))
+    return tuple(Path(path).read_bytes() for path in found) if found else None
 
 
 def _archived(rig, job_id, component=WORKSPACE):
@@ -146,6 +155,7 @@ class Left:
     sj_exit: Optional[dict]
     does: BootKind
     archive_after: Optional[dict] = None  # the archive entry afterwards, when it is not the one that was left
+    keeps_credential: bool = True  # whether a run folder that is left still holds the credential of the job
 
     def meta(self, rig):
         meta = {SJ_EXIT: self.sj_exit}
@@ -167,10 +177,33 @@ LEFT = [
     Left("unknown archive state", {"state": "half", "detail": ""}, "stored", EXIT_SEEN, BootKind.ABANDON),
     Left("no end cause", _archive(ArchiveState.NONE), "none", EXIT_SEEN, BootKind.ABANDON),
     Left("unusable end cause", _archive(ArchiveState.STORED), "unusable", EXIT_SEEN, BootKind.ABANDON),
+    Left("claimed and nothing more", _archive(ArchiveState.NONE), "none", None, BootKind.ABANDON),
     Left("archive stored", _archive(ArchiveState.STORED), "stored", None, BootKind.RESUME, _archive(ArchiveState.DONE)),
     Left("archive done", _archive(ArchiveState.DONE), "stored", None, BootKind.RESUME),
-    Left("archive skipped", _archive(ArchiveState.SKIPPED, "no folder"), "stored", EXIT_SEEN, BootKind.PUBLISH),
-    Left("archive failed", _archive(ArchiveState.FAILED, "store down"), "stored", EXIT_SEEN, BootKind.PUBLISH),
+    Left(
+        "archive skipped",
+        _archive(ArchiveState.SKIPPED, "no folder"),
+        "stored",
+        EXIT_SEEN,
+        BootKind.PUBLISH,
+        keeps_credential=False,
+    ),
+    Left(
+        "archive failed",
+        _archive(ArchiveState.FAILED, "store down"),
+        "stored",
+        EXIT_SEEN,
+        BootKind.PUBLISH,
+        keeps_credential=False,
+    ),
+    Left(
+        "archive skipped, exit of the server job presumed",
+        _archive(ArchiveState.SKIPPED, "exit not confirmed"),
+        "stored",
+        EXIT_PRESUMED,
+        BootKind.PUBLISH,
+    ),
+    Left("archive failed, no exit of the server job", _archive(ArchiveState.FAILED), "stored", None, BootKind.PUBLISH),
     Left(
         "exit of the server job seen",
         _archive(ArchiveState.NONE),
@@ -214,9 +247,10 @@ def test_boot_reconciliation_publishes_orphans(rig, left, left_as):
         assert not run_dir.exists()
         assert _stored_archives(rig, job_id) == (1 if left.archive["state"] == ArchiveState.NONE.value else 0)
     else:
-        # The run folder is left as it is, without the credential that no job process of this server needs.
+        # The run folder is left as it is. Its credential goes only when a server that owned the job saw its
+        # server job process exit: a process that still runs needs it to reach this server.
         assert (run_dir / "log.txt").read_text() == "log"
-        assert find_job_cert(str(run_dir)) is None
+        assert _credential(run_dir) == (CREDENTIAL if left.keeps_credential else None)
         assert _stored_archives(rig, job_id) == 0
     assert rig.run_close() == 0 and rig.registry.views() == []
 
@@ -231,6 +265,8 @@ def test_boot_reconciliation_publishes_orphans(rig, left, left_as):
     assert stored[SJ_EXIT] == left.sj_exit
     # No component of this server saw the job start, and no site of this server takes part in it.
     assert rig.events.fired == [] and rig.transport.sent() == []
+    # A server job process that the earlier server left is told to stop when it is heard from.
+    assert rig.sj_probe(job_id).stop == EndReason.NOT_TRACKED
 
 
 def test_boot_leaves_every_other_job_as_it_is(rig):
@@ -249,6 +285,9 @@ def test_boot_logs_what_became_of_each_job(rig, caplog):
     abandoned = rig.store.add(RunStatus.RUNNING)
     published = rig.store.add(RunStatus.RUNNING, **_verdict(rig).to_meta(), **archive_meta(ArchiveState.NONE))
     resumed = rig.store.add(RunStatus.DISPATCHED, **_verdict(rig).to_meta(), **archive_meta(ArchiveState.STORED))
+    exited = rig.store.add(
+        RunStatus.RUNNING, **_verdict(rig).to_meta(), **archive_meta(ArchiveState.FAILED), **{SJ_EXIT: EXIT_SEEN}
+    )
 
     with caplog.at_level(logging.INFO):
         rig.boot()
@@ -256,11 +295,15 @@ def test_boot_logs_what_became_of_each_job(rig, caplog):
     untracked = "and not tracked by this server"
     assert (
         f"job {abandoned}: stored as RUNNING {untracked}: published as FINISHED:ABANDONED (no usable end cause); "
-        f"its run folder {rig.run_dir(abandoned)} is kept"
+        f"its run folder {rig.run_dir(abandoned)} {STAYS_FOR_SERVER_JOB}"
     ) in caplog.messages
     assert (
         f"job {published}: stored as RUNNING {untracked}: published as FINISHED:EXECUTION_EXCEPTION "
-        f"(its stored end cause); its run folder {rig.run_dir(published)} is kept"
+        f"(its stored end cause); its run folder {rig.run_dir(published)} {STAYS_FOR_SERVER_JOB}"
+    ) in caplog.messages
+    assert (
+        f"job {exited}: stored as RUNNING {untracked}: published as FINISHED:EXECUTION_EXCEPTION "
+        f"(its stored end cause); its run folder {rig.run_dir(exited)} is kept without the job credential"
     ) in caplog.messages
     assert (
         f"job {resumed}: stored as DISPATCHED {untracked}: closing it as FINISHED:EXECUTION_EXCEPTION, "
@@ -280,6 +323,7 @@ def test_boot_ignores_per_run_keys_without_claim_marker(rig):
     assert rig.history(job_id) == [RUNNING, ABANDONED]
     assert rig.meta(job_id)[END_CAUSE] == _abandoned(rig, RUNNING)
     assert (run_dir / "log.txt").exists() and _stored_archives(rig, job_id) == 0
+    assert _credential(run_dir) == CREDENTIAL
     assert rig.registry.views() == []
 
 
@@ -297,7 +341,7 @@ def test_boot_only_sets_the_status_of_a_job_with_an_id_that_no_job_of_this_serve
     assert rig.meta(job_id)[END_CAUSE] == _abandoned(rig, RUNNING)
     # No folder is derived from the id: nothing is archived, removed or changed.
     assert rig.registry.views() == [] and rig.run_close() == 0
-    assert (run_dir / "log.txt").exists() and find_job_cert(str(run_dir)) is not None
+    assert (run_dir / "log.txt").exists() and _credential(run_dir) == CREDENTIAL
     assert _stored_archives(rig, job_id) == 0
 
 
@@ -311,7 +355,7 @@ def test_boot_skips_archive_when_exit_was_not_observed(rig):
 
     assert rig.history(job_id) == [RUNNING, COMPLETED]
     assert rig.meta(job_id)[ARCHIVE] == {"state": "skipped", "detail": EXIT_NOT_OBSERVED}
-    assert (run_dir / "log.txt").read_text() == "log"
+    assert (run_dir / "log.txt").read_text() == "log" and _credential(run_dir) == CREDENTIAL
     assert _stored_archives(rig, job_id) == 0 and rig.run_close() == 0
     assert rig.registry.views() == []
 
@@ -336,7 +380,9 @@ def test_abort_then_shutdown_is_published_at_boot(start_server):
     assert second.meta(job_id)[ARCHIVE] == {"state": "skipped", "detail": EXIT_NOT_OBSERVED}
     assert second.registry.views() == []
     assert second.stop(job_id) == StopResult(StopKind.ALREADY_FINISHED, ABORTED, ABORTED)
-    # The job processes that the earlier server started are told to stop when they are heard from.
+    # The job processes that the earlier server started are told to stop when they are heard from. The server
+    # job process reaches this server with the credential of the job.
+    assert _credential(second.run_dir(job_id)) == CREDENTIAL
     assert second.heartbeat("site-1", [job_id]) == [job_id]
     assert second.sj_probe(job_id).stop == EndReason.NOT_TRACKED
     assert second.events.fired == []
@@ -547,7 +593,7 @@ def test_job_that_cannot_be_reconciled_the_same_way_in_every_pass_is_logged_once
     assert rig.history(job_id) == [RUNNING, ABANDONED]
     assert (
         f"job {job_id}: stored as RUNNING and not tracked by this server: published as FINISHED:ABANDONED "
-        f"(no usable end cause); its run folder {rig.run_dir(job_id)} is kept"
+        f"(no usable end cause); its run folder {rig.run_dir(job_id)} {STAYS_FOR_SERVER_JOB}"
     ) in caplog.messages
 
 

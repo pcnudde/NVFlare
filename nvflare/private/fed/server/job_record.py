@@ -808,7 +808,8 @@ def _stored_archive_state(job_meta: Mapping) -> Optional[ArchiveState]:
         return None
 
 
-def _sj_exit_was_observed(job_meta: Mapping) -> bool:
+def sj_exit_was_observed(job_meta: Mapping) -> bool:
+    """Whether the meta of a job holds an exit of its server job process that a server parent saw."""
     stored = job_meta.get(JobMetaKey.SJ_EXIT.value)
     return isinstance(stored, dict) and stored.get("presumed") is False
 
@@ -828,7 +829,7 @@ def boot_action(job_meta: Mapping) -> BootAction:
         return BootAction(BootKind.RESUME, cause, ArchiveState.STORED)
     if archive in (ArchiveState.SKIPPED, ArchiveState.FAILED):
         return BootAction(BootKind.PUBLISH, cause)
-    if _sj_exit_was_observed(job_meta):
+    if sj_exit_was_observed(job_meta):
         return BootAction(BootKind.RESUME, cause, ArchiveState.NONE)
     return BootAction(BootKind.PUBLISH, cause, ArchiveState.SKIPPED, EXIT_NOT_OBSERVED)
 
