@@ -46,6 +46,14 @@ class StorageException(Exception):
     pass
 
 
+class StorageLockHeld(StorageException):
+    """Another holder has the lock of a storage path."""
+
+    def __init__(self, path: str):
+        super().__init__(f"path {path} is locked by another process")
+        self.path = path
+
+
 class StorageSpec(ABC):
     """Functional spec of object storage.
 
@@ -67,6 +75,26 @@ class StorageSpec(ABC):
         until an operator resolves the state or the provider is upgraded.
         """
         raise NotImplementedError("authoritative object presence is not supported by this storage provider")
+
+    def lock_path(self, path: str):
+        """Takes a path, and the objects in it, for the calling process alone.
+
+        Optional. A storage that does not implement it takes no lock: nothing then keeps two processes from
+        working on the same path.
+
+        Args:
+            path: the path, as ``list_objects`` takes it; it does not have to exist
+
+        Returns:
+            the lock: the path is given up when the ``close()`` of the lock is called and when the process ends.
+            None when the storage takes no lock.
+
+        Raises:
+            StorageLockHeld: another holder has the path
+            StorageException: the path cannot be locked
+
+        """
+        return None
 
     @abstractmethod
     def create_object(self, uri: str, data, meta: dict, overwrite_existing: bool):

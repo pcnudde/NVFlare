@@ -453,10 +453,10 @@ def _probed_roster(runner, job_id):
 
 
 def release_workspace(runner):
-    """Give up the server workspace that the job runner holds, as the exit of its server process does."""
-    lock_file = runner._workspace_lock
-    if lock_file is not None:
-        lock_file.close()
+    """Give up the server workspace and the job store that the job runner holds, as the exit of its server process does."""
+    for lock in (runner._workspace_lock, runner._job_store_lock):
+        if lock is not None:
+            lock.close()
 
 
 class HarnessClock(ManualClock):

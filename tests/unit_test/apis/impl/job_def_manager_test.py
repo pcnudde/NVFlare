@@ -28,7 +28,8 @@ import pytest
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.impl.job_def_manager import SimpleJobDefManager
 from nvflare.apis.job_def import JobDataKey, JobMetaKey, RunStatus, is_valid_job_id, job_from_meta, new_job_id
-from nvflare.apis.storage import META, OUTPUTS, WORKSPACE, StorageException, StorageSpec
+from nvflare.apis.job_def_manager_spec import JobDefManagerSpec
+from nvflare.apis.storage import META, OUTPUTS, WORKSPACE, StorageException, StorageLockHeld, StorageSpec
 from nvflare.app_common.storages.filesystem_storage import FilesystemStorage
 from nvflare.fuel.utils import fobs
 from nvflare.fuel.utils.zip_utils import zip_directory_to_bytes
@@ -342,6 +343,66 @@ def test_job_store_root_of_the_environment_can_be_listed_before_a_job_is_stored(
     job_id = _new_job(manager, fl_ctx)
     assert manager.job_uri(job_id) == str(tmp_path / "store" / "jobs" / job_id)
     assert [job.job_id for job in manager.get_all_jobs(fl_ctx)] == [job_id]
+
+
+def test_job_store_is_locked_for_one_manager_at_a_time(tmp_path, monkeypatch, fl_ctx):
+    # Two server processes, each with a manager and a storage of its own, are configured with one job store.
+    first = _manager_on(FilesystemStorage(), tmp_path, monkeypatch)
+    second = _manager_on(FilesystemStorage(), tmp_path, monkeypatch)
+    job_id = _new_job(first, fl_ctx)
+
+    held = first.lock_job_store(fl_ctx)
+    try:
+        with pytest.raises(StorageLockHeld) as refused:
+            second.lock_job_store(fl_ctx)
+        assert refused.value.path == os.path.realpath(first.uri_root)
+    finally:
+        held.close()
+    second.lock_job_store(fl_ctx).close()
+
+    # The lock is no job, and it is not kept where the jobs are.
+    assert [job.job_id for job in second.get_all_jobs(fl_ctx)] == [job_id]
+    assert os.listdir(first.uri_root) == [job_id]
+
+
+def test_job_store_that_is_the_root_of_its_storage_is_locked_in_that_root(tmp_path, monkeypatch, fl_ctx):
+    root = tmp_path / "mount" / "store"
+
+    def manager_on_root():
+        storage = FilesystemStorage(root_dir=str(root), uri_root=str(tmp_path / "jobs"))
+        return _manager_on(storage, tmp_path, monkeypatch)
+
+    first, second = manager_on_root(), manager_on_root()
+    job_id = _new_job(first, fl_ctx)
+
+    with first.lock_job_store(fl_ctx):
+        with pytest.raises(StorageLockHeld):
+            second.lock_job_store(fl_ctx)
+        # The root is the one folder that the two processes share: the lock is in it, and it is no job.
+        assert os.listdir(tmp_path / "mount") == ["store"]
+        assert [job.job_id for job in second.get_all_jobs(fl_ctx)] == [job_id]
+
+
+def test_job_store_is_locked_before_a_job_is_stored(tmp_path, monkeypatch, fl_ctx):
+    storage = FilesystemStorage(root_dir=str(tmp_path / "store"))
+    manager = _manager_on(storage, tmp_path, monkeypatch)
+    # The storage keeps its objects below its own root, where no job has created the jobs path.
+    assert list((tmp_path / "store").iterdir()) == []
+
+    with manager.lock_job_store(fl_ctx):
+        assert manager.get_all_jobs(fl_ctx) == []
+        job_id = _new_job(manager, fl_ctx)
+        assert [job.job_id for job in manager.get_all_jobs(fl_ctx)] == [job_id]
+
+
+def test_job_store_is_not_locked_by_a_storage_that_takes_no_lock(tmp_path, monkeypatch, fl_ctx):
+    class StorageWithoutLock(FilesystemStorage):
+        lock_path = StorageSpec.lock_path
+
+    manager = _manager_on(StorageWithoutLock(), tmp_path, monkeypatch)
+
+    assert manager.lock_job_store(fl_ctx) is None
+    assert JobDefManagerSpec.lock_job_store(manager, fl_ctx) is None
 
 
 def test_scan_skips_job_deleted_after_listing(tmp_path, monkeypatch, fl_ctx):

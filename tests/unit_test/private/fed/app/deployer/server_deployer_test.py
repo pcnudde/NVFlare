@@ -14,6 +14,8 @@
 
 """The server deployer starts what a deployed server needs to run jobs."""
 
+import os
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -37,14 +39,11 @@ class _Scheduler(FLComponent):
 
 @pytest.fixture
 def deploy(tmp_path, monkeypatch):
-    """Deploys a server on the workspace of the test with the given job manager; returns the server.
+    """Deploys a server with the given job manager, on the workspace of the test unless one is named; returns the server.
 
     No listener is opened: the cell of the server is not under test. ``deploy.cells`` gets each server whose
     cell would have been started, ``deploy.started`` the threads that the job runners were to start.
     """
-    for folder in ("startup", "local"):
-        (tmp_path / folder).mkdir()
-    args = SimpleNamespace(workspace=str(tmp_path), set=[], config_folder="config")
     created, cells, started = [], [], []
     create_fl_server = ServerDeployer.create_fl_server
 
@@ -60,7 +59,10 @@ def deploy(tmp_path, monkeypatch):
         server_deployer.JobRunner, "_spawn", lambda self, name, target, *args: started.append((name, target))
     )
 
-    def deploy(job_manager, **components):
+    def deploy(job_manager, workspace=tmp_path, **components):
+        for folder in ("startup", "local"):
+            (workspace / folder).mkdir(parents=True, exist_ok=True)
+        args = SimpleNamespace(workspace=str(workspace), set=[], config_folder="config")
         deployer = ServerDeployer()
         deployer.build(
             {
@@ -150,6 +152,33 @@ def test_second_server_on_workspace_refuses_to_start(deploy, tmp_path):
     # The second process opened no listener and changed no stored job.
     assert deploy.cells == [first]
     assert store.meta(left_running)[JobMetaKey.STATUS.value] == RunStatus.RUNNING.value
+    assert len(deploy.started) == 3
+
+
+def test_second_server_on_job_store_refuses_to_start(deploy, tmp_path, monkeypatch):
+    monkeypatch.delenv("NVFL_JOB_STORE_ROOT", raising=False)
+    job_store = tmp_path / "jobs-storage"
+
+    def server_on(workspace):
+        # Each server has a workspace, a job manager and a storage of its own; the job store is a path of the host.
+        job_manager = SimpleJobDefManager(uri_root=str(job_store))
+        return deploy(job_manager, workspace=tmp_path / workspace, job_store=FilesystemStorage())
+
+    first = server_on("first")
+    job_manager = first.engine.job_def_manager
+    with first.engine.new_context() as fl_ctx:
+        running = job_manager.create({}, b"job content", fl_ctx)[JobMetaKey.JOB_ID.value]
+        for left, status in ((RunStatus.SUBMITTED, RunStatus.DISPATCHED), (RunStatus.DISPATCHED, RunStatus.RUNNING)):
+            assert job_manager.transition_status(running, left, status, fl_ctx)
+
+    in_use = f"another server process is using job store {re.escape(os.path.realpath(job_store))}$"
+    with pytest.raises(RuntimeError, match=in_use):
+        server_on("second")
+
+    # The second process opened no listener and changed no job of the first.
+    assert deploy.cells == [first]
+    with first.engine.new_context() as fl_ctx:
+        assert job_manager.get_job(running, fl_ctx).meta[JobMetaKey.STATUS.value] == RunStatus.RUNNING.value
     assert len(deploy.started) == 3
 
 

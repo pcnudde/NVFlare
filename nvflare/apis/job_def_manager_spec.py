@@ -34,6 +34,26 @@ class JobDefManagerSpec(FLComponent, ABC):
         """
         raise NotImplementedError("authoritative job presence is not supported by this JobDefManager")
 
+    def lock_job_store(self, fl_ctx: FLContext):
+        """Takes the job store for the calling process alone.
+
+        The server calls it once when it starts, before it reads or changes a stored job: a server changes
+        the jobs that it finds unfinished, so two live server processes must not work on one job store.
+        Optional. A manager that does not implement it takes no lock.
+
+        Args:
+            fl_ctx (FLContext): FLContext information
+
+        Returns:
+            the lock: the job store is given up when the ``close()`` of the lock is called and when the
+            process ends. None when the manager takes no lock.
+
+        Raises:
+            StorageLockHeld: another process has the job store
+            StorageException: the job store cannot be locked
+        """
+        return None
+
     @abstractmethod
     def create(self, meta: dict, uploaded_content: str | bytes, fl_ctx: FLContext) -> dict[str, Any]:
         """Create a new job permanently.

@@ -23,6 +23,7 @@ import errno
 import io
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -32,7 +33,9 @@ import pytest
 
 from nvflare.apis.client import ClientDictKey
 from nvflare.apis.fl_context import FLContext
+from nvflare.apis.impl.job_def_manager import SimpleJobDefManager
 from nvflare.apis.job_def import JobMetaKey, RunStatus
+from nvflare.apis.job_def_manager_spec import JobDefManagerSpec
 from nvflare.apis.storage import OUTPUTS, WORKSPACE, StorageException
 from nvflare.private.fed.resource_stats.coordinator import RESOURCE_STATS_DIR, RESOURCE_SUMMARY_FILE
 from nvflare.private.fed.server.job_admission import PassResult
@@ -625,11 +628,72 @@ def test_boot_takes_the_workspace_until_the_server_process_ends(rig):
         release_workspace(second)
 
 
-def test_boot_goes_on_without_the_workspace_on_a_file_system_that_cannot_lock(rig, monkeypatch, caplog):
+def test_boot_goes_on_without_a_lock_on_a_file_system_that_cannot_lock(rig, monkeypatch, caplog):
     orphan = rig.store.add(RunStatus.RUNNING)
     monkeypatch.setattr(jr.fcntl, "flock", _fail(OSError(errno.ENOLCK, "No locks available")))
 
     rig.boot()
 
-    assert f"cannot lock workspace {rig.args.workspace}: OSError" in caplog.text
+    assert caplog.text.count(f"cannot lock workspace {rig.args.workspace}: OSError") == 1
+    assert caplog.text.count("cannot lock the job store: ") == 1
+    assert rig.status(orphan) == ABANDONED
+
+
+# The job store
+
+
+@pytest.fixture
+def start_server_on_job_store(tmp_path, monkeypatch):
+    """Starts a server parent with a workspace, a job manager and a storage of its own on the one job store of the test.
+
+    The module seams of a rig are those of the rig that was made last: a server that was started before another
+    one keeps the jobs that it tracks and admits no more.
+    """
+    job_store = tmp_path / "jobs-storage"
+    job_store.mkdir()
+    rigs = []
+
+    def start(name):
+        home = tmp_path / name
+        home.mkdir()
+        os.symlink(job_store, home / "store")
+        rigs.append(RunnerRig(home, monkeypatch))
+        return rigs[-1]
+
+    yield start
+    for rig in rigs:
+        rig.close()
+
+
+def test_boot_takes_the_job_store_until_the_server_process_ends(start_server_on_job_store):
+    first = start_server_on_job_store("first")
+    first.boot()
+    job_id = first.run_job()
+    second = start_server_on_job_store("second")
+    assert second.args.workspace != first.args.workspace
+    job_store = re.escape(os.path.realpath(first.store.uri_root))
+
+    with pytest.raises(RuntimeError, match=f"another server process is using job store {job_store}$"):
+        second.boot()
+    # A process that is not the server of the job store changes no job of the server that is.
+    assert second.status(job_id) == RUNNING
+    assert not first.view(job_id).published
+    # A job process that outlives the server process does not hold the job store in its place.
+    assert not os.get_inheritable(first.runner._job_store_lock.fileno())
+
+    # The process that was refused ends with its workspace, then the server of the job store ends.
+    release_workspace(second.runner)
+    release_workspace(first.runner)
+    second.boot()
+    assert second.status(job_id) == ABANDONED
+
+
+def test_boot_goes_on_with_a_job_manager_that_takes_no_lock(rig, monkeypatch, caplog):
+    monkeypatch.setattr(SimpleJobDefManager, "lock_job_store", JobDefManagerSpec.lock_job_store)
+    orphan = rig.store.add(RunStatus.RUNNING)
+
+    rig.boot()
+
+    assert rig.runner._job_store_lock is None
+    assert "job store" not in "".join(r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
     assert rig.status(orphan) == ABANDONED

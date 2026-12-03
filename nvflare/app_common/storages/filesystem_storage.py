@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import ast
+import fcntl
 import json
 import logging
 import os
@@ -24,13 +25,15 @@ from pathlib import Path
 from typing import List, Tuple
 from zipfile import ZipFile, ZipInfo
 
-from nvflare.apis.storage import DATA, META, StorageException, StorageSpec
+from nvflare.apis.storage import DATA, META, StorageException, StorageLockHeld, StorageSpec
 from nvflare.apis.utils.format_check import validate_class_methods_args
 from nvflare.fuel.utils.archive_source import ArchivePlatformUnsupported, open_archive_entry, walk_archive_directory
 from nvflare.fuel.utils.zip_utils import validate_zip_member_name
 from nvflare.security.logging import secure_format_exception
 
 log = logging.getLogger(__name__)
+
+_LOCK_FILE_SUFFIX = ".lock"
 
 
 def _write(path: str, content, mv_file=True):
@@ -342,6 +345,49 @@ class FilesystemStorage(StorageSpec):
         except OSError as e:
             raise StorageException(f"path {full_dir_path} cannot be listed: {secure_format_exception(e)}")
         return result
+
+    def lock_path(self, path: str):
+        """Takes a path for the calling process alone, with a lock on a file beside the path.
+
+        The lock file is not in the path, so it is not among what the path holds. The folder of the path is
+        created when it does not exist; the path is not. The root of the storage has no folder in the storage:
+        its lock file is in it, where it is no object.
+
+        The lock keeps apart the processes that reach the same lock file. Processes that share the path as a
+        mount of its own (a volume mounted at the path in two containers or on two hosts) each have a lock file
+        of their own and are not kept apart: they share the lock when the mount is the folder of the path or
+        the root of the storage.
+
+        Args:
+            path: the path uri, as ``list_objects`` takes it
+
+        Returns:
+            the open lock file: the path is given up when it is closed and when the process ends
+
+        Raises:
+            TypeError: if invalid argument types
+            StorageLockHeld: if another holder has the path
+            StorageException: if the lock file cannot be created or the file system cannot lock it
+
+        """
+        full_path = self._object_path(path)
+        if full_path == self.root_dir:
+            lock_file_path = os.path.join(full_path, _LOCK_FILE_SUFFIX)
+        else:
+            lock_file_path = full_path + _LOCK_FILE_SUFFIX
+        try:
+            os.makedirs(os.path.dirname(lock_file_path), exist_ok=True)
+            lock_file = open(lock_file_path, "a")
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BaseException:
+                lock_file.close()
+                raise
+        except BlockingIOError:
+            raise StorageLockHeld(full_path) from None
+        except OSError as e:
+            raise StorageException(f"path {full_path} cannot be locked: {secure_format_exception(e)}")
+        return lock_file
 
     def get_meta(self, uri: str) -> dict:
         """Gets meta of the specified object.

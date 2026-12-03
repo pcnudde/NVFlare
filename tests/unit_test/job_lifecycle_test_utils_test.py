@@ -815,11 +815,13 @@ def rig(tmp_path, monkeypatch):
         rig.close()
 
 
-def test_rig_holds_the_workspace_from_its_boot_until_it_is_closed(tmp_path, monkeypatch):
+def test_rig_holds_the_workspace_and_the_job_store_from_its_boot_until_it_is_closed(tmp_path, monkeypatch):
     first = RunnerRig(tmp_path, monkeypatch, sites=SITES)
     later = []
     try:
         first.boot()
+        held = (first.runner._workspace_lock, first.runner._job_store_lock)
+        assert not any(lock.closed for lock in held)
         left_running = first.run_job()
         # A rig on the same folder is the next server parent on that job store and workspace.
         later.append(RunnerRig(tmp_path, monkeypatch, sites=SITES))
@@ -828,6 +830,7 @@ def test_rig_holds_the_workspace_from_its_boot_until_it_is_closed(tmp_path, monk
         assert later[0].status(left_running) == RunStatus.RUNNING
 
         first.close()
+        assert all(lock.closed for lock in held)
         later[0].boot()
         assert later[0].status(left_running) == RunStatus.ABANDONED
     finally:

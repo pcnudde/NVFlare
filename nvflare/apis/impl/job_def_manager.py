@@ -181,6 +181,9 @@ class SimpleJobDefManager(JobDefManagerSpec):
             raise TypeError(f"engine should have a job store component of type StorageSpec, but got {type(store)}")
         return store
 
+    def lock_job_store(self, fl_ctx: FLContext):
+        return self._get_job_store(fl_ctx).lock_path(self.uri_root)
+
     def job_uri(self, jid: str):
         check_job_id(jid)
         return os.path.join(self.uri_root, jid)

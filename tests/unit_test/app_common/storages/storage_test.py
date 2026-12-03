@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import errno
 import json
 import os
 import random
@@ -25,7 +26,8 @@ from zipfile import ZipFile
 
 import pytest
 
-from nvflare.apis.storage import StorageException
+from nvflare.apis.storage import StorageException, StorageLockHeld, StorageSpec
+from nvflare.app_common.storages import filesystem_storage
 from nvflare.app_common.storages.filesystem_storage import FilesystemStorage, _write
 
 
@@ -307,6 +309,80 @@ def test_list_objects_of_a_path_that_cannot_be_reached_raises(tmp_path):
     finally:
         studies.chmod(0o700)
     assert storage.list_objects("/studies/jobs") == ["/studies/jobs/first"]
+
+
+def test_lock_of_a_path_is_refused_while_another_holds_the_path(tmp_path):
+    root = tmp_path / "store"
+    # Two processes reach the same folder, each with a storage of its own.
+    first, second = FilesystemStorage(root_dir=str(root)), FilesystemStorage(root_dir=str(root))
+
+    held = first.lock_path("/jobs")
+    try:
+        with pytest.raises(StorageLockHeld) as refused:
+            second.lock_path("/jobs/")
+        assert refused.value.path == os.path.join(first.root_dir, "jobs")
+        second.lock_path("/studies").close()
+    finally:
+        held.close()
+
+    second.lock_path("/jobs").close()
+
+
+def test_lock_of_a_path_is_not_among_what_the_path_and_its_folder_hold(tmp_path):
+    storage = FilesystemStorage(root_dir=str(tmp_path / "store"))
+    storage.create_object("/site/jobs/first", b"data", {})
+
+    with storage.lock_path("/site/jobs"):
+        assert storage.list_objects("/site/jobs") == ["/site/jobs/first"]
+        assert storage.list_objects("/site") == []
+        assert os.listdir(tmp_path / "store" / "site" / "jobs") == ["first"]
+
+
+def test_lock_of_a_path_that_does_not_exist_yet_creates_its_folder_only(tmp_path):
+    storage = FilesystemStorage(root_dir=str(tmp_path / "store"))
+
+    with storage.lock_path("/site/jobs"):
+        assert (tmp_path / "store" / "site").is_dir()
+        assert not (tmp_path / "store" / "site" / "jobs").exists()
+        assert storage.list_objects("/site/jobs") == []
+
+
+def test_lock_of_the_storage_root_is_kept_in_the_root_and_is_no_object(tmp_path):
+    root = tmp_path / "mount" / "store"
+    # Two processes share the root alone, as a volume that each of them mounts.
+    first, second = FilesystemStorage(root_dir=str(root)), FilesystemStorage(root_dir=str(root))
+    first.create_object("/first", b"data", {})
+
+    with first.lock_path("/"):
+        with pytest.raises(StorageLockHeld) as refused:
+            second.lock_path("/")
+        assert refused.value.path == first.root_dir
+        assert os.listdir(tmp_path / "mount") == ["store"]
+        assert second.list_objects("/") == ["/first"]
+
+    second.lock_path("/").close()
+
+
+def test_lock_of_a_path_reports_a_file_system_that_cannot_lock(tmp_path, monkeypatch):
+    storage = FilesystemStorage(root_dir=str(tmp_path / "store"))
+    monkeypatch.setattr(
+        filesystem_storage.fcntl, "flock", Mock(side_effect=OSError(errno.ENOLCK, "No locks available"))
+    )
+
+    with pytest.raises(StorageException, match="jobs cannot be locked: OSError") as failed:
+        storage.lock_path("/jobs")
+
+    assert not isinstance(failed.value, StorageLockHeld)
+
+
+def test_storage_that_does_not_implement_the_lock_takes_none(tmp_path):
+    class StorageWithoutLock(FilesystemStorage):
+        lock_path = StorageSpec.lock_path
+
+    storage = StorageWithoutLock(root_dir=str(tmp_path / "store"))
+
+    assert storage.lock_path("/jobs") is None
+    assert not os.listdir(tmp_path / "store")
 
 
 # TODO:: Add S3Storage test

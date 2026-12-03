@@ -52,6 +52,7 @@ from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import JobMetaKey, RunStatus, is_valid_job_id
 from nvflare.apis.job_launcher_spec import JobHandleSpec, JobReturnCode
 from nvflare.apis.shareable import Shareable
+from nvflare.apis.storage import StorageException, StorageLockHeld
 from nvflare.app_common.utils.tensor_disk_offload_context import server_root_dir_prefix
 from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellReturnCode
 from nvflare.fuel.utils.archive_source import ArchivePlatformUnsupported
@@ -134,7 +135,7 @@ WORKER_ERROR_PAUSE = 0.5  # after a worker failed to wait for its next piece of 
 
 CAUSE_PERSIST_ATTEMPTS = 3
 
-# Held, in the root folder of the server workspace, by the one server process that may change the stored jobs
+# Held, in the root folder of the server workspace, by the one server process of the workspace
 WORKSPACE_LOCK_FILE = "server.lock"
 
 _LEFT_UNFINISHED = (RunStatus.DISPATCHED, RunStatus.RUNNING)
@@ -254,7 +255,9 @@ class JobRunner(FLComponent):
         self.admission = JobAdmission(self)
         self._clock = clock
         self._wall = wall
-        self._workspace_lock = None  # the open lock file: the lock is held until it is closed or the process ends
+        # The locks of the workspace and of the job store: each is held until it is closed or the process ends.
+        self._workspace_lock = None
+        self._job_store_lock = None
         # Jobs whose stored status may be DISPATCHED or RUNNING without a record, each with the error of its last
         # failed try (None before the first one). Once the server runs, only the admission thread touches the map.
         self._unreconciled = {}
@@ -281,11 +284,14 @@ class JobRunner(FLComponent):
         workspace archive is still to be finished is taken over and closed by the close worker. A job that
         cannot be handled now is tried again by every admission pass.
 
+        The jobs of a server process that is alive are not such jobs: this process first takes the workspace
+        and the job store for itself, and does not start while another server process has one of them.
+
         Args:
             fl_ctx: FLContext
 
         Raises:
-            RuntimeError: another server process uses the workspace
+            RuntimeError: another server process uses the workspace or the job store
             Exception: the job store cannot list its jobs
         """
         self.engine = fl_ctx.get_engine()
@@ -293,6 +299,7 @@ class JobRunner(FLComponent):
         job_manager = self._job_manager()
         if not job_manager:
             return
+        self._lock_job_store(job_manager, fl_ctx)
         for job in job_manager.get_jobs_by_status(list(_LEFT_UNFINISHED), fl_ctx):
             self._reconcile_guarded(job.job_id, fl_ctx)
 
@@ -492,6 +499,24 @@ class JobRunner(FLComponent):
             )
             return
         self._workspace_lock = lock_file
+
+    def _lock_job_store(self, job_manager, fl_ctx: FLContext) -> None:
+        """Makes this process the one server process of the job store, until the process ends.
+
+        A job manager that takes no lock leaves the job store open to a second server process.
+
+        Raises:
+            RuntimeError: another server process holds the job store
+        """
+        try:
+            self._job_store_lock = job_manager.lock_job_store(fl_ctx)
+        except StorageLockHeld as held:
+            raise RuntimeError(f"another server process is using job store {held.path}") from None
+        except (StorageException, OSError) as e:
+            self.logger.warning(
+                f"cannot lock the job store: {secure_format_exception(e)}. "
+                "Nothing keeps a second server process from using it."
+            )
 
     # Queries
 
