@@ -387,6 +387,7 @@ def reregister(sp, site):
 
 def log_out(sp, site):
     sp.logout(site)
+    sp.sweep()
 
 
 @pytest.mark.parametrize(
@@ -408,6 +409,10 @@ def test_client_loss_after_a_completed_report_keeps_completed(sp, lose):
     assert sp.status(job) == RUNNING
 
     lose(sp, "site-2")
+    sp.settle()
+
+    # The report of the site is still waited for: the job is not closed before the grace has run out.
+    assert sp.status(job) == RUNNING
     let_waits_run_out(sp)
 
     assert sp.history(job) == [SUBMITTED, DISPATCHED, RUNNING, FINISHED_COMPLETED]

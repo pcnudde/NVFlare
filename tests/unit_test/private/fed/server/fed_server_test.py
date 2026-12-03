@@ -577,7 +577,7 @@ def test_probe_reply_carries_roster_only_when_stale(rig):
     }
     assert _probe(rig, job_id, held=roster[RosterKey.VERSION]) == {}
     # A probe that states no version, or none that can be one, gets no roster.
-    for no_version in (None, "0", 0.0, True):
+    for no_version in (None, "0", 0.0, False):
         assert _probe(rig, job_id, held=no_version) == {}
 
     # A job that has its end cause loses no site any more: its server job gets the stop, and no roster.

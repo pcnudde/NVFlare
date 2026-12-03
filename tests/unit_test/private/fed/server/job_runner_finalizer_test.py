@@ -1036,6 +1036,7 @@ def test_client_loss_after_completed_report_keeps_completed(rig, caplog, loss):
             rig.register("site-2")
         if loss == "logout":
             rig.logout("site-2")
+            rig.sweep()
         else:
             assert rig.heartbeat("site-2", []) == []
     assert rig.runner.get_abort_jobs("site-2", [job_id]) == []
