@@ -174,7 +174,9 @@ def _engine(executor):
     return engine
 
 
-def _run_recovery(tmp_path, outcomes, on_wait=None, limit=3, confirmed=True, is_leaf=True, on_launch=None):
+def _run_recovery(
+    tmp_path, outcomes, on_wait=None, limit=3, confirmed=True, is_leaf=True, on_launch=None, retry_interval=None
+):
     """Start a job and run its monitor on the calling thread through every launch that outcomes describes.
 
     An outcome is (ready, code) or (ready, code, report): whether the client job of that launch announces
@@ -183,6 +185,11 @@ def _run_recovery(tmp_path, outcomes, on_wait=None, limit=3, confirmed=True, is_
 
     Launcher callbacks run inside the executor, which treats their errors as launcher errors: a failed
     assertion of a callback is collected and raised here.
+
+    retry_interval is the real time after which the executor calls a handle again whose wait failed or whose
+    terminate did not end the runtime; None keeps the executor's own. Only a test that needs such a retry to
+    happen passes a short one. A test that counts terminate calls must not: a thread that is late by that
+    time would see the kill repeated.
     """
     meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
     ctx.set_prop(ReservedKey.IS_LEAF, is_leaf, private=False, sticky=True)
@@ -190,7 +197,8 @@ def _run_recovery(tmp_path, outcomes, on_wait=None, limit=3, confirmed=True, is_
     client.send_request_before_shutdown.return_value = server_reply()
     executor = JobExecutor(client, workspace.get_startup_kit_dir())
     executor.max_cj_restart_failures = limit
-    executor.job_cleanup_poll_interval = 0.01
+    if retry_interval is not None:
+        executor.job_cleanup_poll_interval = retry_interval
     launcher = MagicMock()
     resources = MagicMock()
     handles = []
@@ -1340,6 +1348,44 @@ def test_concurrent_stop_requests_start_one_terminate(tmp_path):
     assert runtimes["job-1"].terminate_count == 1
 
 
+def test_repeated_stop_during_a_running_terminate_tells_and_kills_nothing_again(tmp_path, clock, caplog):
+    release = threading.Event()
+
+    def hang_then_exit(runtime, _attempt):
+        release.wait()
+        runtime.exit()
+
+    executor, client, runs, runtimes = _stoppable_job(
+        tmp_path, status=ClientStatus.STARTED, on_terminate=hang_then_exit
+    )
+    run, runtime = runs["job-1"], runtimes["job-1"]
+    with ThreadGroup(release):
+        run.start_monitor()
+        assert run.wait_until_idle() is None
+
+        executor.stop_job("job-1", STOP_REASON)
+
+        assert run.wait_until_idle() == executor.stop_grace
+        assert client.cell.fire_and_forget.call_count == 1  # The checked-in client job is told once.
+        clock.advance(executor.stop_grace)
+        run.wake_monitor()
+        wait_for(lambda: runtime.terminate_count == 1)
+        run.wait_until_sleeping_for(executor.job_launch_cleanup_timeout)  # The terminate call does not return.
+
+        caplog.clear()
+        for _ in range(3):
+            assert executor.stop_job("job-1", "job is not running on the server")
+        run.wait_until_sleeping_for(executor.job_launch_cleanup_timeout)
+        assert runtime.terminate_count == 1
+        assert client.cell.fire_and_forget.call_count == 1  # It is being killed: there is nothing to tell it.
+        assert not caplog.records
+
+        release.set()
+        join_thread(run.monitor)
+    assert run.released
+    assert _ended(client) == STOPPED_BY_SERVER
+
+
 def test_heartbeat_cleanup_never_blocks(tmp_path, clock):
     executor, client, runs, runtimes = _stoppable_job(
         tmp_path, job_ids=("job-1", "job-2"), on_terminate=lambda runtime, _: runtime.exit()
@@ -1983,6 +2029,62 @@ def test_start_app_does_not_replace_existing_launch_registration(tmp_path):
     launcher.launch_job.assert_not_called()
 
 
+def test_start_app_does_not_replace_a_registration_made_while_it_prepares(tmp_path):
+    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    other_handle = MagicMock()
+    launcher = MagicMock()
+
+    def start_arrives_again(_meta, _ctx):
+        # The job was free when start_app was entered; another start of it registers before this one does.
+        register_run(executor, "job-1", other_handle, status=ClientStatus.STARTING)
+        return launcher
+
+    with (
+        patch.object(client_executor_module, "get_job_launcher", side_effect=start_arrives_again),
+        pytest.raises(RuntimeError, match="still registered"),
+    ):
+        _start_job(executor, client, meta, tmp_path, ctx)
+
+    assert run_record(executor, "job-1").handle is other_handle
+    launcher.launch_job.assert_not_called()
+
+
+def test_start_app_is_refused_by_a_delete_that_begins_while_it_prepares(tmp_path):
+    meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
+    executor = JobExecutor(client, workspace.get_startup_kit_dir())
+    run_dir = tmp_path / "job-1"
+    deleting, finish_delete = threading.Event(), threading.Event()
+    rmtree = client_executor_module.shutil.rmtree
+    launcher = MagicMock()
+
+    def slow_delete(path):
+        deleting.set()
+        finish_delete.wait()
+        rmtree(path)
+
+    with (
+        patch.object(client_executor_module.shutil, "rmtree", side_effect=slow_delete),
+        ThreadGroup(finish_delete) as threads,
+    ):
+
+        def delete_begins(_meta, _ctx):
+            # The job was free when start_app was entered; its deletion is under way before the run is registered.
+            threads.start(executor.delete_run, "job-1", str(run_dir))
+            assert deleting.wait(WAIT_TIMEOUT)
+            return launcher
+
+        with (
+            patch.object(client_executor_module, "get_job_launcher", side_effect=delete_begins),
+            pytest.raises(RuntimeError, match="deletion in progress"),
+        ):
+            _start_job(executor, client, meta, tmp_path, ctx)
+
+        assert not is_registered(executor, "job-1")
+        launcher.launch_job.assert_not_called()
+    assert not run_dir.exists()
+
+
 def test_start_app_allows_scheduler_metadata(tmp_path):
     job_id = "job-1"
     deployed_meta = {
@@ -2433,7 +2535,9 @@ def test_wait_child_process_reports_how_the_run_ended(return_code, process_statu
     client.send_request_before_shutdown.return_value.get_header.return_value = ReturnCode.OK
     job_executor = JobExecutor(client=client, startup="startup")
 
-    job_handle = MagicMock()
+    # The kill of a stopped run is repeated after the handle's own poll interval when it has one: a handle
+    # without the spec would bring one that is no number.
+    job_handle = MagicMock(spec=JobHandleSpec)
     register_run(job_executor, "job-1", job_handle, status=process_status, stop_requested=abort_requested)
 
     engine = MagicMock()
@@ -3283,7 +3387,10 @@ def test_client_job_end_timeout_must_be_finite_and_nonnegative(value):
 def test_launcher_call_that_cannot_start_is_retried_before_release(tmp_path, failed_call):
     meta, workspace, client, ctx = make_start_app_inputs(tmp_path)
     executor = JobExecutor(client, workspace.get_startup_kit_dir())
-    executor.job_cleanup_poll_interval = 0.01
+    if failed_call == "wait":
+        # Only the retry of the observation confirms the exit. After a failed terminate the observation that
+        # starts at once does, and the executor's own interval keeps a retry of the kill from coming first.
+        executor.job_cleanup_poll_interval = 0.01
     resources = MagicMock()
     accepted = MagicMock(spec=JobHandleSpec)
     accepted.poll.return_value = JobReturnCode.ABORTED
@@ -4217,7 +4324,9 @@ def test_transient_observation_error_preserves_normal_cj_recovery(tmp_path, capl
             replacement_reports.extend(executor.get_run_processes_keys())
             raise RuntimeError("first observation failure on replacement")
 
-    launcher, client, _ = _run_recovery(tmp_path, [(True, 104), (True, 0, COMPLETED)], on_wait=observe)
+    launcher, client, _ = _run_recovery(
+        tmp_path, [(True, 104), (True, 0, COMPLETED)], on_wait=observe, retry_interval=0.01
+    )
     assert observed == [0, 0, 1, 1]
     assert launcher.launch_job.call_count == 2
     assert replacement_reports == ["job-1"]
