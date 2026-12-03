@@ -430,7 +430,7 @@ def test_k8s_pending_timeout_is_reported_as_crashed_and_not_restarted(tmp_path, 
     run.launcher.launch_job.assert_not_called()
     assert _ended(client) == CRASHED
     assert "(code 101) before check-in" in _outcome(client)[JobOutcomeMsgKey.DETAIL]
-    # The code that stands for the outcome is what the server takes for an execution failure of the job.
+    # The message carries the code that the handle ended with.
     assert _outcome(client)[JobOutcomeMsgKey.CODE] == ProcessExitCode.EXCEPTION
 
 
@@ -1073,9 +1073,9 @@ def test_early_outcome_is_not_final_and_has_no_resource_report(tmp_path):
     final = _outcome(client)
     assert final[JobOutcomeMsgKey.FINAL] is True
     assert JobOutcomeMsgKey.PARTICIPANT_SUMMARY in final[JobOutcomeMsgKey.RESOURCE_REPORT]
-    assert {key: early[key] for key in early if key != JobOutcomeMsgKey.FINAL} == {
-        key: final[key] for key in early if key != JobOutcomeMsgKey.FINAL
-    }
+    # What the two messages say about the end of the run is the same.
+    told_twice = set(early) - {JobOutcomeMsgKey.FINAL, JobOutcomeMsgKey.CODE}
+    assert {key: early[key] for key in told_twice} == {key: final[key] for key in told_twice}
     assert not handoff.exists()
 
 
@@ -2341,26 +2341,81 @@ def test_wait_child_process_reports_terminal_outcome_to_server(report, return_co
 
 
 @pytest.mark.parametrize(
-    "outcome, code",
+    "report, handle_code, ended",
     [
-        (COMPLETED, JobReturnCode.SUCCESS),
-        (STOPPED_BY_SERVER, JobReturnCode.ABORTED),
-        ((EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.UNSAFE_JOB), ProcessExitCode.UNSAFE_COMPONENT),
-        ((EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.CONFIG_ERROR), ProcessExitCode.CONFIG_ERROR),
-        (INFRA_LOST, ProcessExitCode.INFRASTRUCTURE_ERROR),
-        (LAUNCH_FAILED, ProcessExitCode.INFRASTRUCTURE_ERROR),
-        (RUNNER_FAILED, ProcessExitCode.EXCEPTION),
-        (CRASHED, ProcessExitCode.EXCEPTION),
-        ((EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.VERSION_MISMATCH), ProcessExitCode.EXCEPTION),
-        ((EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.TASK_INTERRUPTED), ProcessExitCode.EXCEPTION),
+        (COMPLETED, JobReturnCode.SUCCESS, COMPLETED),
+        (COMPLETED, JobReturnCode.EXECUTION_ERROR, COMPLETED),
+        (STOPPED_BY_SERVER, JobReturnCode.ABORTED, STOPPED_BY_SERVER),
+        (RUNNER_FAILED, JobReturnCode.SUCCESS, RUNNER_FAILED),
+        (None, JobReturnCode.SUCCESS, CRASHED),
+        (None, ProcessExitCode.CONFIG_ERROR, (EndOutcome.EXECUTION_EXCEPTION, ClientEndReason.CONFIG_ERROR)),
     ],
 )
-def test_outcome_message_carries_the_code_that_stands_for_the_outcome(outcome, code):
-    executor = JobExecutor(client=MagicMock())
+def test_final_outcome_message_carries_the_exit_code_of_the_handle(tmp_path, report, handle_code, ended):
+    """The code says how the handle ended, also where the outcome of the run says something else."""
+    executor, client, runs, runtimes = _stoppable_job(tmp_path)
+    client.send_request_before_shutdown.return_value = server_reply()
+    run = runs["job-1"]
+    run.start_monitor()
+    if report is not None:
+        report_end(executor, "job-1", *report)
 
-    message = executor._outcome_message("job-1", (*outcome, "detail"), final=True)
+    runtimes["job-1"].exit(handle_code)
+    join_thread(run.monitor)
 
-    assert message[JobOutcomeMsgKey.CODE] == code
+    final = _outcome(client)
+    assert final[JobOutcomeMsgKey.FINAL] is True
+    assert _ended(client) == ended
+    assert final[JobOutcomeMsgKey.CODE] == handle_code
+
+
+def test_outcome_message_has_no_code_while_the_client_job_still_exists(tmp_path):
+    executor, client, runs, runtimes = _stoppable_job(tmp_path)
+    client.send_request_before_shutdown.return_value = server_reply()
+    run, runtime = runs["job-1"], runtimes["job-1"]
+    run.start_monitor()
+
+    try:
+        report_end(executor, "job-1", *RUNNER_FAILED)
+        wait_for(lambda: run.early_outcome_sent)
+
+        (early,) = outcome_messages(client)
+        assert early[JobOutcomeMsgKey.FINAL] is False
+        assert early[JobOutcomeMsgKey.CODE] is None
+    finally:
+        runtime.exit(JobReturnCode.EXECUTION_ERROR)
+    join_thread(run.monitor)
+
+    assert _outcome(client)[JobOutcomeMsgKey.FINAL] is True
+    assert _outcome(client)[JobOutcomeMsgKey.CODE] == JobReturnCode.EXECUTION_ERROR
+
+
+def test_outcome_message_of_a_run_that_never_had_a_client_job_has_no_code(tmp_path):
+    meta, _, client, ctx = make_start_app_inputs(tmp_path)
+    client.send_request_before_shutdown.return_value = server_reply()
+    executor = JobExecutor(client)
+    executor.launch_reply_wait = 0.0  # START_JOB is answered while the launcher is still busy.
+    launcher = MagicMock()
+    fail = threading.Event()
+
+    def launch_job(*_):
+        fail.wait()
+        raise RuntimeError("no runtime")
+
+    launcher.launch_job.side_effect = launch_job
+    with (
+        patch("nvflare.private.fed.client.client_executor.get_job_launcher", return_value=launcher),
+        ThreadGroup(fail),
+    ):
+        _start_job(executor, client, meta, tmp_path, ctx, MagicMock())
+        monitor = run_record(executor, "job-1").monitor
+        fail.set()
+        join_thread(monitor)
+
+    (final,) = outcome_messages(client)
+    assert final[JobOutcomeMsgKey.FINAL] is True
+    assert _ended(client) == LAUNCH_FAILED
+    assert final[JobOutcomeMsgKey.CODE] is None
 
 
 def test_final_outcome_is_sent_again_while_the_server_cannot_be_reached(monkeypatch):

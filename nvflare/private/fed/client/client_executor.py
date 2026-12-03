@@ -1254,20 +1254,14 @@ class JobExecutor(ClientExecutor):
         return outcome, reason, detail[: ProcessEndCause.MAX_DETAIL]
 
     @staticmethod
-    def _outcome_code(outcome: str, reason: str) -> int:
-        """The code that stands for an outcome in the outcome message."""
-        if outcome == EndOutcome.COMPLETED:
-            return JobReturnCode.SUCCESS
-        if outcome == EndOutcome.ABORTED:
-            return JobReturnCode.ABORTED
-        return {
-            ClientEndReason.UNSAFE_JOB: ProcessExitCode.UNSAFE_COMPONENT,
-            ClientEndReason.CONFIG_ERROR: ProcessExitCode.CONFIG_ERROR,
-            ClientEndReason.INFRA_LOST: ProcessExitCode.INFRASTRUCTURE_ERROR,
-            ClientEndReason.LAUNCH_FAILED: ProcessExitCode.INFRASTRUCTURE_ERROR,
-        }.get(reason, ProcessExitCode.EXCEPTION)
+    def _outcome_message(job_id: str, outcome: Tuple[str, str, str], final: bool, code) -> dict:
+        """The message that tells the server how the run ended on this site.
 
-    def _outcome_message(self, job_id: str, outcome: Tuple[str, str, str], final: bool) -> dict:
+        Args:
+            code: what the job handle returned for the client job that ended; None while the client job
+                still exists and for a run that never had one. It is there for an operator who reads the
+                message: the server acts on the outcome and the reason only.
+        """
         result, reason, detail = outcome
         return {
             JobOutcomeMsgKey.JOB_ID: job_id,
@@ -1275,7 +1269,7 @@ class JobExecutor(ClientExecutor):
             JobOutcomeMsgKey.REASON: reason,
             JobOutcomeMsgKey.DETAIL: detail,
             JobOutcomeMsgKey.FINAL: final,
-            JobOutcomeMsgKey.CODE: self._outcome_code(result, reason),
+            JobOutcomeMsgKey.CODE: code,
         }
 
     def _send_outcome(self, job_id: str, payload: dict) -> Tuple[bool, Optional[dict]]:
@@ -1325,7 +1319,7 @@ class JobExecutor(ClientExecutor):
     def _send_early_outcome(self, run: _Run, ex: _Execution, outcome: Tuple[str, str, str], retry_after: float):
         """Makes one attempt to tell the server an outcome that is final before the client job is gone."""
         job_id = run.job_id
-        settled, _ = self._send_outcome(job_id, self._outcome_message(job_id, outcome, final=False))
+        settled, _ = self._send_outcome(job_id, self._outcome_message(job_id, outcome, final=False, code=None))
         if settled:
             ex.early_sent = True
             self.logger.info(f"job {job_id}: reported that the client job ended its run: {outcome[1]}")
@@ -1392,7 +1386,7 @@ class JobExecutor(ClientExecutor):
                 self.logger.warning(f"job {job_id}: client job exited with code {code} after reporting {outcome[1]}")
 
             # Every run tells the server how it ended, success included.
-            payload = self._outcome_message(job_id, outcome, final=True)
+            payload = self._outcome_message(job_id, outcome, final=True, code=code)
             participant_summary = None
             try:
                 participant_summary = _build_participant_resource_report(
