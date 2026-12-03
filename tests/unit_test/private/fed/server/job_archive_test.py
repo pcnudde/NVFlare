@@ -28,8 +28,8 @@ from nvflare.fuel.utils.zip_utils import get_all_file_paths
 from nvflare.private.fed.server import job_archive, job_record
 from nvflare.private.fed.server.job_archive import (
     ArchiveState,
+    _archive_source_dirs,
     archive_meta,
-    archive_source_dirs,
     archive_workspace,
     remove_archive_sources,
 )
@@ -486,7 +486,7 @@ def test_save_workspace_archives_only_existing_deduplicated_sources(tmp_path, ca
     workspace, fl_ctx, job_manager = _make_workspace_save_inputs(str(run_dir), str(run_dir), str(result_root), missing)
     job_manager.save_workspace.return_value = "/store/job-1/workspace"
 
-    assert archive_source_dirs(workspace, "job-1") == [str(run_dir), str(result_root)]
+    assert _archive_source_dirs(workspace, "job-1") == [str(run_dir), str(result_root)]
     assert _save_workspace(job_manager, workspace, fl_ctx) is ArchiveState.STORED
 
     job_manager.save_workspace.assert_called_once_with("job-1", [str(run_dir), str(result_root)], fl_ctx)
@@ -576,7 +576,7 @@ def test_archive_cleanup_uses_derived_dirs_only(tmp_path, monkeypatch):
     assert not run_dir.exists()
     assert not result_dir.exists()
     assert (other_dir / "keep.txt").read_bytes() == b"keep"
-    assert archive_source_dirs(workspace, job_id) == []
+    assert _archive_source_dirs(workspace, job_id) == []
 
 
 def test_save_workspace_destroys_job_credential_before_archiving(tmp_path):

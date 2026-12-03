@@ -33,7 +33,7 @@ from nvflare.apis.job_def import JobMetaKey, RunStatus
 from nvflare.apis.job_def_manager_spec import JobDefManagerSpec
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey
 from nvflare.fuel.f3.traffic_stats import PeerTrafficCounters
-from nvflare.private.defs import CellMessageHeaderKeys, JobOutcomeMsgKey, new_cell_message
+from nvflare.private.defs import CellMessageHeaderKeys, ClientEndReason, JobOutcomeMsgKey, new_cell_message
 from nvflare.private.fed.resource_stats.collector import JobResourceCollector, assemble_participant_summary
 from nvflare.private.fed.resource_stats.coordinator import ResourceStatsCoordinator
 from nvflare.private.fed.resource_stats.handoff import read_terminal_handoff, write_terminal_handoff
@@ -42,6 +42,7 @@ from nvflare.private.fed.resource_stats.message_traffic import snapshot_message_
 from nvflare.private.fed.server.fed_server import FederatedServer
 from nvflare.private.fed.server.job_cmds import JobCommandModule
 from nvflare.private.fed.server.job_runner import JobRunner
+from nvflare.private.fed.utils.end_cause import EndOutcome
 from nvflare.tool.resources.resources_output import render_job_resources
 
 
@@ -138,7 +139,6 @@ def test_authenticated_report_to_workspace_query_and_human_output(tmp_path):
     # these bytes to the readable participant name "site-1".
     job_runner = JobRunner(str(tmp_path))
     job_runner.resource_stats = coordinator
-    job_runner._pending_client_outcomes = {job_id: {participant_name}}
     server = object.__new__(FederatedServer)
     server.logger = MagicMock()
     server.client_manager = MagicMock()
@@ -154,8 +154,11 @@ def test_authenticated_report_to_workspace_query_and_human_output(tmp_path):
         },
         {
             JobOutcomeMsgKey.JOB_ID: job_id,
+            JobOutcomeMsgKey.OUTCOME: EndOutcome.COMPLETED,
+            JobOutcomeMsgKey.REASON: ClientEndReason.RUN_ENDED,
+            JobOutcomeMsgKey.DETAIL: "",
+            JobOutcomeMsgKey.FINAL: True,
             JobOutcomeMsgKey.CODE: 0,
-            JobOutcomeMsgKey.REASON: "",
             JobOutcomeMsgKey.RESOURCE_REPORT: {
                 JobOutcomeMsgKey.PARTICIPANT_SUMMARY: participant_bytes,
             },
@@ -165,11 +168,9 @@ def test_authenticated_report_to_workspace_query_and_human_output(tmp_path):
     reply = FederatedServer.process_job_outcome(server, request)
 
     assert reply.payload == {JobOutcomeMsgKey.RESOURCE_REPORT_STATUS: "accepted"}
-    assert not job_runner.is_client_outcome_pending(job_id, participant_name)
 
     # Exercise the real server-parent handoff assembly path for the second
     # expected participant so final coverage is complete.
-    job_runner.bind_server_resource_generation(job_id, "test-launch")
     _terminal_handoff(
         run_dir,
         seconds=2240,
@@ -179,13 +180,7 @@ def test_authenticated_report_to_workspace_query_and_human_output(tmp_path):
         sent_bytes=3_000_000,
         received_bytes=4_500_000,
     )
-    fl_ctx = MagicMock()
-    fl_ctx.get_workspace.return_value.get_run_dir.return_value = str(run_dir)
-    JobRunner._accept_server_resource_report(
-        job_runner,
-        job_id,
-        fl_ctx,
-    )
+    job_runner._accept_server_resource_report(job_id, "test-launch", str(run_dir))
 
     finalized = coordinator.finalize_job(job_id)
     workspace_zip = _workspace_zip(run_dir)

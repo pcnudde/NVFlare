@@ -13,7 +13,6 @@
 # limitations under the License.
 
 """FL Server deployer."""
-import threading
 
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import FLContextKey, ReservedKey, SiteType, SystemComponents
@@ -130,16 +129,13 @@ class ServerDeployer:
 
             component_security_check(fl_ctx)
 
-            threading.Thread(target=self._start_job_runner, args=[job_runner, fl_ctx]).start()
+            job_runner.start(fl_ctx)
             services.status = ServerStatus.STARTED
 
             services.engine.fire_event(EventType.SYSTEM_START, fl_ctx)
             self.logger.info("deployed FLARE Server.")
 
         return services
-
-    def _start_job_runner(self, job_runner, fl_ctx):
-        job_runner.run(fl_ctx)
 
     def close(self):
         """To close the services."""

@@ -18,8 +18,6 @@ from typing import Optional
 
 from nvflare.apis.client import Client
 from nvflare.apis.fl_constant import MachineStatus
-from nvflare.apis.fl_context import FLContext
-from nvflare.apis.job_def import Job
 from nvflare.apis.job_def_manager_spec import JobDefManagerSpec
 from nvflare.apis.server_engine_spec import ServerEngineSpec
 from nvflare.apis.shareable import Shareable
@@ -48,20 +46,6 @@ class ServerEngineInternalSpec(ServerEngineSpec, ABC):
     @abstractmethod
     def get_app_run_info(self, job_id) -> Optional[RunInfo]:
         """Gets the app RunInfo from the child process."""
-        pass
-
-    @abstractmethod
-    def start_app_on_server(self, fl_ctx: FLContext, job: Job = None, job_clients=None) -> str:
-        """Start the FL app on Server.
-
-        Returns:
-            An error message. An empty string if successful.
-        """
-        pass
-
-    @abstractmethod
-    def abort_app_on_server(self, job_id: str):
-        """Abort the application on the server."""
         pass
 
     @abstractmethod
@@ -172,18 +156,6 @@ class ServerEngineInternalSpec(ServerEngineSpec, ABC):
             client_name: client name
 
         Returns: registered client
-
-        """
-        pass
-
-    @abstractmethod
-    def get_job_clients(self, client_sites) -> {}:
-        """To get the participating clients for the job
-
-        Args:
-            client_sites: clients with the dispatching info
-
-        Returns:
 
         """
         pass

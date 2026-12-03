@@ -1021,14 +1021,14 @@ def test_simulator_job_is_not_stopped_as_untracked(run_simulator):
     seen = {}
 
     def client_side(server):
-        seen["server job table"] = dict(server.engine.run_processes)
+        seen["job runner"] = server.engine.job_runner
         seen["parent link"] = server.parent_link
 
     runner, run_status, job_cell = run_simulator(client_side)
 
-    # The server keeps a job table for the jobs that it launches as processes, and stops a server job that asks
-    # about a job that is not in it. The simulator job is not in that table and its server job never asks.
-    assert seen == {"server job table": {}, "parent link": None}
+    # A server keeps a record of each job that it launches as a process, and stops a server job that asks about
+    # a job without record. The simulator server has no job runner to keep one, and its server job never asks.
+    assert seen == {"job runner": None, "parent link": None}
     requests_to_parent = [
         request
         for request in job_cell.mock_calls

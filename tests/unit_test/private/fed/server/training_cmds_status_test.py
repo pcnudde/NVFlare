@@ -15,7 +15,10 @@
 from types import SimpleNamespace
 
 from nvflare.apis.fl_constant import MachineStatus
+from nvflare.apis.job_def import RunStatus
 from nvflare.private.fed.server.training_cmds import _server_status_value
+from nvflare.private.fed.utils.end_cause import EndOutcome
+from tests.job_lifecycle_test_utils import RIG_WATCHDOG, RunnerRig
 
 
 def _make_engine(machine_status: MachineStatus):
@@ -36,3 +39,38 @@ def test_server_status_value_stopped_when_no_jobs():
 def test_server_status_value_starting():
     engine = _make_engine(MachineStatus.STARTING)
     assert _server_status_value(engine) == MachineStatus.STARTING.value
+
+
+@RIG_WATCHDOG
+def test_server_status_stopped_after_last_job_published(tmp_path, monkeypatch):
+    rig = RunnerRig(tmp_path, monkeypatch)
+    try:
+        seen = {}
+        archive_workspace = rig.runner_module.archive_workspace
+
+        def archive(*args):
+            seen["during the archive"] = _server_status_value(rig.engine)
+            return archive_workspace(*args)
+
+        monkeypatch.setattr(rig.runner_module, "archive_workspace", archive)
+        assert _server_status_value(rig.engine) == MachineStatus.STOPPED.value
+
+        rig.during("start_clients", lambda: seen.update({"during the start": _server_status_value(rig.engine)}))
+        job_id = rig.run_job()
+        # A site that is only suspected is not waited for, and keeps its grace to end by itself.
+        rig.heartbeat("site-2", [])
+        rig.sj_report(job_id, EndOutcome.COMPLETED)
+        rig.client_report("site-1", job_id)
+        rig.sj_exit(job_id, 0)
+        assert _server_status_value(rig.engine) == MachineStatus.STARTED.value
+        rig.run_close()
+
+        started = MachineStatus.STARTED.value
+        assert seen == {"during the start": started, "during the archive": started}
+        assert rig.status(job_id) == RunStatus.FINISHED_COMPLETED
+        # The server still remembers the job for the grace of its sites; it does not work on it any more.
+        assert rig.view(job_id).published and rig.heartbeat("site-2", [job_id]) == []
+        assert _server_status_value(rig.engine) == MachineStatus.STOPPED.value
+        assert rig.engine.get_engine_info().app_names == {}
+    finally:
+        rig.close()

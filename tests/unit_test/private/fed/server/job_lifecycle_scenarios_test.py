@@ -216,14 +216,7 @@ def test_site_is_told_to_abort_a_job_the_server_does_not_run(sp):
     assert sp.heartbeat("site-1", [job, "job-of-an-earlier-server"]) == ["job-of-an-earlier-server"]
 
 
-@pytest.mark.parametrize(
-    "step",
-    [
-        "scan",
-        pytest.param("check", marks=pytest.mark.xfail(strict=True, reason="A1")),
-        pytest.param("deploy", marks=pytest.mark.xfail(strict=True, reason="A1")),
-    ],
-)
+@pytest.mark.parametrize("step", ["scan", "check", "deploy"])
 def test_delete_during_admission_keeps_admission_alive(sp, step):
     claimed = step == "deploy"
     victim = sp.submit("victim")
@@ -287,13 +280,7 @@ def test_boot_marks_untracked_jobs_abandoned(sp):
         assert sp.status(job) is None
 
 
-@pytest.mark.parametrize(
-    "min_sites",
-    [
-        pytest.param(1, id="tolerated", marks=pytest.mark.xfail(strict=True, reason="B1")),
-        pytest.param(2, id="violated", marks=pytest.mark.xfail(strict=True, reason="B1")),
-    ],
-)
+@pytest.mark.parametrize("min_sites", [pytest.param(1, id="tolerated"), pytest.param(2, id="violated")])
 def test_client_failure_during_the_start_window(new_sp, min_sites):
     sp = new_sp(min_sites=min_sites)
     start = sp.hold("start_clients")
@@ -347,17 +334,10 @@ def unsafe_job_report(sp, job):
 @pytest.mark.parametrize(
     "prepare_stop, status",
     [
-        pytest.param(admin_abort, FINISHED_ABORTED, id="admin", marks=pytest.mark.xfail(strict=True, reason="B2")),
-        pytest.param(
-            server_stop_of_an_earlier_shutdown,
-            FINISHED_ABORTED,
-            id="forced_shutdown",
-            marks=pytest.mark.xfail(strict=True, reason="B2"),
-        ),
-        pytest.param(cc_shutdown, FINISHED_ABORTED, id="cc", marks=pytest.mark.xfail(strict=True, reason="B2")),
-        pytest.param(
-            unsafe_job_report, FAILED_TO_RUN, id="client_unsafe", marks=pytest.mark.xfail(strict=True, reason="B2")
-        ),
+        pytest.param(admin_abort, FINISHED_ABORTED, id="admin"),
+        pytest.param(server_stop_of_an_earlier_shutdown, FINISHED_ABORTED, id="forced_shutdown"),
+        pytest.param(cc_shutdown, FINISHED_ABORTED, id="cc"),
+        pytest.param(unsafe_job_report, FAILED_TO_RUN, id="client_unsafe"),
     ],
 )
 def test_stop_during_the_start_window_is_kept(sp, prepare_stop, status):
@@ -380,7 +360,6 @@ def test_stop_during_the_start_window_is_kept(sp, prepare_stop, status):
     assert sp.sent(SJ_STOP) and "site-2" in sp.stop_targets(job)
 
 
-@pytest.mark.xfail(strict=True, reason="B5")
 def test_shutdown_and_restart_see_a_job_in_the_start_window(sp):
     start = sp.hold("start_clients")
     job = sp.submit()
@@ -415,9 +394,9 @@ def log_out(sp, site):
 @pytest.mark.parametrize(
     "lose",
     [
-        pytest.param(lose_the_report, id="lost_report", marks=pytest.mark.xfail(strict=True, reason="C1")),
-        pytest.param(reregister, id="reregistered", marks=pytest.mark.xfail(strict=True, reason="C1")),
-        pytest.param(log_out, id="logout", marks=pytest.mark.xfail(strict=True, reason="C1")),
+        pytest.param(lose_the_report, id="lost_report"),
+        pytest.param(reregister, id="reregistered"),
+        pytest.param(log_out, id="logout"),
     ],
 )
 def test_client_loss_after_a_completed_report_keeps_completed(sp, lose):
@@ -480,7 +459,6 @@ def test_shutdown_during_finalization_is_recovered(sp, stage):
     assert sp.timeline.kinds(job_id=job).count(WORKSPACE_STORED) <= 1
 
 
-@pytest.mark.xfail(strict=True, reason="H1")
 def test_reregistered_site_reaches_the_server_job(sp):
     job = run_job(sp)
     for site in sp.sites:

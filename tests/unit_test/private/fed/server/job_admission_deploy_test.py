@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for job_admission.deploy_job() — focusing on timeout/failure classification
-and the min_sites / required_sites abort logic.
+"""Unit tests for job_admission.deploy_job() — focusing on timeout/failure classification.
+
+Whether a job can run without the sites that failed is decided by its job record, not by deploy_job().
 
 The test infrastructure stubs out all engine/fl_ctx interaction so that only
 deploy_job()'s own logic is exercised."""
@@ -37,7 +38,19 @@ from nvflare.lighter.utils import Identity, generate_cert, generate_keys, serial
 from nvflare.private.admin_defs import Message, MsgHeader, ReturnCode
 from nvflare.private.defs import RequestHeader
 from nvflare.private.fed.server.job_admission import deploy_job
-from nvflare.private.fed.server.job_runner import JobRunner
+from nvflare.private.fed.server.job_record import (
+    Claimed,
+    Deploy,
+    Deployed,
+    JobRecord,
+    JobRegistry,
+    LaunchSJ,
+    LifecycleConfig,
+    Site,
+    SJLaunched,
+    StartClients,
+)
+from nvflare.private.fed.server.job_roster import check_site_policy
 from nvflare.private.fed.utils.job_cert_utils import (
     JOB_CERT_VALID_DAYS,
     get_cert_job_id,
@@ -204,13 +217,14 @@ def test_secure_deploy_issues_server_and_client_job_credentials(tmp_path):
         patch(f"{_ADMISSION}.require_signed_jobs", return_value=False),
     ):
         deployer_cls.return_value.deploy.return_value = ""
-        job_id, failed_clients = _deploy(job, sites, fl_ctx, workspace_root=str(tmp_path), fire_event=fire_event)
+        ok, failed, clients = _deploy(job, sites, fl_ctx, workspace_root=str(tmp_path), fire_event=fire_event)
 
-    assert (job_id, failed_clients) == (JOB_ID, [])
+    assert (ok, failed) == ({"site-1"}, {})
+    assert clients == engine.validate_targets.return_value[0]
+    # Whether the job is deployed is known only once the site policy is checked: the caller says so.
     assert [call.args for call in fire_event.call_args_list] == [
         (EventType.DEPLOY_JOB_TO_SERVER, fl_ctx),
         (EventType.DEPLOY_JOB_TO_CLIENT, fl_ctx),
-        (EventType.JOB_DEPLOYED, fl_ctx),
     ]
     assert "server: OK" in props[FLContextKey.JOB_DEPLOY_DETAIL]
 
@@ -284,31 +298,35 @@ def _run_deploy(job, sites, fl_ctx):
 
 class TestDeployJobTimeoutClassification:
     def test_timeout_reply_counted_as_failed_client(self):
-        """A client that returns None (timeout) must appear in failed_clients."""
+        """A client that returns None (timeout) must appear in the failed sites."""
         token_to_reply = {"token-1": _ok_reply(), "token-2": None}
         fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=1)
 
-        _, failed = _run_deploy(job, sites, fl_ctx)
+        ok, failed, _ = _run_deploy(job, sites, fl_ctx)
 
-        assert "site-2" in failed
+        assert ok == {"site-1"}
+        assert failed == {"site-2": "no reply (deployment timeout)"}
 
     def test_ok_reply_not_in_failed_clients(self):
-        """A client that returns OK must not appear in failed_clients."""
+        """A client that returns OK must not appear in the failed sites."""
         token_to_reply = {"token-1": _ok_reply()}
         fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=1)
 
-        _, failed = _run_deploy(job, sites, fl_ctx)
+        ok, failed, clients = _run_deploy(job, sites, fl_ctx)
 
-        assert failed == []
+        assert (ok, failed) == ({"site-1"}, {})
+        assert [client.name for client in clients] == ["site-1"]
 
-    def test_explicit_error_reply_counted_as_failed_client(self):
-        """An explicit error reply (non-OK return code) must appear in failed_clients."""
-        token_to_reply = {"token-1": _ok_reply(), "token-2": _error_reply("disk full")}
+    @pytest.mark.parametrize("body, text", [("disk full", "disk full"), ("", f"return code {ReturnCode.ERROR}")])
+    def test_explicit_error_reply_counted_as_failed_client(self, body, text):
+        """An explicit error reply (non-OK return code) must appear in the failed sites, with what it says."""
+        token_to_reply = {"token-1": _ok_reply(), "token-2": _error_reply(body)}
         fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=1)
 
-        _, failed = _run_deploy(job, sites, fl_ctx)
+        ok, failed, _ = _run_deploy(job, sites, fl_ctx)
 
-        assert "site-2" in failed
+        assert ok == {"site-1"}
+        assert failed == {"site-2": text}
 
     def test_timeout_recorded_in_deploy_detail(self):
         """Timed-out clients must produce a 'deployment timeout' entry, not 'unknown'."""
@@ -332,29 +350,65 @@ class TestDeployJobTimeoutClassification:
         assert not any("unknown" in entry for entry in detail), f"Old 'unknown' label should not appear; got: {detail}"
 
     def test_mixed_outcomes_all_correctly_classified(self):
-        """OK + error + timeout in one batch: only error and timeout end up in failed_clients."""
+        """OK + error + timeout in one batch: only error and timeout end up in the failed sites."""
         token_to_reply = {
             "token-1": _ok_reply(),
             "token-2": _error_reply("out of memory"),
             "token-3": None,  # timeout
         }
         fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=1)
+        captured = {}
+        fl_ctx.set_prop.side_effect = lambda key, val, **kw: captured.__setitem__(key, val)
 
-        _, failed = _run_deploy(job, sites, fl_ctx)
+        ok, failed, clients = _run_deploy(job, sites, fl_ctx)
 
-        assert "site-1" not in failed  # OK → not failed
-        assert "site-2" in failed  # explicit error → failed
-        assert "site-3" in failed  # timeout → failed
+        assert ok == {"site-1"}
+        assert failed == {"site-2": "out of memory", "site-3": "no reply (deployment timeout)"}
+        # Every client that was asked is returned, also one that failed.
+        assert [client.name for client in clients] == ["site-1", "site-2", "site-3"]
+        assert captured[FLContextKey.JOB_DEPLOY_DETAIL] == [
+            "site-1: OK",
+            "site-2: out of memory",
+            "site-3: no reply (deployment timeout)",
+        ]
+
+    def test_site_without_reply_entry_counts_as_timed_out(self):
+        """A client that the admin server returns nothing for did not deploy."""
+        fl_ctx, engine, job, sites = _build_fl_ctx({"token-1": _ok_reply(), "token-2": _ok_reply()})
+        engine.server.admin_server.send_requests_and_get_reply_dict.return_value = {"token-1": _ok_reply()}
+
+        ok, failed, _ = _run_deploy(job, sites, fl_ctx)
+
+        assert ok == {"site-1"}
+        assert failed == {"site-2": "no reply (deployment timeout)"}
+
+    def test_site_that_is_no_longer_registered_is_a_failed_site(self):
+        """A site that lost its session after the job was scheduled fails like any other site."""
+        fl_ctx, engine, job, sites = _build_fl_ctx({"token-1": _ok_reply(), "token-2": _ok_reply()})
+        registered = engine.validate_targets.return_value[0][:1]
+        engine.validate_targets.return_value = (registered, ["site-2"])
+        engine.server.admin_server.send_requests_and_get_reply_dict.return_value = {"token-1": _ok_reply()}
+        captured = {}
+        fl_ctx.set_prop.side_effect = lambda key, val, **kw: captured.__setitem__(key, val)
+
+        ok, failed, clients = _run_deploy(job, sites, fl_ctx)
+
+        assert ok == {"site-1"}
+        assert failed == {"site-2": "the client is not registered"}
+        assert clients == registered
+        assert captured[FLContextKey.JOB_DEPLOY_DETAIL] == ["site-2: not registered", "site-1: OK"]
+        [requests] = engine.server.admin_server.send_requests_and_get_reply_dict.call_args.args
+        assert set(requests) == {"token-1"}
 
 
 # ---------------------------------------------------------------------------
-# min_sites logic with timeouts treated as failures
+# The site policy is not judged by deploy_job
 # ---------------------------------------------------------------------------
 
 
-class TestDeployJobMinSites:
-    def test_timeout_does_not_abort_when_within_min_sites(self):
-        """One timeout but two OK; min_sites=2 → 2 ok ≥ 2 → proceed."""
+class TestDeployJobLeavesTheSitePolicyToTheJobRecord:
+    def test_timeout_within_min_sites_is_returned_as_a_failed_site(self):
+        """One timeout but two OK; min_sites=2."""
         token_to_reply = {
             "token-1": _ok_reply(),
             "token-2": None,
@@ -362,106 +416,53 @@ class TestDeployJobMinSites:
         }
         fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=2)
 
-        job_id, failed = _run_deploy(job, sites, fl_ctx)
+        ok, failed, _ = _run_deploy(job, sites, fl_ctx)
 
-        assert "site-2" in failed
-        assert job_id == JOB_ID
+        assert ok == {"site-1", "site-3"}
+        assert set(failed) == {"site-2"}
 
-    def test_timeout_aborts_when_below_min_sites(self):
-        """All clients time out; min_sites=2 → 0 ok < 2 → RuntimeError."""
-        token_to_reply = {"token-1": None, "token-2": None}
-        fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=2)
+    @pytest.mark.parametrize(
+        "token_to_reply, required_sites, expected_failed",
+        [
+            ({"token-1": None, "token-2": None}, None, {"site-1", "site-2"}),
+            ({"token-1": _ok_reply(), "token-2": None, "token-3": _error_reply("refused")}, None, {"site-2", "site-3"}),
+            ({"token-1": None, "token-2": _ok_reply(), "token-3": _ok_reply()}, ["site-1"], {"site-1"}),
+        ],
+        ids=["none_ok", "below_min_sites", "required_site"],
+    )
+    def test_failures_that_break_the_site_policy_are_returned_and_not_raised(
+        self, token_to_reply, required_sites, expected_failed
+    ):
+        fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=2, required_sites=required_sites)
 
-        with pytest.raises(RuntimeError, match="deploy failure"):
-            _run_deploy(job, sites, fl_ctx)
+        ok, failed, _ = _run_deploy(job, sites, fl_ctx)
 
-    def test_timeout_aborts_below_min_sites_mixed(self):
-        """One OK but two fail (1 error + 1 timeout); min_sites=2 → 1 ok < 2 → abort."""
-        token_to_reply = {
-            "token-1": _ok_reply(),
-            "token-2": None,
-            "token-3": _error_reply("refused"),
-        }
-        fl_ctx, engine, job, sites = _build_fl_ctx(token_to_reply, min_sites=2)
-
-        with pytest.raises(RuntimeError, match="deploy failure"):
-            _run_deploy(job, sites, fl_ctx)
+        assert set(failed) == expected_failed
+        assert ok == set(sites) - expected_failed
+        # The same failures end the start of the job once its record has them.
+        assert check_site_policy(sorted(ok), sorted(failed), job.min_sites, job.required_sites)
 
 
 # ---------------------------------------------------------------------------
-# Full startup sequence integration-style test
+# From the deploy to the start of the client jobs
 # ---------------------------------------------------------------------------
 
 
-class TestDeployAndStartIntegration:
-    """Verify the full deploy → start sequence correctly handles timeouts at both phases."""
+def test_deploy_timeout_excluded_from_start_run():
+    """A client that timed out at deployment is not asked to start the job."""
+    fl_ctx, engine, job, sites = _build_fl_ctx({"token-1": _ok_reply(), "token-2": None}, min_sites=1)
+    for client in engine.validate_targets.return_value[0]:
+        client.to_dict.return_value = {"name": client.name}
 
-    @patch("nvflare.private.fed.server.job_runner.check_client_replies")
-    @patch("nvflare.private.fed.server.job_runner.ConfigService.get_bool_var", return_value=True)
-    def test_deploy_timeout_excluded_from_start_run(self, mock_get_bool, mock_check_replies):
-        """Clients that time out at deployment are excluded from _start_run's client_sites
-        so the start-job phase never sees them."""
-        mock_check_replies.return_value = []  # all start-job replies OK
+    ok, failed, clients = _run_deploy(job, sites, fl_ctx)
 
-        runner = JobRunner(workspace_root="/tmp")
-        runner.log_info = MagicMock()
-        runner.log_warning = MagicMock()
-        runner.fire_event = MagicMock()
+    registry = JobRegistry(LifecycleConfig())
+    assert registry.begin_claim(JobRecord(job=job, sites={name: Site(name, sites[name]) for name in sites}))
+    assert isinstance(registry.apply(JOB_ID, Claimed(True)).reply, Deploy)
+    participants = [client for client in clients if client.name in ok]
+    launch = registry.apply(JOB_ID, Deployed(frozenset(ok), failed, participants)).reply
+    start = registry.apply(JOB_ID, SJLaunched(MagicMock(), "launch-1", None, False)).reply
 
-        # Two clients: site-1 OK, site-2 deployment timeout
-        client1 = MagicMock(spec=Client)
-        client1.token = "token-1"
-        client1.name = "site-1"
-        client1.to_dict.return_value = {"name": "site-1"}
-
-        client2 = MagicMock(spec=Client)
-        client2.token = "token-2"
-        client2.name = "site-2"
-
-        engine = MagicMock()
-        engine.validate_targets.return_value = ([client1, client2], [])
-        engine.get_job_clients.return_value = {"token-1": client1}
-        engine.start_app_on_server.return_value = ""
-        engine.start_client_job.return_value = [MagicMock()]
-
-        admin_server = MagicMock()
-        admin_server.timeout = 10.0
-        admin_server.send_requests_and_get_reply_dict.return_value = {
-            "token-1": _ok_reply(),
-            "token-2": None,  # deployment timeout
-        }
-        engine.server.admin_server = admin_server
-
-        fl_ctx = MagicMock()
-        fl_ctx.get_engine.return_value = engine
-        fl_ctx.get_peer_context.return_value = None
-        deploy_detail = []
-        fl_ctx.get_prop.return_value = deploy_detail
-
-        job = MagicMock(spec=Job)
-        job.job_id = JOB_ID
-        job.meta = {}
-        job.min_sites = 1
-        job.required_sites = []
-        job.get_deployment.return_value = {"app": ["site-1", "site-2"]}
-        job.get_application.return_value = b"app_data"
-
-        client_sites = {"site-1": MagicMock(), "site-2": MagicMock()}
-
-        job_id, failed = _run_deploy(job, client_sites, fl_ctx)
-
-        # site-2 must be in failed (deployment timeout)
-        assert "site-2" in failed
-        # site-1 must not be in failed
-        assert "site-1" not in failed
-
-        # In the real run() loop, deployable_clients = client_sites - failed_clients.
-        # Verify _start_run actually uses only deployable clients.
-        deployable = {k: v for k, v in client_sites.items() if k not in failed}
-        assert "site-1" in deployable
-        assert "site-2" not in deployable
-
-        runner._start_run(job_id=job_id, job=job, client_sites=deployable, fl_ctx=fl_ctx)
-
-        engine.start_client_job.assert_called_once_with(job, deployable, fl_ctx)
-        assert mock_check_replies.call_args.kwargs["client_sites"] == ["site-1"]
+    # The reservation of the site that did not deploy is given back before the server job is launched.
+    assert launch == LaunchSJ(cancel=("site-2",))
+    assert start == StartClients(sites=("site-1",))

@@ -68,7 +68,7 @@ from nvflare.apis.utils.job_submit_token import canonical_job_content_hash, vali
 from nvflare.app_common.logging.constants import client_log_path, client_log_staging_root
 from nvflare.app_common.logging.log_staging import ClientLogStaging
 from nvflare.fuel.hci.conn import Connection
-from nvflare.fuel.hci.proto import ConfirmMethod, MetaKey, MetaStatusValue, ReplyKeyword, make_meta
+from nvflare.fuel.hci.proto import AbortJobResult, ConfirmMethod, MetaKey, MetaStatusValue, make_meta
 from nvflare.fuel.hci.reg import CommandModule, CommandModuleSpec, CommandSpec
 from nvflare.fuel.hci.server.authz import PreAuthzReturnCode
 from nvflare.fuel.hci.server.binary_transfer import BinaryTransfer
@@ -98,6 +98,7 @@ from nvflare.private.fed.resource_stats.report_reader import (
 from nvflare.private.fed.server.admin import new_message
 from nvflare.private.fed.server.job_meta_validator import JobMetaValidator
 from nvflare.private.fed.server.job_outputs import outputs_only_refusal
+from nvflare.private.fed.server.job_record import StopKind, StopSource
 from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.server.server_engine_internal_spec import ServerEngineInternalSpec
 from nvflare.private.fed.utils.fed_utils import extract_participants
@@ -149,6 +150,42 @@ def _resource_job_name(job: Job, job_id: str | None = None) -> str:
 
 def _append_no_such_job_error(conn: Connection, job_id: str):
     conn.append_error(f"no such job: {job_id}", meta=make_meta(MetaStatusValue.INVALID_JOB_ID, job_id))
+
+
+# What abort_job answers for each result of the stop request:
+# (abort result, reply status, audit action, audit reason, message)
+_ABORT_REPLIES = {
+    StopKind.ABORTED_BEFORE_START: (
+        AbortJobResult.ABORTED,
+        MetaStatusValue.OK,
+        "job.abort.before_execution",
+        "aborted_before_execution",
+        "Job {job_id} was aborted before it started.",
+    ),
+    StopKind.STOP_ACCEPTED: (
+        AbortJobResult.ABORT_REQUESTED,
+        MetaStatusValue.OK,
+        "job.abort.requested",
+        "abort_requested",
+        "Abort of job {job_id} has been requested.",
+    ),
+    StopKind.ALREADY_ENDING: (
+        AbortJobResult.JOB_FINISHING,
+        MetaStatusValue.JOB_FINISHING,
+        "job.abort.finishing",
+        "job_finishing",
+        "Job {job_id} is already ending with outcome {verdict}; the outcome is unchanged. "
+        "A server job process that is still running is stopped now; "
+        "server-side results it had not uploaded yet may be missing.",
+    ),
+    StopKind.ALREADY_FINISHED: (
+        AbortJobResult.ALREADY_FINISHED,
+        MetaStatusValue.OK,
+        "job.abort.unchanged",
+        "already_finished",
+        "Job {job_id} already finished with status {status}.",
+    ),
+}
 
 
 def _create_list_job_cmd_parser():
@@ -428,6 +465,14 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
                 if job_status != RunStatus.RUNNING.value:
                     record("logging.job.rejected", reason="job_not_running")
                     conn.append_error(f"Job {job_id} must be running but is {job_status}")
+                    return
+                # A job is stored as running until it is closed, also after its server job process ended.
+                if not engine.job_runner.is_server_job_reachable(job_id):
+                    record("logging.job.rejected", reason="job_not_running")
+                    conn.append_error(
+                        f"Job {job_id} is ending: its server job process no longer runs",
+                        meta=make_meta(MetaStatusValue.JOB_NOT_RUNNING, job_id),
+                    )
                     return
         except Exception as e:
             record("logging.job.error", reason="status_check_failed")
@@ -1404,49 +1449,37 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
 
     def abort_job(self, conn: Connection, args: List[str]):
         engine = conn.app_ctx
-        job_runner = engine.job_runner
         audit_action = "job.abort.error"
         audit_reason = "processing_error"
         job_id = None
 
         try:
             job_id = conn.get_prop(self.JOB_ID)
+            reason = f"aborted by {conn.get_prop(ConnProps.USER_NAME)}"
             with engine.new_context() as fl_ctx:
-                job_status = job_runner.abort_before_start(job_id, fl_ctx)
-                if job_status is job_runner.STARTING:
-                    audit_action, audit_reason = "job.abort.retry_required", "job_starting"
-                    message = f"Job {job_id} {ReplyKeyword.JOB_STARTING_RETRY_ABORT}"
-                    conn.append_error(message, meta=make_meta(MetaStatusValue.ERROR, message))
-                    return
-                if job_status in [RunStatus.SUBMITTED.value, RunStatus.DISPATCHED.value]:
-                    audit_action, audit_reason = "job.abort.before_execution", "aborted_before_execution"
-                    message = f"Aborted the job {job_id} before running it."
-                    conn.append_string(message)
-                    conn.append_success("", meta=make_meta(MetaStatusValue.OK, message))
-                    return
-                if not is_terminal_job_status(job_status):
-                    error = job_runner.stop_run(job_id, fl_ctx)
-                    if not error:
-                        audit_action, audit_reason = "job.abort.requested", "abort_requested"
-                        message = "Abort signal has been sent to the server app."
-                        conn.append_string(message)
-                        conn.append_success("", meta=make_meta(MetaStatusValue.OK, message))
-                        return
-
-                    # Completion publishes the final status before removing the running job.
-                    if job_status == RunStatus.RUNNING:
-                        job = engine.job_def_manager.get_job(job_id, fl_ctx)
-                        job_status = job.meta.get(JobMetaKey.STATUS) if job else None
-                    if not is_terminal_job_status(job_status):
-                        audit_action, audit_reason = "job.abort.error", "abort_request_failed"
-                        conn.append_error(error, meta=make_meta(MetaStatusValue.INTERNAL_ERROR, error))
-                        return
-
-                audit_action, audit_reason = "job.abort.unchanged", "already_finished"
-                message = f"Job for {job_id} is already completed."
-                conn.append_string(message)
-                conn.append_success("", meta=make_meta(MetaStatusValue.OK, message))
+                result = engine.job_runner.request_stop(job_id, StopSource.ADMIN_ABORT, reason, fl_ctx)
+            if result.kind is StopKind.NO_SUCH_JOB:
+                audit_action, audit_reason = "job.abort.rejected", "missing_job"
+                _append_no_such_job_error(conn, job_id)
+                return
+            abort_result, status, audit_action, audit_reason, text = _ABORT_REPLIES[result.kind]
+            message = text.format(job_id=job_id, status=result.stored_status, verdict=result.verdict)
+            conn.append_string(message)
+            conn.append_success(
+                "",
+                meta=make_meta(
+                    status,
+                    message,
+                    extra={
+                        MetaKey.JOB_ID: job_id,
+                        MetaKey.ABORT_RESULT: abort_result,
+                        MetaKey.JOB_STATUS: result.stored_status,
+                        MetaKey.JOB_VERDICT: result.verdict,
+                    },
+                ),
+            )
         except Exception as e:
+            audit_action, audit_reason = "job.abort.error", "processing_error"
             conn.append_error(
                 f"Exception occurred trying to abort job: {secure_format_exception(e)}",
                 meta=make_meta(MetaStatusValue.INTERNAL_ERROR, f"exception {type(e)}"),
@@ -2297,7 +2330,7 @@ class JobCommandModule(CommandModule, CommandUtil, BinaryTransfer):
         topic = args[2]
         cmd_data = conn.get_prop(ConnProps.CMD_PROPS)
 
-        if job_id not in engine.run_processes:
+        if not engine.job_runner.is_server_job_reachable(job_id):
             conn.append_error(
                 f"Job_id: {job_id} is not running.", meta=make_meta(MetaStatusValue.JOB_NOT_RUNNING, job_id)
             )

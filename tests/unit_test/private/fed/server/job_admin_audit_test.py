@@ -16,14 +16,11 @@
 
 import json
 from contextlib import contextmanager, nullcontext
-from threading import Lock
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from nvflare.apis.fl_constant import ReservedKey
-from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import JobMetaKey
 from nvflare.apis.job_def_manager_spec import RunStatus
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey
@@ -36,7 +33,7 @@ from nvflare.fuel.sec.audit import Auditor, AuditService
 from nvflare.private.admin_defs import MsgHeader, error_reply, ok_reply
 from nvflare.private.fed.server import job_cmds
 from nvflare.private.fed.server.job_cmds import JobCommandModule
-from nvflare.private.fed.server.job_runner import JobRunner
+from nvflare.private.fed.server.job_record import StopKind, StopResult, StopSource
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.server.server_engine import ServerEngine
 
@@ -97,7 +94,8 @@ def audit_records(tmp_path, monkeypatch):
 
 
 def make_engine(manager):
-    return SimpleNamespace(job_def_manager=manager, new_context=lambda: nullcontext(object()))
+    # The server job process of every job can be reached unless a test says otherwise.
+    return SimpleNamespace(job_def_manager=manager, job_runner=MagicMock(), new_context=lambda: nullcontext(object()))
 
 
 def make_job(status=RunStatus.FINISHED_COMPLETED.value):
@@ -218,42 +216,68 @@ def test_delete_of_a_job_that_is_gone_is_rejected_as_missing(audit_records):
     assert not conn.successes
 
 
+_RUNNING = RunStatus.RUNNING.value
+_ABORTED = RunStatus.FINISHED_ABORTED.value
+_COMPLETED = RunStatus.FINISHED_COMPLETED.value
+
+
 @pytest.mark.parametrize(
-    "state, signal_result, expected_action, reason",
+    "result, expected_action, reason",
     [
-        ("starting", None, "job.abort.retry_required", "job_starting"),
-        (RunStatus.SUBMITTED.value, None, "job.abort.before_execution", "aborted_before_execution"),
-        (RunStatus.DISPATCHED.value, None, "job.abort.before_execution", "aborted_before_execution"),
-        (RunStatus.FINISHED_COMPLETED.value, None, "job.abort.unchanged", "already_finished"),
-        (RunStatus.RUNNING.value, None, "job.abort.requested", "abort_requested"),
-        (None, "exception-private", "job.abort.error", "abort_request_failed"),
-        ("exception", None, "job.abort.error", "processing_error"),
+        (
+            StopResult(StopKind.ABORTED_BEFORE_START, _ABORTED, _ABORTED),
+            "job.abort.before_execution",
+            "aborted_before_execution",
+        ),
+        (
+            StopResult(StopKind.STOP_ACCEPTED, RunStatus.DISPATCHED.value, _ABORTED),
+            "job.abort.requested",
+            "abort_requested",
+        ),
+        (StopResult(StopKind.STOP_ACCEPTED, _RUNNING, _ABORTED), "job.abort.requested", "abort_requested"),
+        (StopResult(StopKind.ALREADY_ENDING, _RUNNING, _COMPLETED), "job.abort.finishing", "job_finishing"),
+        (StopResult(StopKind.ALREADY_FINISHED, _COMPLETED, _COMPLETED), "job.abort.unchanged", "already_finished"),
+        (StopResult(StopKind.NO_SUCH_JOB, None, None), "job.abort.rejected", "missing_job"),
+        (RuntimeError("exception-private"), "job.abort.error", "processing_error"),
     ],
 )
 def test_abort_reports_observed_state_without_claiming_execution_completion(
-    audit_records, state, signal_result, expected_action, reason
+    audit_records, result, expected_action, reason
 ):
     records, _writer = audit_records
-    starting = object()
-    runner = SimpleNamespace(
-        STARTING=starting,
-        abort_before_start=MagicMock(return_value=starting if state == "starting" else state),
-        stop_run=MagicMock(return_value=signal_result),
-    )
-    if state == "exception":
-        runner.abort_before_start.side_effect = RuntimeError("exception-private")
     engine = make_engine(object())
-    engine.job_runner = runner
+    engine.job_runner.request_stop.side_effect = [result]
     conn = job_connection(engine)
+    conn.set_prop(ConnProps.USER_NAME, "verified-admin@example.org")
+
     JobCommandModule().abort_job(conn, ["abort_job", JOB_ID])
+
     [event] = records()
     assert event["action"] == expected_action
     assert event["message"] == "reason=" + reason
     assert event["job"] == JOB_ID
-    if expected_action in {"job.abort.retry_required", "job.abort.before_execution", "job.abort.unchanged"}:
-        runner.stop_run.assert_not_called()
-    elif state != "exception":
-        runner.stop_run.assert_called_once()
+    # The command records what the job runner answered; it stops nothing itself.
+    [stop_request] = engine.job_runner.mock_calls
+    assert stop_request.args[:3] == (JOB_ID, StopSource.ADMIN_ABORT, "aborted by verified-admin@example.org")
+
+
+def test_abort_request_is_reported_as_requested_and_not_as_sent(audit_records):
+    records, _writer = audit_records
+    engine = make_engine(object())
+    engine.job_runner.request_stop.return_value = StopResult(StopKind.STOP_ACCEPTED, _RUNNING, _ABORTED)
+    conn = job_connection(engine, _RUNNING)
+
+    JobCommandModule().abort_job(conn, ["abort_job", JOB_ID])
+
+    [event] = records()
+    assert (event["action"], event["message"], event["job"]) == (
+        "job.abort.requested",
+        "reason=abort_requested",
+        JOB_ID,
+    )
+    assert not conn.errors
+    assert conn.strings == [(f"Abort of job {JOB_ID} has been requested.", None)]
+    assert conn.successes[0][1][MetaKey.STATUS] == MetaStatusValue.OK
 
 
 def test_job_log_configuration_reports_each_remote_result_without_recording_contents(audit_records, monkeypatch):
@@ -445,65 +469,21 @@ def test_direct_job_log_invalid_input_is_rejected_once_without_raw_arguments(aud
     assert "job" not in event
 
 
-@pytest.mark.parametrize("latest_status", [RunStatus.FINISHED_COMPLETED, RunStatus.RUNNING, None])
-def test_abort_when_running_job_disappears_before_stop(audit_records, tmp_path, latest_status):
+def test_job_log_configuration_for_a_job_whose_server_job_has_ended_is_rejected(audit_records, monkeypatch):
     records, _writer = audit_records
-    # The initial read sees RUNNING. By the time stop_run looks, the runtime entry is gone.
-    latest_job = make_job(latest_status) if latest_status else None
-    manager = SimpleNamespace(get_job=MagicMock(side_effect=[make_job(RunStatus.RUNNING), latest_job]))
-    engine = make_engine(manager)
-    engine.job_runner = JobRunner(str(tmp_path))
-    engine.run_processes = {}
-    fl_ctx = FLContext()
-    fl_ctx.set_prop(ReservedKey.ENGINE, engine, private=True, sticky=False)
-    engine.new_context = lambda: nullcontext(fl_ctx)
-    conn = job_connection(engine, RunStatus.RUNNING)
-
-    JobCommandModule().abort_job(conn, ["abort_job", JOB_ID])
-
-    [event] = records()
-    if latest_status == RunStatus.FINISHED_COMPLETED:
-        assert not conn.errors
-        assert conn.successes[0][1][MetaKey.STATUS] == MetaStatusValue.OK
-        assert event["action"] == "job.abort.unchanged"
-    else:
-        assert not conn.successes
-        assert conn.errors[0][0] == f"Job {JOB_ID} is not running."
-        assert conn.errors[0][1][MetaKey.STATUS] == MetaStatusValue.INTERNAL_ERROR
-        assert event["action"] == "job.abort.error"
-
-
-def test_abort_request_after_server_exit_does_not_claim_dispatch(audit_records, tmp_path):
-    records, _writer = audit_records
-    manager = SimpleNamespace(get_job=lambda *args: make_job(RunStatus.RUNNING.value))
-    engine = make_engine(manager)
-    engine.run_processes = {}
-    engine.abort_app_on_server = MagicMock()
-    runner = JobRunner(str(tmp_path))
-    runner.abort_client_run = MagicMock()
-    tracked_job = SimpleNamespace(job_id=JOB_ID, run_aborted=False)
-    runner.running_jobs[JOB_ID] = tracked_job
-    runner._pending_client_outcomes[JOB_ID] = {"site-a"}
-    engine.job_runner = runner
-    fl_ctx = FLContext()
-    fl_ctx.set_prop(ReservedKey.ENGINE, engine, private=True, sticky=False)
-    engine.new_context = lambda: nullcontext(fl_ctx)
+    engine = make_engine(SimpleNamespace(get_job=lambda *args: make_job(RunStatus.RUNNING.value)))
+    engine.job_runner.is_server_job_reachable.return_value = False
+    engine.configure_job_log = MagicMock()
+    monkeypatch.setattr(job_cmds, "ServerEngine", SimpleNamespace)
     conn = job_connection(engine, RunStatus.RUNNING.value)
 
-    JobCommandModule().abort_job(conn, ["abort_job", JOB_ID])
+    JobCommandModule().configure_job_log(conn, ["configure_job_log", JOB_ID, "server", "/private/config"])
 
-    assert tracked_job.run_aborted
-    assert runner._pending_client_outcomes[JOB_ID] == {"site-a"}
-    engine.abort_app_on_server.assert_not_called()
-    runner.abort_client_run.assert_not_called()
+    engine.configure_job_log.assert_not_called()
     [event] = records()
-    assert event["action"] == "job.abort.requested"
-    assert event["message"] == "reason=abort_requested"
-    assert event["job"] == JOB_ID
-    assert not conn.errors
-    # Preserve the existing command response; only the new audit evidence changes.
-    assert conn.strings == [("Abort signal has been sent to the server app.", None)]
-    assert conn.successes[0][1][MetaKey.STATUS] == MetaStatusValue.OK
+    assert (event["action"], event["message"]) == ("logging.job.rejected", "reason=job_not_running")
+    assert (event["job"], event["scope"]) == (JOB_ID, "job-scope")
+    assert conn.errors[0][1][MetaKey.STATUS] == MetaStatusValue.JOB_NOT_RUNNING
 
 
 @pytest.mark.parametrize(
@@ -521,7 +501,6 @@ def test_job_log_audits_actual_child_transport_without_inventing_acknowledgement
 ):
     records, _writer = audit_records
     engine = make_engine(SimpleNamespace(get_job=lambda *args: make_job(RunStatus.RUNNING.value)))
-    engine.lock = Lock()
     cell = SimpleNamespace(
         send_request=MagicMock(return_value=CellMessage({MessageHeaderKey.RETURN_CODE: transport_code}, payload))
     )

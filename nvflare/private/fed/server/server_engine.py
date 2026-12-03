@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import glob
 import os
-import shutil
-import tempfile
-import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -31,7 +26,6 @@ from nvflare.apis.fl_constant import (
     ConfigVarName,
     FLContextKey,
     MachineStatus,
-    RunProcessKey,
     ServerCommandKey,
     ServerCommandNames,
     SiteType,
@@ -45,7 +39,6 @@ from nvflare.apis.shareable import ReturnCode, Shareable, make_reply
 from nvflare.apis.streaming import ConsumerFactory, ObjectProducer, StreamableEngine, StreamContext
 from nvflare.apis.utils.fl_context_utils import gen_new_peer_ctx
 from nvflare.apis.workspace import Workspace
-from nvflare.app_common.utils.tensor_disk_offload_context import server_root_dir_prefix
 from nvflare.fuel.f3.cellnet.cell import Cell
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey
 from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellMsgReturnCode
@@ -60,7 +53,7 @@ from nvflare.private.aux_runner import AuxMsgTarget
 from nvflare.private.defs import CellChannel, CellMessageHeaderKeys, RequestHeader, TrainingTopic, new_cell_message
 from nvflare.private.fed.server.server_json_config import ServerJsonConfigurator
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
-from nvflare.private.fed.utils.fed_utils import get_return_code, security_close, set_message_security_data
+from nvflare.private.fed.utils.fed_utils import security_close, set_message_security_data
 from nvflare.private.scheduler_constants import ShareableHeader
 from nvflare.security.logging import secure_format_exception
 from nvflare.widgets.info_collector import InfoCollector
@@ -68,7 +61,6 @@ from nvflare.widgets.widget import Widget, WidgetID
 
 from .admin import check_client_replies
 from .client_manager import ClientManager
-from .job_admission import launch_server_job
 from .job_roster import SUSPECT_MIN_GRACE, JobRoster
 from .job_runner import JobRunner
 from .message_send import ClientReply
@@ -106,11 +98,8 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             client_manager (ClientManager): client manager.
             workers: number of worker threads.
         """
-        # TODO:: clean up the server function / requirement here should be BaseServer
         self.server = server
         self.args = args
-        self.run_processes = {}
-        self.exception_run_processes = {}
         self.run_manager = None
         self.conf = None
         self.cell = None
@@ -127,7 +116,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             raise ValueError("workers must >= 1 but got {}".format(workers))
 
         self.executor = ThreadPoolExecutor(max_workers=workers)
-        self.lock = Lock()
         self.resource_query_lock = Lock()
         self.logger = get_obj_logger(self)
 
@@ -148,23 +136,18 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
         return workspace.get_run_dir(job_id)
 
     def get_engine_info(self) -> EngineInfo:
-        self.engine_info.app_names = {}
-        if bool(self.run_processes):
-            self.engine_info.status = MachineStatus.STARTED
-        else:
-            self.engine_info.status = MachineStatus.STOPPED
-
-        keys = list(self.run_processes.keys())
-        for job_id in keys:
-            run_folder = self._get_run_folder(job_id)
-            app_file = os.path.join(run_folder, "fl_app.txt")
-            if os.path.exists(app_file):
-                with open(app_file, "r") as f:
-                    self.engine_info.app_names[job_id] = f.readline().strip()
-            else:
-                self.engine_info.app_names[job_id] = "?"
-
+        """Returns the status of the server parent process: started while it works on a job, with those jobs."""
+        job_ids = self.job_runner.unpublished_job_ids() if self.job_runner else []
+        self.engine_info.status = MachineStatus.STARTED if job_ids else MachineStatus.STOPPED
+        self.engine_info.app_names = {job_id: self._get_app_name(job_id) for job_id in job_ids}
         return self.engine_info
+
+    def _get_app_name(self, job_id) -> str:
+        app_file = os.path.join(self._get_run_folder(job_id), "fl_app.txt")
+        if not os.path.exists(app_file):
+            return "?"
+        with open(app_file, "r") as f:
+            return f.readline().strip()
 
     def get_run_info(self) -> Optional[RunInfo]:
         if self.run_manager:
@@ -177,135 +160,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
 
     def validate_targets(self, client_names: List[str]) -> Tuple[List[Client], List[str]]:
         return self.client_manager.get_all_clients_from_inputs(client_names)
-
-    def start_app_on_server(self, fl_ctx: FLContext, job: Job = None, job_clients=None) -> str:
-        if not isinstance(job, Job):
-            return "Must provide a job object to start the server app."
-
-        if job.job_id in self.run_processes.keys():
-            return f"Server run: {job.job_id} already started."
-
-        workspace = Workspace(root_dir=self.args.workspace, site_name=SiteType.SERVER)
-        app_root = workspace.get_app_dir(job.job_id)
-        if not os.path.exists(app_root):
-            return "Server app does not exist. Please deploy the server app before starting."
-
-        job_handle, generation = launch_server_job(job, fl_ctx)
-        self.job_runner.bind_server_resource_generation(job.job_id, generation)
-        with self.lock:
-            self.run_processes[job.job_id] = {
-                RunProcessKey.JOB_HANDLE: job_handle,
-                RunProcessKey.JOB_ID: job.job_id,
-                RunProcessKey.PARTICIPANTS: job_clients or self.client_manager.clients,
-            }
-
-        threading.Thread(target=self.wait_for_complete, args=[self.args.workspace, job.job_id, job_handle]).start()
-        return ""
-
-    def remove_exception_process(self, job_id):
-        with self.lock:
-            if job_id in self.exception_run_processes:
-                self.exception_run_processes.pop(job_id)
-
-    def wait_for_complete(self, workspace, job_id, process):
-        process.wait()
-        # A killed or fail-fast job process skips its own tensor offload cleanup.
-        leftover = glob.escape(os.path.join(tempfile.gettempdir(), server_root_dir_prefix(workspace, job_id))) + "*"
-        for root_dir in glob.glob(leftover):
-            self.logger.warning(f"Job: {job_id} exited without removing tensor offload dir {root_dir}; removing it")
-            shutil.rmtree(root_dir, ignore_errors=True)
-        run_process_info = self.run_processes.get(job_id)
-        if run_process_info:
-            # Wait for the job process to finish UPDATE_RUN_STATUS process
-            start_time = time.time()
-            max_wait = 2.0
-            while True:
-                process_finished = run_process_info.get(RunProcessKey.PROCESS_FINISHED, False)
-                if process_finished:
-                    break
-                if time.time() - start_time >= max_wait:
-                    self.logger.debug(f"Job:{job_id} UPDATE_RUN_STATUS didn't finish fast enough.")
-                    break
-                time.sleep(0.1)
-            with self.lock:
-                return_code = get_return_code(process, job_id, workspace, self.logger)
-                # if process exit but with Execution exception
-                if return_code and return_code != 0:
-                    self.logger.info(f"Job: {job_id} child process exit with return code {return_code}")
-                    if job_id in self.exception_run_processes:
-                        # An external path (e.g. fail_run from a client failure
-                        # report) has already recorded an authoritative return
-                        # code for this run. Don't let the SJ's secondary exit
-                        # code (e.g. ABORTED from the abort signal we sent)
-                        # overwrite that signal.
-                        pass
-                    else:
-                        run_process_info[RunProcessKey.PROCESS_RETURN_CODE] = return_code
-                        self.exception_run_processes[job_id] = run_process_info
-                self.run_processes.pop(job_id, None)
-
-    def get_job_clients(self, client_sites):
-        job_clients = {}
-        if client_sites:
-            for site, dispatch_info in client_sites.items():
-                client = self.get_client_from_name(site)
-                if client:
-                    job_clients[client.token] = client
-        return job_clients
-
-    def abort_app_on_server(self, job_id: str) -> str:
-
-        self.logger.info("Abort the server app run.")
-        command_data = Shareable()
-        with self.lock:
-            job_handle = self.run_processes.get(job_id, {}).get(RunProcessKey.JOB_HANDLE)
-        graceful_wait = 10.0
-
-        try:
-            status_message = self.send_command_to_child_runner_process(
-                job_id=job_id,
-                command_name=AdminCommandNames.ABORT,
-                command_data=command_data,
-                timeout=1.0,
-                optional=True,
-            )
-            self.logger.info(f"Abort server status: {status_message}")
-        except Exception:
-            graceful_wait = 0.0
-        # Run cleanup off-thread: its graceful wait can exceed the CLI's 5.0s cmd_timeout.
-        # Keep the worker non-daemon so interpreter exit does not abandon launcher cleanup.
-        threading.Thread(
-            target=self._remove_run_processes,
-            kwargs={"job_id": job_id, "job_handle": job_handle, "max_wait": graceful_wait},
-            daemon=False,
-        ).start()
-        return ""
-
-    def _remove_run_processes(self, job_id, job_handle=None, max_wait=10.0):
-        # Wait for the run process to terminate gracefully, then always call
-        # terminate() for the captured job handle. For launcher-managed jobs
-        # this is the resource cleanup path, not only a force-kill path.
-        start = time.time()
-        while True:
-            with self.lock:
-                run_process = self.run_processes.get(job_id)
-                if job_handle is None and run_process:
-                    job_handle = run_process.get(RunProcessKey.JOB_HANDLE)
-            if run_process is None:
-                # graceful shutdown: wait_for_complete already popped this entry
-                break
-            if time.time() - start >= max_wait:
-                break
-            time.sleep(0.1)
-
-        if job_handle is not None:
-            try:
-                job_handle.terminate()
-                self.logger.debug(f"job {job_id}: terminated job handle after abort cleanup")
-            except Exception as e:
-                self.logger.error(f"job {job_id}: failed to terminate job handle: {secure_format_exception(e)}")
-        with self.lock:
-            self.run_processes.pop(job_id, None)
 
     def shutdown_server(self) -> str:
         status = self.server.status
@@ -322,8 +176,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             _record_admin_control("server.shutdown.error", reason="scheduling_failed")
             raise
         _record_admin_control("server.shutdown.scheduled", reason="submitted")
-        # while self.server.status != ServerStatus.SHUTDOWN:
-        #     time.sleep(1.0)
         return ""
 
     def restart_server(self) -> str:
@@ -341,8 +193,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
             _record_admin_control("server.restart.error", reason="scheduling_failed")
             raise
         _record_admin_control("server.restart.scheduled", reason="submitted")
-        # while self.server.status != ServerStatus.SHUTDOWN:
-        #     time.sleep(1.0)
         return ""
 
     def get_widget(self, widget_id: str) -> Widget:
@@ -815,8 +665,7 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
         return None
 
     def persist_components(self, fl_ctx: FLContext, completed: bool):
-        # Component snapshot persistence has been removed; keep this as a no-op
-        # so existing callers do not have to be changed.
+        # Components are not persisted; workflows may still call this.
         return
 
     def restore_components(self, snapshot: RunSnapshot, fl_ctx: FLContext):
@@ -993,10 +842,6 @@ class ServerEngine(ServerEngineInternalSpec, StreamableEngine):
     def register_app_command(self, topic: str, cmd_func, *args, **kwargs):
         self.logger.debug(f"registering app command {topic}")
         ServerCommands.register_app_command(topic, cmd_func, *args, *kwargs)
-
-    def stop_all_jobs(self):
-        fl_ctx = self.new_context()
-        self.job_runner.stop_all_runs(fl_ctx)
 
     def close(self):
         self.executor.shutdown()

@@ -120,19 +120,24 @@ def deploy_job(
     workspace_root: str,
     job_cert_valid_days: int,
     fire_event: Callable[[str, FLContext], None],
-) -> Tuple[str, list]:
-    """Deploy the application to the list of participants
+) -> Tuple[Set[str], Dict[str, str], List[Client]]:
+    """Deploys the apps of a job: on the server, and on the scheduled client sites that the apps name.
+
+    Whether the job can run without the sites that failed is not decided here.
 
     Args:
         job: job to be deployed
-        sites: participating sites
+        sites: the scheduled sites, by name
         fl_ctx: FLContext
         workspace_root: root folder of the server workspace
         job_cert_valid_days: validity of the job credentials issued for a secure job
         fire_event: fires a deploy event on behalf of the caller
 
-    Returns:  job id, failed_clients
+    Returns: (names of the client sites that deployed their app, error text of each client site that did not,
+        the registered clients that were asked)
 
+    Raises:
+        RuntimeError: the server app or the job credentials could not be deployed
     """
     fl_ctx.remove_prop(FLContextKey.JOB_RUN_NUMBER)
     fl_ctx.remove_prop(FLContextKey.JOB_DEPLOY_DETAIL)
@@ -142,8 +147,8 @@ def deploy_job(
     workspace = Workspace(root_dir=workspace_root, site_name=SiteType.SERVER)
 
     client_deploy_requests = {}
-    client_token_to_name = {}
-    client_token_to_reply = {}
+    asked_clients = {}
+    failed = {}
     deploy_detail = []
     fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, deploy_detail)
 
@@ -204,11 +209,10 @@ def deploy_job(
 
         if client_sites:
             fire_event(EventType.DEPLOY_JOB_TO_CLIENT, fl_ctx)
-            clients, invalid_inputs = engine.validate_targets(client_sites)
-
-            if invalid_inputs:
-                deploy_detail.append("invalid_clients: {}".format(",".join(invalid_inputs)))
-                raise RuntimeError(f"unknown clients: {invalid_inputs}.")
+            clients, unregistered = engine.validate_targets(client_sites)
+            for name in unregistered:
+                failed[name] = "the client is not registered"
+                deploy_detail.append(f"{name}: not registered")
 
             # each site receives only its own job credential, so the deploy message is per site
             # (the app bytes stay shared). c.name equals the CN of the client's registered
@@ -220,14 +224,13 @@ def deploy_job(
 
             for c in clients:
                 assert isinstance(c, Client)
-                client_token_to_name[c.token] = c.name
+                asked_clients[c.token] = c
                 client_request = _make_deploy_message(job, app_data, app_name, fl_ctx)
                 if c.name in job_creds:
                     client_request.set_header(RequestHeader.JOB_CERT, pack_job_cert_header(*job_creds[c.name]))
                 client_deploy_requests[c.token] = client_request
-                client_token_to_reply[c.token] = None
 
-            display_sites = ",".join(client_sites)
+            display_sites = ",".join(c.name for c in clients)
             logger.info(
                 generate_log_message(
                     fl_ctx, f"App {app_name} to be deployed to the clients: {display_sites} for run: {run_number}"
@@ -244,51 +247,22 @@ def deploy_job(
         cert_pem, key_pem = job_cert_issuer.issue(server_cn, job.job_id, FQCN.ROOT_SERVER, job_cert_valid_days)
         write_job_cert(workspace.get_run_dir(job.job_id), cert_pem, key_pem)
 
-    abort_job = False
-    failed_clients = []
     if client_deploy_requests:
-        engine = fl_ctx.get_engine()
         admin_server = engine.server.admin_server
         client_token_to_reply = admin_server.send_requests_and_get_reply_dict(
             client_deploy_requests, timeout_secs=admin_server.timeout
         )
+        for client_token, client in asked_clients.items():
+            client_name = client.name
+            reply = client_token_to_reply.get(client_token)
+            if not reply:
+                failed[client_name] = "no reply (deployment timeout)"
+            elif reply.get_header(MsgHeader.RETURN_CODE, ReturnCode.OK) != ReturnCode.OK:
+                failed[client_name] = _error_text(reply)
+            deploy_detail.append(f"{client_name}: {failed.get(client_name, 'OK')}")
 
-        # check replies and see whether required clients are okay
-        for client_token, reply in client_token_to_reply.items():
-            client_name = client_token_to_name[client_token]
-            if reply:
-                assert isinstance(reply, Message)
-                rc = reply.get_header(MsgHeader.RETURN_CODE, ReturnCode.OK)
-                if rc != ReturnCode.OK:
-                    failed_clients.append(client_name)
-                    deploy_detail.append(f"{client_name}: {reply.body}")
-                else:
-                    deploy_detail.append(f"{client_name}: OK")
-            else:
-                # No reply means the client timed out during deployment.
-                # Count this as a failure so the min_sites / required_sites check
-                # can decide whether to abort, rather than silently treating a
-                # timed-out client as successfully deployed.
-                failed_clients.append(client_name)
-                deploy_detail.append(f"{client_name}: no reply (deployment timeout)")
-
-        # see whether any of the failed clients are required
-        if failed_clients:
-            num_ok_sites = len(client_deploy_requests) - len(failed_clients)
-            if job.min_sites and num_ok_sites < job.min_sites:
-                abort_job = True
-                deploy_detail.append(f"num_ok_sites {num_ok_sites} < required_min_sites {job.min_sites}")
-            elif job.required_sites:
-                for c in failed_clients:
-                    if c in job.required_sites:
-                        abort_job = True
-                        deploy_detail.append(f"failed to deploy to required client {c}")
-
-    if abort_job:
-        raise RuntimeError("deploy failure", deploy_detail)
-
-    fire_event(EventType.JOB_DEPLOYED, fl_ctx)
-    return run_number, failed_clients
+    clients = list(asked_clients.values())
+    return {client.name for client in clients if client.name not in failed}, failed, clients
 
 
 def launch_server_job(job: Job, fl_ctx: FLContext) -> Tuple[JobHandleSpec, str]:

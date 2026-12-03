@@ -24,6 +24,8 @@ from contextlib import contextmanager
 from enum import Enum
 from types import SimpleNamespace
 
+import pytest
+
 import nvflare
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
@@ -31,7 +33,6 @@ from nvflare.apis.fl_constant import (
     FLContextKey,
     ReservedKey,
     ReturnCode,
-    RunProcessKey,
     ServerCommandKey,
     ServerCommandNames,
     SiteType,
@@ -48,6 +49,7 @@ from nvflare.apis.utils.job_utils import get_event_job_id
 from nvflare.apis.workspace import Workspace
 from nvflare.app_common.job_schedulers.job_scheduler import DefaultJobScheduler
 from nvflare.app_common.storages.filesystem_storage import FilesystemStorage
+from nvflare.app_opt.confidential_computing import cc_manager as cc_manager_module
 from nvflare.app_opt.confidential_computing.cc_manager import CCManager
 from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, MessagePropKey
@@ -73,12 +75,12 @@ from nvflare.private.defs import (
 from nvflare.private.fed.server import fed_server as fed_server_module
 from nvflare.private.fed.server import job_admission as job_admission_module
 from nvflare.private.fed.server import job_runner as job_runner_module
-from nvflare.private.fed.server import job_runner_next
 from nvflare.private.fed.server import server_engine as server_engine_module
 from nvflare.private.fed.server.fed_server import FederatedServer
-from nvflare.private.fed.server.job_archive import ArchiveState
+from nvflare.private.fed.server.job_archive import ArchiveState, archive_meta
 from nvflare.private.fed.server.job_cmds import JobCommandModule
-from nvflare.private.fed.server.job_record import StopSource
+from nvflare.private.fed.server.job_record import LifecycleConfig, StopSource
+from nvflare.private.fed.server.job_roster import RosterReason
 from nvflare.private.fed.server.job_runner import JobRunner
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.server.run_manager import RunManager
@@ -93,6 +95,9 @@ from tests.timing_utils import WAIT_TIMEOUT, ManualClock, isolate_time, wait_for
 _sleep = time.sleep
 _monotonic = time.monotonic
 _ABSENT = object()
+# For a test of a ``RunnerRig``: its runner reads a manual clock, so a wait that the code under test should not
+# make would never end by itself.
+RIG_WATCHDOG = pytest.mark.timeout(3 * WAIT_TIMEOUT)
 _JOB_ID = JobMetaKey.JOB_ID.value
 _STATUS = JobMetaKey.STATUS.value
 
@@ -645,7 +650,6 @@ class _Worker:
         self.gate = None
         self.parked = False
         self.spins = 0
-        self.skew = 0.0
         self.done = False
         self.error = None
 
@@ -667,10 +671,11 @@ class _Worker:
 
 
 class _Loop:
-    """Runs a polling loop of the server one pass at a time.
+    """Runs a worker loop of the server one pass at a time.
 
-    The loop's sleep is where a pass ends: the loop thread parks there until
-    the test permits the next pass or the loop is told to end.
+    The loop's wait for its next piece of work is where a pass ends: the loop
+    thread parks there until the test permits the next pass or the loop is
+    told to end.
     """
 
     def __init__(self, ended):
@@ -719,29 +724,46 @@ class _SweepStop(threading.Event):
         self.loop.wake()
 
 
-class _Threads:
-    """The threads of the server under test, the gates that hold them and the clocks they read.
+class _AdmissionWake:
+    """In place of the event that job admission waits on between two looks for a job to admit.
 
-    The job runner, the engine and the server read time from here: policy time
-    is the scenario clock, the sleep of the admission and finalizer loops ends
-    a pass, and every other sleep is a short yield that is counted.
+    The wait is where a look ends. What wakes job admission in a server (a
+    stored job, a site that connects, a job that ends) starts no look here:
+    only the test does.
     """
 
-    # How long the server waits for the status report of a server job that has exited.
-    SJ_REPORT_WAIT = 2.0
+    def __init__(self, loop, process):
+        self._loop = loop
+        self._process = process
+
+    def wait(self, timeout=None):
+        self._loop.park(self._loop.worker)
+        self._process.require_alive()
+        return True
+
+    def set(self):
+        pass
+
+    def clear(self):
+        pass
+
+
+class _Threads:
+    """The threads of the server under test, the gates that hold them and how they pause.
+
+    A pause of the job runner or of the server is a short yield that is
+    counted; policy time is the scenario clock, which the job runner is
+    given.
+    """
 
     def __init__(self, clock, monkeypatch):
         self._clock = clock
         self._lock = threading.Lock()
         self._gates = {}
+        self._held = []
         self._workers = []
         self._by_thread = {}
-        runner_time = isolate_time(monkeypatch, job_runner_module)
-        runner_time.time = runner_time.monotonic = clock.time
-        runner_time.sleep = self._end_pass
-        engine_time = isolate_time(monkeypatch, server_engine_module)
-        engine_time.time = self._engine_time
-        engine_time.sleep = self._spin
+        isolate_time(monkeypatch, job_runner_module).sleep = self._spin
         isolate_time(monkeypatch, fed_server_module).sleep = self._spin
 
     def hold(self, step):
@@ -749,6 +771,7 @@ class _Threads:
         gate = Gate()
         with self._lock:
             self._gates[step] = gate
+            self._held.append(gate)
         return gate
 
     def at(self, step):
@@ -771,6 +794,11 @@ class _Threads:
             gates, self._gates = list(self._gates.values()), {}
         for gate in gates:
             gate.release.set()
+
+    def expired(self):
+        """Whether a thread gave up at a gate that the test never released."""
+        with self._lock:
+            return any(gate.expired for gate in self._held)
 
     def as_worker(self, name, target, process, **where):
         """``target``, known as a thread of ``process`` from the moment it is called."""
@@ -837,30 +865,12 @@ class _Threads:
                 else:
                     self._by_thread[ident] = caller
 
-    def _current(self):
-        with self._lock:
-            return self._by_thread.get(threading.get_ident())
-
-    def _end_pass(self, seconds):
-        worker = self._current()
-        if worker is None or worker.loop is None:
-            self._spin(seconds)
-        else:
-            worker.loop.park(worker)
-
     def _spin(self, seconds):
-        worker = self._current()
+        with self._lock:
+            worker = self._by_thread.get(threading.get_ident())
         if worker is not None:
             worker.spins += 1
-            if worker.handle is not None:
-                # Only the wait for the status report makes the watcher of a server job poll. That
-                # wait is no policy time of a scenario, so it runs out at once.
-                worker.skew = self.SJ_REPORT_WAIT
         self._clock.sleep(seconds)
-
-    def _engine_time(self):
-        worker = self._current()
-        return self._clock.time() + (worker.skew if worker is not None else 0.0)
 
 
 class _ServerJob(FakeSJHandle):
@@ -883,7 +893,7 @@ class _AdminServer:
 
     def __init__(self, process, transport):
         self.sai = process.engine
-        self._process = process
+        self.process = process
         self._transport = transport
         self._sites = {}
 
@@ -894,38 +904,46 @@ class _AdminServer:
         self._sites.pop(token, None)
 
     def send_requests(self, requests, fl_ctx, timeout_secs=2.0, optional=False):
-        self._process.require_alive()
+        self.process.require_alive()
         connected = {token: self._sites[token] for token in requests if token in self._sites}
         replies = self._transport.to_sites({site: requests[token] for token, site in connected.items()})
-        self._process.require_alive()
+        self.process.require_alive()
         if timeout_secs <= 0.0:
             return []
         return [ClientReply(token, site, requests[token], replies[site]) for token, site in connected.items()]
 
-    def deploy_to_sites(self, job, sites, fl_ctx):
+    def deploy_to_sites(self, job, sites, fl_ctx, error=None):
         """The ``deploy`` step of a job's start: no app is unpacked on the server, the client sites are asked.
 
-        As ``job_admission.deploy_job``, it returns the sites that refuse, and
-        fails when they break the site policy of the job.
+        As ``job_admission.deploy_job``, it leaves a run folder with the job
+        credentials and the deploy detail on the context, and returns the
+        sites that deployed, the error text of each site that did not, and the
+        registered clients. ``error`` is raised once the requests are sent, as
+        a server app that cannot be deployed.
         """
-        self._process.at("deploy")
-        clients, _ = self.sai.validate_targets([site for site in sites if site != SiteType.SERVER])
+        self.process.at("deploy")
+        asked = [site for site in sites if site != SiteType.SERVER]
+        clients, unregistered = self.sai.validate_targets(asked)
+        run_dir = self.process.workspace.get_run_dir(job.job_id)
+        os.makedirs(run_dir, exist_ok=True)
+        write_job_cert(run_dir, b"cert", b"key")
         requests = {}
         for client in clients:
             requests[client.token] = Message(topic=TrainingTopic.DEPLOY, body=b"")
             requests[client.token].set_header(RequestHeader.JOB_ID, job.job_id)
         replies = self.send_requests(requests, fl_ctx, timeout_secs=self.timeout)
-        refused = {
-            reply.client_name: reply.reply.body
-            for reply in replies
-            if reply.reply.get_header(MsgHeader.RETURN_CODE) != AdminReturnCode.OK
-        }
-        detail = [f"{reply.client_name}: {refused.get(reply.client_name, 'OK')}" for reply in replies]
-        fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, detail)
-        too_few = job.min_sites and len(replies) - len(refused) < job.min_sites
-        if too_few or set(refused).intersection(job.required_sites or ()):
-            raise RuntimeError("deploy failure", detail)
-        return job.job_id, list(refused)
+        if error is not None:
+            fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, [f"server: {error}"])
+            raise error
+        failed = dict.fromkeys(unregistered, "not registered")
+        for reply in replies:
+            if reply.reply is None:
+                failed[reply.client_name] = "no reply (deployment timeout)"
+            elif reply.reply.get_header(MsgHeader.RETURN_CODE) != AdminReturnCode.OK:
+                failed[reply.client_name] = reply.reply.body
+        fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, [f"{site}: {failed.get(site, 'OK')}" for site in asked])
+        ok = frozenset(site for site in asked if site not in failed)
+        return ok, failed, [client for client in clients if client.name in ok]
 
 
 class _JobStore:
@@ -953,10 +971,6 @@ class _JobStore:
 
         return operation
 
-    def set_status(self, jid, status, fl_ctx):
-        self._reach_step_of(status)
-        return self._store.set_status(jid, status, fl_ctx)
-
     def transition_status(self, jid, expected, new, fl_ctx, extra_meta=None):
         self._reach_step_of(new)
         return self._store.transition_status(jid, expected, new, fl_ctx, extra_meta=extra_meta)
@@ -965,6 +979,7 @@ class _JobStore:
         """The ``archive`` step of the job's end: stores an empty workspace archive of the job."""
         self._process.at("archive")
         self.save_workspace(jid, b"", fl_ctx)
+        self.update_meta(jid, archive_meta(ArchiveState.STORED), fl_ctx)
         return ArchiveState.STORED
 
     def _reach_step_of(self, status):
@@ -977,13 +992,22 @@ class _JobStore:
 
 
 def _deploy_job(job, sites, fl_ctx, **_):
-    """In place of ``job_admission.deploy_job``, as the job runner calls it with the engine of its process."""
+    """In place of ``job_admission.deploy_job``, as job admission calls it with the engine of its process."""
     return fl_ctx.get_engine().server.admin_server.deploy_to_sites(job, sites, fl_ctx)
+
+
+def _launch_server_job(job, fl_ctx):
+    """In place of ``job_admission.launch_server_job``, as job admission calls it with the engine of its process."""
+    return fl_ctx.get_engine().server.admin_server.process.launch_server_job(job)
 
 
 def _archive_workspace(job_manager, workspace, job_id, client_names, fl_ctx):
     """In place of ``job_archive.archive_workspace``, as the job runner calls it with the job store of its process."""
     return job_manager.archive_empty_workspace(job_id, fl_ctx)
+
+
+def _fail_instead_of_exit(code):
+    raise AssertionError(f"the server process was ended with exit code {code}")
 
 
 class _JobEvents(FLComponent):
@@ -1005,14 +1029,17 @@ class _ServerProcess:
     """One life of the server parent on the scenario's workspace, wired as ``ServerDeployer`` wires it.
 
     Real: ``FederatedServer``, ``ServerEngine``, ``ClientManager``, ``RunManager``,
-    ``JobRunner`` and ``DefaultJobScheduler``. Replaced: the cell and the admin
-    server (``FakeTransport``), the app deployment, the server job launch
-    (``FakeSJHandle``) and the workspace archive.
+    ``JobRunner`` with its admission and registry, and ``DefaultJobScheduler``.
+    Replaced: the cell and the admin server (``FakeTransport``), the app
+    deployment, the server job launch (``FakeSJHandle``) and the workspace
+    archive. The job admission, finalizer and close threads of the runner run
+    their real loops; each waits for the test where it would wait for work.
     """
 
     PROJECT = "project"
+    _LOOPS = {"job-admission": "admission", "job-finalizer": "finalizer", "job-close": "close"}
 
-    def __init__(self, workspace_root, store, transport, timeline, threads, max_jobs):
+    def __init__(self, workspace_root, store, transport, timeline, threads, clock, max_jobs):
         self._transport = transport
         self._timeline = timeline
         self._threads = threads
@@ -1030,7 +1057,7 @@ class _ServerProcess:
         self.server.set_admin_server(_AdminServer(self, transport))
         self.jobs = _JobStore(store, self)
         self.scheduler = DefaultJobScheduler(max_jobs=max_jobs)
-        self.runner = JobRunner(workspace_root=workspace_root)
+        self.runner = JobRunner(workspace_root, clock=clock.monotonic, wall=clock.time)
         self.workspace = Workspace(workspace_root, SiteType.SERVER, self.args.config_folder)
         run_manager = RunManager(
             server_name=SiteType.SERVER,
@@ -1045,19 +1072,17 @@ class _ServerProcess:
         run_manager.add_handler(self.runner)
         run_manager.add_component(SystemComponents.JOB_RUNNER, self.runner)
 
-        self.admission = _Loop(self._loops_ended)
-        self.finalizer = _Loop(self._loops_ended)
+        self.loops = {name: _Loop(self._ended) for name in self._LOOPS.values()}
+        self.admission = self.loops["admission"]
         self.server._stop_event = _SweepStop()
         self.sweep = self.server._stop_event.loop
-        runner, engine, as_worker = self.runner, self.engine, threads.as_worker
-        runner._job_complete_process = as_worker("finalizer", runner._job_complete_process, self, loop=self.finalizer)
-        runner.stop = self._waking(runner.stop)
-        runner.stop_all_runs = self._waking(runner.stop_all_runs)
-        engine.start_app_on_server = self._launch_server_job
+        runner, engine, registry = self.runner, self.engine, self.runner.registry
+        runner._spawn = self._spawn
+        runner.admission._wake = _AdmissionWake(self.admission, self)
+        registry.wait_due = self._waiting(self.loops["finalizer"], registry.due)
+        registry.next_to_close = self._waiting(self.loops["close"], registry.closable)
         engine.send_command_to_child_runner_process = self._command_server_job
-        engine._remove_run_processes = as_worker("sj-cleanup", engine._remove_run_processes, self)
-        engine.abort_app_on_server = self._starting("sj-cleanup", engine.abort_app_on_server)
-        self.server.fl_shutdown = as_worker("server-stop", self._stop_server(self.server.fl_shutdown), self)
+        self.server.fl_shutdown = threads.as_worker("server-stop", self._stop_server(self.server.fl_shutdown), self)
         engine.shutdown_server = self._starting("server-stop", engine.shutdown_server)
         engine.restart_server = self._starting("server-stop", engine.restart_server)
 
@@ -1068,22 +1093,21 @@ class _ServerProcess:
             fl_ctx.set_prop(FLContextKey.ARGS, self.args, private=True, sticky=True)
             fl_ctx.set_prop(FLContextKey.SITE_OBJ, self.server, private=True, sticky=True)
             self.engine.fire_event(EventType.SYSTEM_BOOTSTRAP, fl_ctx)
-            self._threads.spawn("admission", self.runner.run, self, fl_ctx, loop=self.admission)
+            self.runner.start(fl_ctx)
             self._threads.spawn("sweep", self.server.client_cleanup, self, loop=self.sweep)
             self.server.status = ServerStatus.STARTED
             self.engine.fire_event(EventType.SYSTEM_START, fl_ctx)
         wait_for(
-            lambda: self.admission.passes and self.finalizer.passes and self.sweep.passes,
-            message="the admission, finalizer and sweep loops did not start",
+            lambda: all(loop.passes for loop in (*self.loops.values(), self.sweep)),
+            message="the admission, finalizer, close and sweep loops did not start",
         )
 
     def end(self):
         """The process is gone: its threads end without reaching the store, a site or a server job again."""
         self.alive = False
-        self.runner.ask_to_stop = True
         self.server._stop_event.set()
-        self.admission.wake()
-        self.finalizer.wake()
+        for loop in self.loops.values():
+            loop.wake()
         for server_job in self.server_jobs.values():
             server_job.exit(JobReturnCode.ABORTED)
 
@@ -1095,19 +1119,48 @@ class _ServerProcess:
         self._threads.at(step)
         self.require_alive()
 
-    def _loops_ended(self):
-        return self.runner.ask_to_stop
+    def launch_server_job(self, job):
+        """The ``launch_sj`` step of a job's start: a fake server job; returns (handle, launch generation)."""
+        self.at("launch_sj")
+        server_job = _ServerJob(self._timeline, job.job_id, self)
+        self.server_jobs[job.job_id] = server_job
+        return server_job, f"launch-{len(self.server_jobs)}"
 
-    def _waking(self, stop):
-        @functools.wraps(stop)
-        def stop_and_wake(*args, **kwargs):
+    def _ended(self):
+        return not self.alive
+
+    def _spawn(self, name, target, *args):
+        """In place of ``JobRunner._spawn``: every thread of the runner is one that the harness knows."""
+        if name in self._LOOPS:
+            loop_name = self._LOOPS[name]
+            self._threads.spawn(loop_name, target, self, *args, loop=self.loops[loop_name])
+        elif name.startswith("sj-watch-"):
+            self._threads.spawn("sj-watch", self._observing(target), self, *args, handle=args[1])
+        else:
+            self._threads.spawn("sj-terminate", target, self, *args)
+
+    @staticmethod
+    def _observing(watch):
+        def watch_and_tell(job_id, server_job):
             try:
-                return stop(*args, **kwargs)
+                watch(job_id, server_job)
             finally:
-                self.admission.wake()
-                self.finalizer.wake()
+                server_job.observed.set()
 
-        return stop_and_wake
+        return watch_and_tell
+
+    def _waiting(self, loop, poll):
+        """In place of a wait of the registry for work: ``poll`` once per pass, until it finds some."""
+
+        def wait():
+            while True:
+                self.require_alive()
+                work = poll()
+                if work:
+                    return work
+                loop.park(loop.worker)
+
+        return wait
 
     def _starting(self, name, start):
         """``start``, which starts a ``name`` thread unless it returns an error, returning once that thread is known."""
@@ -1132,35 +1185,14 @@ class _ServerProcess:
 
         return stop
 
-    def _launch_server_job(self, fl_ctx, job=None, job_clients=None):
-        """In place of ``ServerEngine.start_app_on_server``: a fake server job, watched by the real exit watcher."""
-        self.at("launch_sj")
-        job_id = job.job_id
-        server_job = _ServerJob(self._timeline, job_id, self)
-        self.server_jobs[job_id] = server_job
-        with self.engine.lock:
-            self.engine.run_processes[job_id] = {
-                RunProcessKey.JOB_HANDLE: server_job,
-                RunProcessKey.JOB_ID: job_id,
-                RunProcessKey.PARTICIPANTS: job_clients,
-            }
-
-        def watch():
-            try:
-                self.engine.wait_for_complete(self.args.workspace, job_id, server_job)
-            finally:
-                server_job.observed.set()
-
-        self._threads.spawn("sj-watch", watch, self, handle=server_job)
-        return ""
-
     def _command_server_job(self, job_id, command_name, command_data, timeout=5.0, optional=False):
         """In place of ``ServerEngine.send_command_to_child_runner_process``; the server job answers nothing."""
         self.require_alive()
         detail = {}
-        if command_name == ServerCommandNames.HANDLE_DEAD_JOB:
-            detail["site"] = command_data.get_header(ServerCommandKey.FL_CLIENT)
-            detail["reason"] = command_data.get_header(ServerCommandKey.REASON)
+        if isinstance(command_data, Shareable):
+            for name, header in (("site", ServerCommandKey.FL_CLIENT), ("reason", ServerCommandKey.REASON)):
+                if command_data.get_header(header) is not None:
+                    detail[name] = command_data.get_header(header)
         self._transport.to_server_job(job_id, command_name, **detail)
 
 
@@ -1169,10 +1201,10 @@ class SPScenario:
 
     The stimuli call what the admin server, a client site or a server job
     process calls; the boundaries behind the server are fakes. Nothing runs
-    unless the test asks for it: ``admit`` runs one admission pass, ``sweep``
-    one pass of the client sweep, ``settle`` lets the server finish what it
-    can finish without a new stimulus, and policy time moves only by
-    ``clock.advance``. A step named to ``hold`` blocks the server thread that
+    unless the test asks for it: ``admit`` lets job admission look for jobs
+    to admit, ``sweep`` runs one pass of the client sweep, ``settle`` lets the
+    server finish what it can finish without a new stimulus, and policy time
+    moves only by ``clock.advance``. A step named to ``hold`` blocks the server thread that
     reaches it until the returned gate is released. ``timeline`` logs, in
     order, the store writes, the requests to sites and server jobs, the job
     events and the server job exits.
@@ -1194,11 +1226,20 @@ class SPScenario:
         "deploy": TrainingTopic.DEPLOY,
         "start_clients": TrainingTopic.START_JOB,
     }
-    THREADS = ("admission", "finalizer", "sweep")
+    THREADS = ("admission", "finalizer", "close", "sweep")
 
+    # What a job process that ended in the given way says about why.
+    _SJ_REASONS = {
+        COMPLETED: EndReason.WORKFLOWS_DONE,
+        ABORTED: EndReason.STOP_REQUESTED,
+        EXECUTION_EXCEPTION: EndReason.RUNNER_FAILED,
+    }
+    _CJ_REASONS = {
+        COMPLETED: ClientEndReason.RUN_ENDED,
+        ABORTED: ClientEndReason.STOP_REQUESTED,
+        EXECUTION_EXCEPTION: ClientEndReason.RUNNER_FAILED,
+    }
     _EXIT_CODES = {COMPLETED: 0, ABORTED: JobReturnCode.ABORTED, EXECUTION_EXCEPTION: ProcessExitCode.EXCEPTION}
-    # What the server tells a server job when the session of a site has ended, and not only its client job.
-    _SITE_LOST = "client dead"
 
     def __init__(self, tmp_path, monkeypatch, sites=("site-1", "site-2"), min_sites=1, required=(), max_jobs=10):
         self.sites = tuple(sites)
@@ -1218,7 +1259,11 @@ class SPScenario:
         self._tokens = {}
         # The audit service belongs to the test process, not to the server that a scenario stops.
         monkeypatch.setattr(server_engine_module, "security_close", lambda: None)
-        monkeypatch.setattr(job_runner_module, "deploy_job", _deploy_job)
+        # Nor does the test process end, or keep a marker, when a server gives up on a shutdown.
+        monkeypatch.setattr(cc_manager_module, "os", SimpleNamespace(**{**vars(os), "_exit": _fail_instead_of_exit}))
+        monkeypatch.setattr(CCManager, "_mark_server_shutdown", staticmethod(lambda engine: None))
+        monkeypatch.setattr(job_admission_module, "deploy_job", _deploy_job)
+        monkeypatch.setattr(job_admission_module, "launch_server_job", _launch_server_job)
         monkeypatch.setattr(job_runner_module, "archive_workspace", _archive_workspace)
         self._server = self._new_server()
         try:
@@ -1232,7 +1277,7 @@ class SPScenario:
     @property
     def client_end_grace(self):
         """Policy time after which the server no longer waits for a report of a client site."""
-        return max(self._server.runner.client_outcome_wait_timeout, job_runner_module.FAILED_JOB_REPORT_GRACE_TIME)
+        return LifecycleConfig().client_end_grace
 
     # stimuli
 
@@ -1258,10 +1303,10 @@ class SPScenario:
     def hold(self, step):
         """Block the server thread that reaches ``step`` until the returned gate is released.
 
-        An admission pass reaches ``scan``, ``check``, ``deploy``, ``launch_sj``,
-        ``start_clients`` and ``commit`` in that order, the end of a job
-        ``archive`` and ``publish``, and an accepted shutdown or restart
-        ``server_stop`` before the server stops its jobs.
+        The admission of a job reaches ``scan``, ``check``, ``deploy``,
+        ``launch_sj``, ``start_clients`` and ``commit`` in that order, the end
+        of a job ``archive`` and ``publish``, and an accepted shutdown or
+        restart ``server_stop`` before the server stops its jobs.
         """
         return self._threads.hold(self.STEPS[step])
 
@@ -1270,7 +1315,7 @@ class SPScenario:
         self._transport.refuse(f"cp:{self.REFUSABLE[step]}", site, text)
 
     def admit(self):
-        """Run one admission pass; returns when the pass has ended or is held at a step."""
+        """Let job admission admit the jobs it can; returns when it waits for more work or is held at a step."""
         admission = self._server.admission
         if not admission.worker.done and not admission.worker.parked:
             raise AssertionError("the previous admission pass has not ended")
@@ -1308,7 +1353,7 @@ class SPScenario:
                 MessageHeaderKey.TOPIC: ServerCommandNames.UPDATE_RUN_STATUS,
                 MessageHeaderKey.ORIGIN: fqcn,
             },
-            {"execution_error": outcome == EXECUTION_EXCEPTION},
+            {"outcome": outcome, "reason": self._SJ_REASONS[outcome], "detail": "", "time": self.clock.time()},
         )
         request.set_prop(MessagePropKey.ENDPOINT, Endpoint(fqcn))
         return self._server.server._listen_command(request)
@@ -1322,11 +1367,14 @@ class SPScenario:
 
     def client_outcome(self, site, job_id, outcome, reason="", report=None):
         """The site reports how its client job ended; returns the reply of the outcome handler."""
-        code = ProcessExitCode.UNSAFE_COMPONENT if reason == UNSAFE_JOB else self._EXIT_CODES[outcome]
+        unsafe = reason == UNSAFE_JOB
         payload = {
             JobOutcomeMsgKey.JOB_ID: job_id,
-            JobOutcomeMsgKey.CODE: code,
-            JobOutcomeMsgKey.REASON: reason or outcome,
+            JobOutcomeMsgKey.OUTCOME: outcome,
+            JobOutcomeMsgKey.REASON: ClientEndReason.UNSAFE_JOB if unsafe else self._CJ_REASONS[outcome],
+            JobOutcomeMsgKey.DETAIL: "" if unsafe else reason,
+            JobOutcomeMsgKey.FINAL: True,
+            JobOutcomeMsgKey.CODE: ProcessExitCode.UNSAFE_COMPONENT if unsafe else self._EXIT_CODES[outcome],
         }
         if report is not None:
             payload[JobOutcomeMsgKey.RESOURCE_REPORT] = report
@@ -1371,14 +1419,16 @@ class SPScenario:
     def settle(self):
         """Let the server finish what it can without a new stimulus.
 
-        Runs finalizer passes until one changes nothing, and returns with
-        every server thread waiting for a pass, a gate, a server job or time.
+        Runs passes of the finalizer and of the close worker until one
+        changes nothing, and returns with every server thread waiting for a
+        pass, a gate, a server job or time.
         """
         deadline = _monotonic() + WAIT_TIMEOUT
         seen = None
         while True:
             self._threads.rest(deadline)
-            self._threads.run_pass(self._server.finalizer)
+            for name in ("finalizer", "close"):
+                self._threads.run_pass(self._server.loops[name])
             self._threads.rest(deadline)
             progress = self._progress()
             if progress == seen:
@@ -1414,19 +1464,7 @@ class SPScenario:
 
     def tracked(self):
         """Ids of the jobs the server holds anything about in memory."""
-        runner, engine = self._server.runner, self._server.engine
-        tracked = set()
-        for jobs in (
-            runner.running_jobs,
-            runner._starting_jobs,
-            runner._pending_client_outcomes,
-            runner._client_outcome_deadlines,
-            runner._finished_job_states,
-            engine.run_processes,
-            engine.exception_run_processes,
-        ):
-            tracked.update(jobs)
-        return tracked
+        return {view.job_id for view in self._server.runner.registry.views()}
 
     def sent(self, kind=None):
         """Every request sent to a site (``cp:<topic>``) or a server job (``sj:<command>``), in order."""
@@ -1437,7 +1475,7 @@ class SPScenario:
         return [kind[len(JOB_EVENT) :] for kind in self.timeline.kinds(job_id=job_id) if kind.startswith(JOB_EVENT)]
 
     def thread_alive(self, name):
-        """Whether the server thread ``admission``, ``finalizer`` or ``sweep`` still runs."""
+        """Whether the server thread ``admission``, ``finalizer``, ``close`` or ``sweep`` still runs."""
         if name not in self.THREADS:
             raise ValueError(f"no server thread {name}")
         return any(not worker.done for worker in self._threads.workers(self._server, name))
@@ -1447,7 +1485,7 @@ class SPScenario:
         liveness = dict.fromkeys(self.sites, "ok")
         for told in self.sent(f"sj:{ServerCommandNames.HANDLE_DEAD_JOB}"):
             if told["job_id"] == job_id:
-                liveness[told["site"]] = "lost" if told["reason"] == self._SITE_LOST else "suspect"
+                liveness[told["site"]] = "lost" if told["reason"] in RosterReason.LOST_REASONS else "suspect"
         return liveness
 
     def stop_targets(self, job_id):
@@ -1458,7 +1496,7 @@ class SPScenario:
 
     def _new_server(self):
         return _ServerProcess(
-            self._workspace_root, self._store, self._transport, self.timeline, self._threads, self._max_jobs
+            self._workspace_root, self._store, self._transport, self.timeline, self._threads, self.clock, self._max_jobs
         )
 
     def _hold_scans(self):
@@ -1474,7 +1512,8 @@ class SPScenario:
 
     def _progress(self):
         running = sum(not worker.done for worker in self._threads.workers())
-        return len(self.timeline.kinds()), frozenset(self.tracked()), running
+        jobs = frozenset((view.job_id, view.phase, view.sj_live) for view in self._server.runner.registry.views())
+        return len(self.timeline.kinds()), jobs, running
 
     def _end_server(self):
         server = self._server
@@ -1489,6 +1528,9 @@ class SPScenario:
         for worker in workers:
             if isinstance(worker.error, AssertionError):
                 raise worker.error
+        if self._threads.expired():
+            # The server keeps going after a step that failed, also when the step failed at a gate.
+            raise AssertionError("a server thread was held at a step that the test never released")
 
     # requests of a site and admin commands
 
@@ -1558,7 +1600,7 @@ class RunnerRig:
     test does while a step of an admission pass is in flight.
     """
 
-    runner_module = job_runner_next
+    runner_module = job_runner_module
     PROJECT = "project"
     # How far the wall clock of the runner is ahead of its deadline clock: a stored time is never a deadline reading.
     WALL_AHEAD = 5.0e8
@@ -1793,29 +1835,7 @@ class RunnerRig:
     def _deploy_job(self, job, sites, fl_ctx, **settings):
         """In place of ``job_admission.deploy_job``: the client sites are asked; returns (ok, failed, clients)."""
         self.deploy_settings = settings
-        self._reach("deploy")
-        asked = [site for site in sites if site != SiteType.SERVER]
-        clients, unregistered = self.engine.validate_targets(asked)
-        run_dir = self.run_dir(job.job_id)
-        os.makedirs(run_dir, exist_ok=True)
-        write_job_cert(run_dir, b"cert", b"key")
-        requests = {}
-        for client in clients:
-            requests[client.token] = Message(topic=TrainingTopic.DEPLOY, body=b"")
-            requests[client.token].set_header(RequestHeader.JOB_ID, job.job_id)
-        replies = self.server.admin_server.send_requests(requests, fl_ctx, timeout_secs=_AdminServer.timeout)
-        if self.deploy_error is not None:
-            fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, [f"server: {self.deploy_error}"])
-            raise self.deploy_error
-        failed = dict.fromkeys(unregistered, "not registered")
-        for reply in replies:
-            if reply.reply is None:
-                failed[reply.client_name] = "no reply (deployment timeout)"
-            elif reply.reply.get_header(MsgHeader.RETURN_CODE) != AdminReturnCode.OK:
-                failed[reply.client_name] = reply.reply.body
-        fl_ctx.set_prop(FLContextKey.JOB_DEPLOY_DETAIL, [f"{site}: {failed.get(site, 'OK')}" for site in asked])
-        ok = frozenset(site for site in asked if site not in failed)
-        return ok, failed, [client for client in clients if client.name in ok]
+        return self.server.admin_server.deploy_to_sites(job, sites, fl_ctx, error=self.deploy_error)
 
     def _launch_server_job(self, job, fl_ctx):
         """In place of ``job_admission.launch_server_job``: a fake server job; returns (handle, generation)."""

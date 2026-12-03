@@ -92,6 +92,10 @@ def _build_server_deploy_ctx(job_meta=None, *, app_dir=None, startup_dir=None):
     return fl_ctx, engine, job, workspace_mock, deploy_detail
 
 
+# What a deploy returns that had no client site to ask: no site deployed, none failed, no client.
+_SERVER_APP_ONLY = (set(), {}, [])
+
+
 def _run_deploy_with_workspace(job, fl_ctx, workspace_mock):
     """Run deploy_job with Workspace patched to workspace_mock and AppDeployer returning no error."""
     with (
@@ -127,10 +131,9 @@ class TestSignedJobValid:
         )
 
         with patch(f"{_ADMISSION}.verify_folder_signature", return_value=True):
-            job_id, failed = _run_deploy_with_workspace(job, fl_ctx, ws)
+            deployed = _run_deploy_with_workspace(job, fl_ctx, ws)
 
-        assert job_id == "test-job-1"
-        assert failed == []
+        assert deployed == _SERVER_APP_ONLY
 
 
 # ---------------------------------------------------------------------------
@@ -213,10 +216,9 @@ class TestUnsignedJobPolicyOff:
             app_dir=str(tmp_path), startup_dir=str(tmp_path)
         )
 
-        job_id, failed = _run_deploy_with_workspace(job, fl_ctx, ws)
+        deployed = _run_deploy_with_workspace(job, fl_ctx, ws)
 
-        assert job_id == "test-job-1"
-        assert failed == []
+        assert deployed == _SERVER_APP_ONLY
 
 
 # ---------------------------------------------------------------------------
@@ -233,10 +235,9 @@ class TestUnsignedJobSimulator:
             app_dir=str(tmp_path), startup_dir=str(tmp_path)
         )
 
-        job_id, failed = _run_deploy_with_workspace(job, fl_ctx, ws)
+        deployed = _run_deploy_with_workspace(job, fl_ctx, ws)
 
-        assert job_id == "test-job-1"
-        assert failed == []
+        assert deployed == _SERVER_APP_ONLY
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +305,6 @@ class TestSecurityRegression:
         )
 
         with patch(f"{_ADMISSION}.verify_folder_signature", return_value=True):
-            job_id, _ = _run_deploy_with_workspace(job, fl_ctx, ws)
+            deployed = _run_deploy_with_workspace(job, fl_ctx, ws)
 
-        assert job_id == "test-job-1"
+        assert deployed == _SERVER_APP_ONLY

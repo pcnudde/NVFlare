@@ -14,7 +14,6 @@
 
 import os
 import random
-import sys
 import threading
 import time
 from typing import NamedTuple, Tuple
@@ -22,7 +21,7 @@ from typing import NamedTuple, Tuple
 from nvflare.apis.app_validation import AppValidationKey
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
-from nvflare.apis.fl_constant import FLContextKey
+from nvflare.apis.fl_constant import FLContextKey, WorkspaceConstants
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.fl_exception import NotAuthenticated
 from nvflare.apis.server_engine_spec import ServerEngineSpec
@@ -36,7 +35,9 @@ from nvflare.fuel.hci.conn import Connection
 from nvflare.fuel.hci.server.constants import ConnProps
 from nvflare.fuel.utils.admin_name_utils import is_valid_admin_client_name
 from nvflare.private.defs import ClientType, new_cell_message
+from nvflare.private.fed.server.job_record import StopSource
 from nvflare.private.fed.server.training_cmds import TrainingCommandModule
+from nvflare.security.logging import secure_format_exception, secure_log_traceback
 
 CC_TOKEN = "_cc_token"
 CC_ISSUER = "_cc_issuer"
@@ -807,27 +808,35 @@ class CCManager(FLComponent):
         self.logger.critical(f"Shutting down site {self.site_name} due to: {reason}")
         engine = fl_ctx.get_engine()
 
-        # Check if this is server or client
         if isinstance(engine, ServerEngineSpec):
-            # Server side
             try:
-                run_processes = engine.run_processes
-                running_jobs = list(run_processes.keys())
-                for job_id in running_jobs:
-                    engine.job_runner.stop_run(job_id, fl_ctx)
-
+                engine.job_runner.stop_all(StopSource.CC_SHUTDOWN, "confidential computing validation failed", fl_ctx)
                 conn = Connection(app_ctx=engine, props={ConnProps.ADMIN_SERVER: engine.server.admin_server})
                 cmd = TrainingCommandModule()
-                args = ["shutdown", "all"]
-                cmd.validate_command_targets(conn, args[1:])
-                cmd.shutdown(conn, args)
-
+                cmd.validate_command_targets(conn, ["all"])
+                if not cmd.do_shutdown(conn, "all"):
+                    # The command did not get as far as the server: the server stops all the same.
+                    err = engine.shutdown_server()
+                    if err:
+                        raise RuntimeError(err)
                 self.logger.error(f"CC system shutdown initiated from server! Reason: {reason}")
             except Exception as e:
-                self.logger.exception(f"Error during server shutdown: {e}")
-                # Force exit as last resort
-                sys.exit(1)
+                self.logger.error(
+                    f"CC shutdown could not be scheduled; terminating the server process: {secure_format_exception(e)}"
+                )
+                secure_log_traceback(self.logger)
+                self._mark_server_shutdown(engine)
+                os._exit(1)
         else:
             # Client side - just exit
             self.logger.critical(f"CC validation failed on client! Shutting down. Reason: {reason}")
             os._exit(1)
+
+    @staticmethod
+    def _mark_server_shutdown(engine) -> None:
+        """Leaves the marker that keeps the start script of the server from starting it again."""
+        try:
+            with open(os.path.join(engine.args.workspace, WorkspaceConstants.SHUTDOWN_FILE), "a"):
+                pass
+        except Exception:
+            pass

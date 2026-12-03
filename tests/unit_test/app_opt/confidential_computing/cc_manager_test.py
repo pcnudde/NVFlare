@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import logging
+import os
+from types import SimpleNamespace
 from typing import Generator
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -22,7 +24,10 @@ from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import FLContextKey, ReservedKey
 from nvflare.apis.fl_context import FLContext
 from nvflare.apis.fl_exception import NotAuthenticated
+from nvflare.apis.job_def import JobMetaKey, RunStatus
+from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.apis.server_engine_spec import ServerEngineSpec
+from nvflare.app_opt.confidential_computing import cc_manager as cc_manager_module
 from nvflare.app_opt.confidential_computing.cc_authorizer import CCAuthorizer, CCTokenGenerateError, CCTokenVerifyError
 from nvflare.app_opt.confidential_computing.cc_manager import (
     CC_INFO,
@@ -36,6 +41,10 @@ from nvflare.app_opt.confidential_computing.tdx_authorizer import TDX_NAMESPACE,
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey
 from nvflare.fuel.f3.cellnet.defs import ReturnCode as F3ReturnCode
 from nvflare.fuel.f3.cellnet.utils import new_cell_message
+from nvflare.fuel.sec.admin_audit import AdminContext, audit_context
+from nvflare.private.defs import TrainingTopic
+from nvflare.private.fed.server.job_record import StopSource
+from tests.job_lifecycle_test_utils import RIG_WATCHDOG, RunnerRig
 from tests.timing_utils import isolate_time
 
 
@@ -1109,17 +1118,26 @@ def test_startup_unavailable_cell_is_not_missing_membership_grace():
             manager._startup_membership_pending(context)
 
 
-def test_async_shutdown_after_previous_pass_cannot_authorize_another_job():
+def _process_exits(monkeypatch):
+    """Keeps the manager from ending the test process; returns the exit codes that it ends its process with."""
+    exits = []
+    monkeypatch.setattr(cc_manager_module, "os", SimpleNamespace(**{**vars(os), "_exit": exits.append}))
+    return exits
+
+
+def test_async_shutdown_after_previous_pass_cannot_authorize_another_job(monkeypatch, tmp_path):
     from nvflare.apis.job_def import Job
     from nvflare.app_common.job_schedulers.job_scheduler import SCHEDULE_RESULT_NO_RESOURCE, DefaultJobScheduler
 
+    exits = _process_exits(monkeypatch)
     manager = CCManager([], [], verify_frequency=120, cc_enabled_sites=["site-1", "site-2"])
     manager.site_name = "server"
     manager.cross_validation_run_once = True
     manager._initial_membership_validated = True
     engine = Mock(spec=ServerEngineSpec)
-    engine.run_processes = {}
+    engine.job_runner = Mock()
     engine.server = Mock()
+    engine.args = SimpleNamespace(workspace=str(tmp_path))
     engine.get_clients.return_value = [Mock()]
     engine.get_clients.return_value[0].name = "site-1"
     context = FLContext()
@@ -1129,6 +1147,7 @@ def test_async_shutdown_after_previous_pass_cannot_authorize_another_job():
         patch("nvflare.app_opt.confidential_computing.cc_manager.TrainingCommandModule"),
     ):
         manager._shutdown_system("fixed-test-required-participant-loss", context)
+    assert exits == []
     assert manager._validation_failed is True
     job = Job(job_id="public-test-after-loss", resource_spec={}, deploy_map={"app": ["site-1"]}, meta={})
     scheduler = DefaultJobScheduler()
@@ -1142,6 +1161,135 @@ def test_async_shutdown_after_previous_pass_cannot_authorize_another_job():
     assert result == SCHEDULE_RESULT_NO_RESOURCE and dispatch is None and reason == "CC participant validation failed"
     validation.assert_not_called()
     resources.assert_not_called()
+
+
+def _failed_validation(monkeypatch, tmp_path):
+    """A server whose confidential computing validation failed, and the exit codes its process was ended with."""
+    manager = CCManager([], [], verify_frequency=120, cc_enabled_sites=["site-1", "site-2"])
+    manager.site_name = "server"
+    engine = Mock(spec=ServerEngineSpec)
+    engine.job_runner = Mock()
+    engine.server = Mock()
+    engine.args = SimpleNamespace(workspace=str(tmp_path))
+    engine.shutdown_server = Mock(return_value="")
+    context = FLContext()
+    context.set_prop(ReservedKey.ENGINE, engine, private=True, sticky=False)
+    return SimpleNamespace(manager=manager, engine=engine, context=context, exits=_process_exits(monkeypatch))
+
+
+def _shut_down(failed, command):
+    """Runs the system shutdown of the failed validation with ``command`` as the shutdown command of the server."""
+    with (
+        patch("nvflare.app_opt.confidential_computing.cc_manager.Connection") as connection_cls,
+        patch("nvflare.app_opt.confidential_computing.cc_manager.TrainingCommandModule", return_value=command),
+    ):
+        failed.manager._shutdown_system("attestation of site-1 failed", failed.context)
+    return connection_cls.return_value
+
+
+def test_cc_shutdown_records_the_stop_cause_and_checks_the_shutdown_reply(monkeypatch, tmp_path):
+    failed = _failed_validation(monkeypatch, tmp_path)
+    command = Mock()
+    command.do_shutdown.return_value = True
+    order = Mock()
+    order.attach_mock(failed.engine.job_runner.stop_all, "stop_all")
+    order.attach_mock(command.do_shutdown, "do_shutdown")
+
+    conn = _shut_down(failed, command)
+
+    # Every job has its stop recorded before the shutdown command looks for jobs that still run.
+    assert order.mock_calls == [
+        call.stop_all(StopSource.CC_SHUTDOWN, "confidential computing validation failed", failed.context),
+        call.do_shutdown(conn, "all"),
+    ]
+    command.validate_command_targets.assert_called_once_with(conn, ["all"])
+    failed.engine.shutdown_server.assert_not_called()
+    assert failed.exits == [] and not (tmp_path / "shutdown.fl").exists()
+    assert failed.manager._validation_failed is True
+
+
+def test_cc_shutdown_falls_back_when_command_refused(monkeypatch, tmp_path):
+    failed = _failed_validation(monkeypatch, tmp_path)
+    command = Mock()
+    command.do_shutdown.return_value = False
+
+    _shut_down(failed, command)
+
+    # A client that could not be shut down must not keep a server running that failed its validation.
+    failed.engine.shutdown_server.assert_called_once_with()
+    assert failed.exits == [] and not (tmp_path / "shutdown.fl").exists()
+
+
+@pytest.mark.parametrize("failure", ["command_raises", "server_cannot_stop", "server_stop_raises", "stop_all_raises"])
+def test_cc_shutdown_marks_and_exits_when_not_schedulable(monkeypatch, tmp_path, caplog, failure):
+    failed = _failed_validation(monkeypatch, tmp_path)
+    command = Mock()
+    command.do_shutdown.return_value = False
+    if failure == "command_raises":
+        command.do_shutdown.side_effect = RuntimeError("no admin server")
+    elif failure == "server_cannot_stop":
+        failed.engine.shutdown_server.return_value = "Server app is starting"
+    elif failure == "server_stop_raises":
+        failed.engine.shutdown_server.side_effect = RuntimeError("cannot schedule")
+    else:
+        failed.engine.job_runner.stop_all.side_effect = RuntimeError("no job runner")
+
+    with caplog.at_level(logging.ERROR):
+        _shut_down(failed, command)
+
+    # The marker keeps the start script from starting the server again after the forced exit.
+    assert (tmp_path / "shutdown.fl").is_file()
+    assert failed.exits == [1]
+    assert "CC shutdown could not be scheduled; terminating the server process" in caplog.text
+
+
+def test_cc_shutdown_that_cannot_leave_its_marker_still_ends_the_process(monkeypatch, tmp_path):
+    failed = _failed_validation(monkeypatch, tmp_path)
+    failed.engine.args.workspace = str(tmp_path / "no-such-folder")
+    command = Mock()
+    command.do_shutdown.side_effect = RuntimeError("no admin server")
+
+    _shut_down(failed, command)
+
+    assert failed.exits == [1]
+
+
+@RIG_WATCHDOG
+def test_cc_shutdown_stops_job_in_start_window(tmp_path, monkeypatch):
+    exits = _process_exits(monkeypatch)
+    rig = RunnerRig(tmp_path, monkeypatch)
+    try:
+        rig.engine.shutdown_server = Mock(return_value="")
+        manager = CCManager([], [], cc_enabled_sites=list(rig.sites))
+        manager.site_name = "server"
+
+        def fail_validation():
+            with audit_context(AdminContext()), rig.engine.new_context() as fl_ctx:
+                manager._shutdown_system("attestation of site-1 failed", fl_ctx)
+
+        rig.during("start_clients", fail_validation)
+        job_id = rig.run_job()
+
+        assert exits == []
+        # The stop is stored with the job while its start is in flight, and the start is undone when it returns.
+        cause = rig.meta(job_id)[JobMetaKey.END_CAUSE.value]
+        assert (cause["status"], cause["source"]) == (RunStatus.FINISHED_ABORTED.value, StopSource.CC_SHUTDOWN.value)
+        assert cause["reason"] == "confidential computing validation failed"
+        assert RunStatus.RUNNING.value not in rig.history(job_id)
+        assert set(rig.told(f"cp:{TrainingTopic.ABORT}", job_id)) == set(rig.sites)
+        assert {told["site"] for told in rig.sent(f"cp:{TrainingTopic.SHUTDOWN}")} == set(rig.sites)
+        rig.engine.shutdown_server.assert_called_once_with()
+
+        rig.sj_exit(job_id, JobReturnCode.ABORTED)
+        rig.run_sj_threads()
+        rig.run_close()
+        assert rig.status(job_id) == RunStatus.FINISHED_ABORTED
+        # No job is admitted any more.
+        queued = rig.submit()
+        rig.admit()
+        assert rig.status(queued) == RunStatus.SUBMITTED
+    finally:
+        rig.close()
 
 
 def test_first_periodic_pass_ends_grace_and_loss_fails_at_next_original_interval():

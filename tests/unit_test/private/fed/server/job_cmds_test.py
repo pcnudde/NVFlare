@@ -56,7 +56,7 @@ from nvflare.app_common.logging.log_staging import ClientLogStaging
 from nvflare.app_common.storages.filesystem_storage import FilesystemStorage
 from nvflare.app_common.streamers.log_streamer import KEY_FILE_NAME
 from nvflare.app_opt.flower.defs import Constant as FlowerConstant
-from nvflare.fuel.hci.proto import MetaKey, MetaStatusValue
+from nvflare.fuel.hci.proto import AbortJobResult, MetaKey, MetaStatusValue
 from nvflare.fuel.hci.server.authz import PreAuthzReturnCode
 from nvflare.fuel.hci.server.constants import ConnProps
 from nvflare.fuel.sec.admin_audit import AdminContext, audit_context
@@ -73,6 +73,7 @@ from nvflare.private.fed.server.job_cmds import (
     _create_list_job_cmd_parser,
 )
 from nvflare.private.fed.server.job_outputs import link_job_outputs
+from nvflare.private.fed.server.job_record import StopKind, StopResult, StopSource
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.recipe.spec import Recipe
 from nvflare.recipe.utils import set_recipe_meta
@@ -125,6 +126,17 @@ class TestGetJobLogCmdParser:
         parser = _create_get_job_log_cmd_parser()
         parsed_args = parser.parse_args(["job-123", "site-1", "log.json"])
         assert parsed_args == Namespace(job_id="job-123", target="site-1", log_file_name="log.json", tail_bytes=None)
+
+
+@pytest.fixture(autouse=True)
+def _own_audit_context():
+    """Each test gets an audit context of its own, as the command register gives one to each command.
+
+    A handler that is called directly would otherwise leave the job it worked on in the context of the tests
+    that follow.
+    """
+    with audit_context(AdminContext()):
+        yield
 
 
 class _MockConnection:
@@ -447,6 +459,8 @@ class _FakeServerEngine:
     def __init__(self, workspace):
         self.workspace = workspace
         self.job_def_manager = MagicMock()
+        self.job_runner = MagicMock()
+        self.job_runner.is_server_job_reachable.return_value = True
         self.configure_job_log = MagicMock(return_value=None)
         self._clients = []
 
@@ -2223,6 +2237,27 @@ def test_configure_job_log_all_targets_server_and_clients(tmp_path, monkeypatch)
     assert not conn.meta
 
 
+@pytest.mark.parametrize("target", ["server", "client", "all"])
+def test_configure_job_log_is_refused_for_a_running_job_whose_server_job_has_ended(tmp_path, monkeypatch, target):
+    monkeypatch.setattr(job_cmds_module, "ServerEngine", _FakeServerEngine)
+    engine = _FakeServerEngine(_FakeWorkspace(tmp_path))
+    # A job stays RUNNING in the job store until it is closed.
+    engine.job_def_manager.get_job.return_value = _FakeListedJob({JobMetaKey.STATUS.value: RunStatus.RUNNING.value})
+    engine.job_runner.is_server_job_reachable.return_value = False
+    conn = _MockConnection(app_ctx=engine)
+    module = JobCommandModule()
+    module.send_request_to_clients = MagicMock()
+
+    module.configure_job_log(conn, ["configure_job_log", "job-1", target, "DEBUG"])
+
+    engine.job_runner.is_server_job_reachable.assert_called_once_with("job-1")
+    engine.configure_job_log.assert_not_called()
+    module.send_request_to_clients.assert_not_called()
+    [(message, meta)] = conn.errors
+    assert message == "Job job-1 is ending: its server job process no longer runs"
+    assert meta[MetaKey.STATUS] == MetaStatusValue.JOB_NOT_RUNNING
+
+
 def test_configure_job_log_all_handles_no_connected_clients(tmp_path, monkeypatch):
     monkeypatch.setattr(job_cmds_module, "ServerEngine", _FakeServerEngine)
     workspace = _FakeWorkspace(tmp_path)
@@ -2456,45 +2491,6 @@ def test_authorize_job_id_keeps_cert_role_before_authz(monkeypatch):
     assert conn.get_prop(ConnProps.USER_ROLE) == "project_admin"
 
 
-def test_abort_job_marks_submitted_job_finished_aborted(monkeypatch):
-    monkeypatch.setattr(job_cmds_module, "ServerEngine", object)
-    monkeypatch.setattr(job_cmds_module, "JobDefManagerSpec", object)
-
-    engine = _FakeEngine()
-    engine.job_def_manager = MagicMock()
-    engine.job_runner = MagicMock()
-    job = _FakeListedJob({JobMetaKey.STATUS.value: RunStatus.SUBMITTED.value})
-    job.job_id = "job-123"
-    engine.job_def_manager.get_job.return_value = job
-    conn = _MockConnection(app_ctx=engine, props={JobCommandModule.JOB_ID: "job-123"})
-
-    engine.job_runner.abort_before_start.return_value = RunStatus.SUBMITTED.value
-    JobCommandModule().abort_job(conn, ["abort_job", "job-123"])
-
-    engine.job_runner.abort_before_start.assert_called_once()
-    engine.job_runner.stop_run.assert_not_called()
-    assert any("Aborted the job job-123 before running it." in msg for msg, _meta in conn.strings)
-
-
-def test_abort_job_handles_missing_status_without_attribute_error(monkeypatch):
-    monkeypatch.setattr(job_cmds_module, "ServerEngine", object)
-    monkeypatch.setattr(job_cmds_module, "JobDefManagerSpec", object)
-
-    engine = _FakeEngine()
-    engine.job_def_manager = MagicMock()
-    job = _FakeListedJob({})
-    job.job_id = "job-123"
-    engine.job_def_manager.get_job.return_value = job
-    engine.job_runner = MagicMock()
-    conn = _MockConnection(app_ctx=engine, props={JobCommandModule.JOB_ID: "job-123"})
-
-    engine.job_runner.abort_before_start.return_value = None
-    JobCommandModule().abort_job(conn, ["abort_job", "job-123"])
-
-    engine.job_runner.stop_run.assert_called_once()
-    assert engine.job_runner.stop_run.call_args[0][0] == "job-123"
-
-
 _LEGACY_TERMINAL_STATUSES = ["ABORTED", "ABANDONED", "FAILED", "FINISHED_OK", "FINISHED_EXCEPTION"]
 
 
@@ -2508,19 +2504,135 @@ def audit_events(tmp_path, monkeypatch):
     writer.close()
 
 
-@pytest.mark.parametrize("status", _LEGACY_TERMINAL_STATUSES)
-def test_abort_job_legacy_terminal_status_is_already_finished(audit_events, status):
+_RUNNING = RunStatus.RUNNING.value
+_ABORTED = RunStatus.FINISHED_ABORTED.value
+_COMPLETED = RunStatus.FINISHED_COMPLETED.value
+
+
+def _abort_job(result, user="admin@example.org"):
+    """Runs the abort_job handler on an engine whose job runner answers the stop request with ``result``."""
     engine = _FakeEngine()
-    engine.job_runner = MagicMock()
-    engine.job_runner.abort_before_start.return_value = status
-    engine.job_runner.stop_run.return_value = "Job job-123 is not running."
+    engine.job_def_manager = MagicMock()
+    engine.job_runner.request_stop.return_value = result
+    conn = _MockConnection(app_ctx=engine, props={JobCommandModule.JOB_ID: "job-123", ConnProps.USER_NAME: user})
+    JobCommandModule().abort_job(conn, ["abort_job", "job-123"])
+    return engine, conn
+
+
+@pytest.mark.parametrize(
+    "result, status, abort_result, message, action, reason",
+    [
+        pytest.param(
+            StopResult(StopKind.ABORTED_BEFORE_START, _ABORTED, _ABORTED),
+            MetaStatusValue.OK,
+            AbortJobResult.ABORTED,
+            "Job job-123 was aborted before it started.",
+            "job.abort.before_execution",
+            "aborted_before_execution",
+            id="queued",
+        ),
+        pytest.param(
+            StopResult(StopKind.STOP_ACCEPTED, RunStatus.DISPATCHED.value, _ABORTED),
+            MetaStatusValue.OK,
+            AbortJobResult.ABORT_REQUESTED,
+            "Abort of job job-123 has been requested.",
+            "job.abort.requested",
+            "abort_requested",
+            id="deploying_or_starting",
+        ),
+        pytest.param(
+            StopResult(StopKind.STOP_ACCEPTED, _RUNNING, _ABORTED),
+            MetaStatusValue.OK,
+            AbortJobResult.ABORT_REQUESTED,
+            "Abort of job job-123 has been requested.",
+            "job.abort.requested",
+            "abort_requested",
+            id="running",
+        ),
+        pytest.param(
+            StopResult(StopKind.ALREADY_ENDING, _RUNNING, _COMPLETED),
+            MetaStatusValue.JOB_FINISHING,
+            AbortJobResult.JOB_FINISHING,
+            "Job job-123 is already ending with outcome FINISHED:COMPLETED; the outcome is unchanged. "
+            "A server job process that is still running is stopped now; "
+            "server-side results it had not uploaded yet may be missing.",
+            "job.abort.finishing",
+            "job_finishing",
+            id="ending",
+        ),
+        pytest.param(
+            StopResult(StopKind.ALREADY_FINISHED, _COMPLETED, _COMPLETED),
+            MetaStatusValue.OK,
+            AbortJobResult.ALREADY_FINISHED,
+            "Job job-123 already finished with status FINISHED:COMPLETED.",
+            "job.abort.unchanged",
+            "already_finished",
+            id="finished",
+        ),
+    ],
+)
+def test_abort_reply_per_phase(audit_events, result, status, abort_result, message, action, reason):
+    engine, conn = _abort_job(result)
+
+    assert conn.errors == []
+    assert conn.strings == [(message, None)]
+    assert conn.successes == [
+        (
+            "",
+            {
+                MetaKey.STATUS: status,
+                MetaKey.INFO: message,
+                MetaKey.JOB_ID: "job-123",
+                MetaKey.ABORT_RESULT: abort_result,
+                MetaKey.JOB_STATUS: result.stored_status,
+                MetaKey.JOB_VERDICT: result.verdict,
+            },
+        )
+    ]
+    [event] = audit_events()
+    assert (event["action"], event["message"], event["job"]) == (action, f"reason={reason}", "job-123")
+    # The stop request is all the command does: it sends nothing and reads no job itself.
+    [stop_request] = engine.job_runner.mock_calls
+    assert stop_request.args[:3] == ("job-123", StopSource.ADMIN_ABORT, "aborted by admin@example.org")
+    assert isinstance(stop_request.args[3], FLContext)
+    assert engine.job_def_manager.mock_calls == []
+
+
+def test_abort_of_a_job_that_was_deleted_meanwhile_is_an_invalid_job_id(audit_events):
+    engine, conn = _abort_job(StopResult(StopKind.NO_SUCH_JOB, None, None))
+
+    assert conn.successes == [] and conn.strings == []
+    assert conn.errors == [
+        ("no such job: job-123", {MetaKey.STATUS: MetaStatusValue.INVALID_JOB_ID, MetaKey.INFO: "job-123"})
+    ]
+    [event] = audit_events()
+    assert (event["action"], event["message"]) == ("job.abort.rejected", "reason=missing_job")
+
+
+def test_abort_that_the_job_runner_cannot_take_is_an_internal_error(audit_events):
+    engine = _FakeEngine()
+    engine.job_runner.request_stop.side_effect = RuntimeError("job job-123 is stored RUNNING but not tracked")
     conn = _MockConnection(app_ctx=engine, props={JobCommandModule.JOB_ID: "job-123"})
 
     JobCommandModule().abort_job(conn, ["abort_job", "job-123"])
 
+    assert conn.successes == []
+    [(message, meta)] = conn.errors
+    assert message.startswith("Exception occurred trying to abort job: RuntimeError")
+    assert meta[MetaKey.STATUS] == MetaStatusValue.INTERNAL_ERROR
+    [event] = audit_events()
+    assert (event["action"], event["message"]) == ("job.abort.error", "reason=processing_error")
+
+
+@pytest.mark.parametrize("status", _LEGACY_TERMINAL_STATUSES)
+def test_abort_job_legacy_terminal_status_is_already_finished(audit_events, status):
+    engine, conn = _abort_job(StopResult(StopKind.ALREADY_FINISHED, status, status))
+
     assert conn.errors == []
-    assert [meta[MetaKey.STATUS] for _msg, meta in conn.successes] == [MetaStatusValue.OK]
-    engine.job_runner.stop_run.assert_not_called()
+    assert conn.strings == [(f"Job job-123 already finished with status {status}.", None)]
+    [(_, meta)] = conn.successes
+    assert meta[MetaKey.STATUS] == MetaStatusValue.OK
+    assert (meta[MetaKey.JOB_STATUS], meta[MetaKey.JOB_VERDICT]) == (status, status)
     [event] = audit_events()
     assert event["action"] == "job.abort.unchanged"
     assert event["message"] == "reason=already_finished"
@@ -3094,7 +3206,7 @@ def test_get_job_log_rejects_removed_tail_flag(tmp_path, monkeypatch):
 def test_do_app_command_success_sets_ok_meta(monkeypatch):
     monkeypatch.setattr(job_cmds_module, "ServerEngineInternalSpec", object)
     engine = _FakeEngine()
-    engine.run_processes = {"job-123": object()}
+    engine.job_runner.is_server_job_reachable.return_value = True
     result = Shareable()
     result.set_return_code(ReturnCode.OK)
     result[ServerCommandKey.DATA] = {"answer": 42}
@@ -3114,10 +3226,26 @@ def test_do_app_command_success_sets_ok_meta(monkeypatch):
     assert conn.dicts[0][1][MetaKey.STATUS] == "ok"
 
 
+def test_do_app_command_is_refused_for_a_job_whose_server_job_cannot_be_reached(monkeypatch):
+    monkeypatch.setattr(job_cmds_module, "ServerEngineInternalSpec", object)
+    engine = _FakeEngine()
+    engine.job_runner.is_server_job_reachable.return_value = False
+    engine.send_app_command = MagicMock()
+    conn = _MockConnection(app_ctx=engine, props={JobCommandModule.JOB_ID: "job-123", ConnProps.CMD_PROPS: {}})
+
+    JobCommandModule().do_app_command(conn, ["app_command", "job-123", "topic"])
+
+    engine.job_runner.is_server_job_reachable.assert_called_once_with("job-123")
+    engine.send_app_command.assert_not_called()
+    assert conn.errors == [
+        ("Job_id: job-123 is not running.", {MetaKey.STATUS: MetaStatusValue.JOB_NOT_RUNNING, MetaKey.INFO: "job-123"})
+    ]
+
+
 def test_do_app_command_preserves_zero_timeout(monkeypatch):
     monkeypatch.setattr(job_cmds_module, "ServerEngineInternalSpec", object)
     engine = _FakeEngine()
-    engine.run_processes = {"job-123": object()}
+    engine.job_runner.is_server_job_reachable.return_value = True
     result = Shareable()
     result.set_return_code(ReturnCode.OK)
     result[ServerCommandKey.DATA] = {"answer": 42}

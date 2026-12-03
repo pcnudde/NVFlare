@@ -195,20 +195,36 @@ class TrainingCommandModule(CommandModule, CommandUtil):
 
         return result
 
+    @staticmethod
+    def _refuse_for_unfinished_jobs(conn: Connection, engine, operation: str) -> bool:
+        """Refuses a shutdown or restart while the server works on a job that was not stopped by request.
+
+        Returns: whether the operation was refused
+        """
+        blocking = engine.job_runner.jobs_blocking_shutdown()
+        if not blocking:
+            return False
+        record(f"admin.{operation}.rejected", reason="jobs_running")
+        conn.append_error(
+            f"There are still jobs running. Please let them finish or abort_job before {operation}.",
+            meta=make_meta(MetaStatusValue.JOB_RUNNING, info=", ".join(blocking)),
+        )
+        return True
+
     def shutdown(self, conn: Connection, args: List[str]):
-        target_type = args[1]
+        self.do_shutdown(conn, args[1])
+
+    def do_shutdown(self, conn: Connection, target_type: str) -> bool:
+        """Shuts down the server, the clients or both.
+
+        Returns: whether the stop of the server was scheduled
+        """
         engine = conn.app_ctx
         if not isinstance(engine, ServerEngine):
             raise TypeError("engine must be ServerEngine but got {}".format(type(engine)))
 
-        for _, job in engine.job_runner.running_jobs.items():
-            if not job.run_aborted:
-                record("admin.shutdown.rejected", reason="jobs_running")
-                conn.append_error(
-                    "There are still jobs running. Please let them finish or abort_job before shutdown.",
-                    meta=make_meta(MetaStatusValue.JOB_RUNNING, info=job.job_id),
-                )
-                return
+        if self._refuse_for_unfinished_jobs(conn, engine, "shutdown"):
+            return False
 
         if target_type == self.TARGET_TYPE_SERVER:
             if engine.get_clients():
@@ -217,14 +233,14 @@ class TrainingCommandModule(CommandModule, CommandUtil):
                     "There are still active clients. Shutdown all clients first.",
                     meta=make_meta(MetaStatusValue.CLIENTS_RUNNING),
                 )
-                return
+                return False
 
         if target_type in [self.TARGET_TYPE_CLIENT, self.TARGET_TYPE_ALL]:
             # must shut down clients first
             success = self._shutdown_app_on_clients(conn)
             if not success:
                 conn.update_meta(make_meta(MetaStatusValue.ERROR, "failed to shut down all clients"))
-                return
+                return False
 
         if target_type in [self.TARGET_TYPE_ALL]:
             # shutdown the cellnet - we need to stop the cellnet if any relays are used
@@ -235,13 +251,14 @@ class TrainingCommandModule(CommandModule, CommandUtil):
                 data_bus.publish([ReservedTopic.STOP_CELLNET], conn)
                 time.sleep(2.0)
 
-        if target_type in [self.TARGET_TYPE_SERVER, self.TARGET_TYPE_ALL]:
-            # shut down the server
+        server_stops = target_type in [self.TARGET_TYPE_SERVER, self.TARGET_TYPE_ALL]
+        if server_stops:
             err = self._shutdown_app_on_server(conn)
             if err:
                 conn.update_meta(make_meta(MetaStatusValue.ERROR, info=err))
-                return
+                return False
         conn.append_success("")
+        return server_stops
 
     # Remove active client tokens.
     def remove_client(self, conn: Connection, args: List[str]):
@@ -309,10 +326,7 @@ class TrainingCommandModule(CommandModule, CommandUtil):
         if not isinstance(engine, ServerEngine):
             raise TypeError("engine must be ServerEngine but got {}".format(type(engine)))
 
-        if engine.job_runner.running_jobs:
-            record("admin.restart.rejected", reason="jobs_running")
-            msg = "There are still jobs running. Please let them finish or abort_job before restart."
-            conn.append_error(msg, meta=make_meta(MetaStatusValue.JOB_RUNNING, msg))
+        if self._refuse_for_unfinished_jobs(conn, engine, "restart"):
             return
 
         target_type = args[1]

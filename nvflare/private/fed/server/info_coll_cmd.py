@@ -99,7 +99,7 @@ class InfoCollectorCommandModule(JobCommandModule, CommandUtil):
         conn.set_prop(self.CONN_KEY_COLLECTOR, collector)
 
         job_id = conn.get_prop(self.JOB_ID)
-        if job_id not in engine.run_processes:
+        if not engine.job_runner.is_server_job_reachable(job_id):
             conn.append_error(
                 f"Job_id: {job_id} is not running.", meta=make_meta(MetaStatusValue.JOB_NOT_RUNNING, job_id)
             )

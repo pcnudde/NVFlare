@@ -25,6 +25,7 @@ from nvflare.apis.fl_context import FLContext, FLContextManager
 from nvflare.apis.impl.job_def_manager import SimpleJobDefManager
 from nvflare.apis.job_def import ALL_SITES, Job, JobMetaKey, RunStatus
 from nvflare.apis.job_def_manager_spec import JobDefManagerSpec
+from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.apis.job_scheduler_spec import DispatchInfo
 from nvflare.apis.resource_manager_spec import ResourceManagerSpec
 from nvflare.apis.server_engine_spec import ServerEngineSpec
@@ -33,6 +34,7 @@ from nvflare.app_common.job_schedulers.job_scheduler import DefaultJobScheduler
 from nvflare.app_common.resource_managers.gpu_resource_manager import GPUResourceManager
 from nvflare.app_common.resource_managers.list_resource_manager import ListResourceManager
 from nvflare.app_common.storages.filesystem_storage import FilesystemStorage
+from tests.job_lifecycle_test_utils import RIG_WATCHDOG, RunnerRig
 
 STATUS = JobMetaKey.STATUS.value
 SCHEDULE_COUNT = JobMetaKey.SCHEDULE_COUNT.value
@@ -1273,3 +1275,82 @@ class TestDefaultJobScheduler:
         assert [call.args[0] for call in job_manager.transition_status.call_args_list] == [
             candidate.job_id for candidate in unschedulable
         ]
+
+
+JOB_STARTED, JOB_ABORTED, JOB_COMPLETED = EventType.JOB_STARTED, EventType.JOB_ABORTED, EventType.JOB_COMPLETED
+ABORTED = RunStatus.FINISHED_ABORTED.value
+
+
+@pytest.fixture
+def make_rig(tmp_path, monkeypatch):
+    """Makes servers that run jobs with their real job runner and a real ``DefaultJobScheduler``."""
+    rigs = []
+
+    def make(**settings):
+        rigs.append(RunnerRig(tmp_path / f"rig-{len(rigs)}", monkeypatch, **settings))
+        return rigs[-1]
+
+    yield make
+    for rig in rigs:
+        rig.close()
+
+
+def _job_events(rig, job_id):
+    return [event for event in rig.events.of(job_id) if event != EventType.JOB_DEPLOYED]
+
+
+def _end_the_stopped_job(rig, job_id):
+    rig.sj_exit(job_id, JobReturnCode.ABORTED)
+    rig.run_sj_threads()
+    rig.run_close()
+
+
+@RIG_WATCHDOG
+def test_job_events_order_for_aborted_job(make_rig):
+    rig = make_rig()
+    job_id = rig.run_job()
+
+    rig.stop(job_id)
+    _end_the_stopped_job(rig, job_id)
+
+    # Each event names its job; a component that counts running jobs sees the start before any end.
+    assert _job_events(rig, job_id) == [JOB_STARTED, JOB_ABORTED, JOB_COMPLETED]
+    kinds = rig.timeline.kinds(job_id=job_id)
+    assert [kind for kind in kinds if kind.startswith("event:") or kind == f"store:{ABORTED}"][-4:] == [
+        f"event:{JOB_STARTED}",
+        f"store:{ABORTED}",
+        f"event:{JOB_ABORTED}",
+        f"event:{JOB_COMPLETED}",
+    ]
+    assert rig.scheduler.scheduled_jobs == []
+
+
+@RIG_WATCHDOG
+@pytest.mark.parametrize(
+    "stopped, events",
+    [("during_the_start", [JOB_ABORTED]), ("while_started_is_announced", [JOB_STARTED, JOB_ABORTED, JOB_COMPLETED])],
+)
+def test_scheduler_slot_freed_once_after_aborted_start(make_rig, monkeypatch, stopped, events):
+    rig = make_rig(max_jobs=1)
+    job_id = rig.submit()
+    if stopped == "during_the_start":
+        rig.during("start_clients", lambda: rig.stop(job_id))
+    else:
+        fire_job_event = rig.runner.fire_job_event
+
+        def fire_and_stop_the_started_job(event_type, event_job_id, fl_ctx):
+            fire_job_event(event_type, event_job_id, fl_ctx)
+            if event_type == JOB_STARTED:
+                rig.stop(job_id)
+
+        monkeypatch.setattr(rig.runner, "fire_job_event", fire_and_stop_the_started_job)
+
+    rig.admit()
+    # Only a job that was announced as started holds a slot of the scheduler.
+    assert rig.scheduler.scheduled_jobs == ([job_id] if JOB_STARTED in events else [])
+    _end_the_stopped_job(rig, job_id)
+
+    assert rig.status(job_id) == ABORTED
+    assert _job_events(rig, job_id) == events
+    assert rig.scheduler.scheduled_jobs == []
+    assert rig.status(rig.run_job()) == RunStatus.RUNNING

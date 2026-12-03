@@ -295,17 +295,22 @@ def test_mixed_enable_results_preserve_failed_target_policy(tmp_path, monkeypatc
 def test_running_jobs_reject_control_before_scheduling(operation, audit_records):
     _, read = audit_records
     engine = ServerEngine.__new__(ServerEngine)
-    engine.job_runner = SimpleNamespace(running_jobs={"job-1": SimpleNamespace(run_aborted=False, job_id="job-1")})
+    engine.job_runner = SimpleNamespace(jobs_blocking_shutdown=lambda: ["job-1", "job-2"])
     engine.shutdown_server = MagicMock()
     engine.restart_server = MagicMock()
     conn = MagicMock()
     conn.app_ctx = engine
     with _context(operation):
         getattr(TrainingCommandModule(), operation)(conn, [operation, "server"])
-    assert [item["action"] for item in read()] == [f"admin.{operation}.rejected"]
+    [rejected] = read()
+    assert rejected["action"] == f"admin.{operation}.rejected"
+    assert rejected["message"] == f"reason=jobs_running command={operation}"
     engine.shutdown_server.assert_not_called()
     engine.restart_server.assert_not_called()
-    conn.append_error.assert_called_once()
+    conn.append_error.assert_called_once_with(
+        f"There are still jobs running. Please let them finish or abort_job before {operation}.",
+        meta={MetaKey.STATUS: MetaStatusValue.JOB_RUNNING, MetaKey.INFO: "job-1, job-2"},
+    )
 
 
 def test_remote_ack_audit_preparation_failure_does_not_escape(audit_records):
@@ -419,7 +424,7 @@ def test_server_restart_uses_selected_live_clients_not_stale_target_names(target
     module = TrainingCommandModule()
     selected_clients = [Client("site-alive", "secret-token-alive"), Client("site-gone", "secret-token-gone")]
     engine = ServerEngine.__new__(ServerEngine)
-    engine.job_runner = SimpleNamespace(running_jobs={})
+    engine.job_runner = SimpleNamespace(jobs_blocking_shutdown=lambda: [])
     engine.get_clients = MagicMock(return_value=selected_clients)
     engine.restart_server = MagicMock(return_value="")
     conn = Connection(

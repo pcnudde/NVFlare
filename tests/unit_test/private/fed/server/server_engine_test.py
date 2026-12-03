@@ -14,11 +14,9 @@
 import copy
 import json
 import shlex
-import tempfile
-import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import DEFAULT, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -27,7 +25,7 @@ from nvflare.apis.client import Client
 from nvflare.apis.fl_constant import (
     AdminCommandNames,
     FLContextKey,
-    RunProcessKey,
+    MachineStatus,
     ServerCommandKey,
     ServerCommandNames,
     SiteType,
@@ -35,11 +33,9 @@ from nvflare.apis.fl_constant import (
 )
 from nvflare.apis.fl_context import FLContext, FLContextManager
 from nvflare.apis.job_def import Job
-from nvflare.apis.job_launcher_spec import JobProcessArgs, JobReturnCode
+from nvflare.apis.job_launcher_spec import JobProcessArgs
 from nvflare.apis.shareable import ReturnCode, Shareable
 from nvflare.apis.workspace import Workspace
-from nvflare.app_common.utils.tensor_disk_offload_context import setup_tensor_disk_offload
-from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellReturnCode
 from nvflare.fuel.utils.argument_utils import parse_vars
 from nvflare.private.admin_defs import Message, MsgHeader
@@ -51,7 +47,6 @@ from nvflare.private.fed.server import server_engine
 from nvflare.private.fed.server.client_manager import ClientManager
 from nvflare.private.fed.server.job_admission import launch_server_job
 from nvflare.private.fed.server.job_roster import SUSPECT_MIN_GRACE, JobRoster, RosterReason, SiteStatus
-from nvflare.private.fed.server.job_runner import JobRunner
 from nvflare.private.fed.server.message_send import ClientReply
 from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason, ProcessEndCause
@@ -190,64 +185,6 @@ def test_launch_server_job_requires_deployed_job_metadata(tmp_path):
 
     with pytest.raises(RuntimeError, match="missing deployed job metadata file for server job 'job-1'"):
         launch_server_job(job, fl_ctx)
-
-
-def _make_server_job_start(tmp_path):
-    """Builds the engine that ``ServerEngine.start_app_on_server`` starts the deployed server job of ``job`` on."""
-    launch = _make_server_job_launch(tmp_path)
-    engine = ServerEngine.__new__(ServerEngine)
-    engine.args = launch.args
-    engine.job_runner = JobRunner(str(tmp_path))
-    engine.client_manager = SimpleNamespace(clients={"token-1": MagicMock()})
-    engine.lock = threading.Lock()
-    engine.run_processes = {}
-    return SimpleNamespace(engine=engine, job=launch.job, fl_ctx=launch.fl_ctx)
-
-
-def test_start_app_on_server_tracks_the_launched_server_job(tmp_path):
-    start = _make_server_job_start(tmp_path)
-    engine, job = start.engine, start.job
-    job_handle = MagicMock()
-
-    with (
-        patch(
-            "nvflare.private.fed.server.server_engine.launch_server_job", return_value=(job_handle, "launch-1")
-        ) as launch,
-        patch("nvflare.private.fed.server.server_engine.threading.Thread") as thread_cls,
-    ):
-        error = engine.start_app_on_server(start.fl_ctx, job=job, job_clients={})
-
-    assert error == ""
-    launch.assert_called_once_with(job, start.fl_ctx)
-    assert engine.job_runner._server_resource_generations == {job.job_id: "launch-1"}
-    assert engine.run_processes == {
-        job.job_id: {
-            RunProcessKey.JOB_HANDLE: job_handle,
-            RunProcessKey.JOB_ID: job.job_id,
-            RunProcessKey.PARTICIPANTS: engine.client_manager.clients,
-        }
-    }
-    assert thread_cls.call_args.kwargs == {
-        "target": engine.wait_for_complete,
-        "args": [str(tmp_path), job.job_id, job_handle],
-    }
-    thread_cls.return_value.start.assert_called_once()
-
-
-def test_start_app_on_server_tracks_nothing_when_the_launch_fails(tmp_path):
-    start = _make_server_job_start(tmp_path)
-    engine = start.engine
-
-    with (
-        patch("nvflare.private.fed.server.server_engine.launch_server_job", side_effect=RuntimeError("launch failed")),
-        patch("nvflare.private.fed.server.server_engine.threading.Thread") as thread_cls,
-        pytest.raises(RuntimeError, match="launch failed"),
-    ):
-        engine.start_app_on_server(start.fl_ctx, job=start.job, job_clients={})
-
-    assert engine.job_runner._server_resource_generations == {}
-    assert engine.run_processes == {}
-    thread_cls.assert_not_called()
 
 
 def _make_cancel_resource_reply(reply=None):
@@ -415,202 +352,9 @@ def test_enable_clients_single_error_still_raises():
         raise AssertionError("expected RuntimeError")
 
 
-def _make_wait_engine(run_process_info, exception_run_processes):
-    engine = ServerEngine.__new__(ServerEngine)
-    engine.lock = threading.Lock()
-    engine.run_processes = {"job-1": run_process_info}
-    engine.exception_run_processes = exception_run_processes
-    engine.logger = MagicMock()
-    return engine
-
-
-def test_wait_for_complete_preserves_exception_return_code_set_by_fail_run():
-    """If fail_run already added the run to exception_run_processes with rc=EXCEPTION,
-    a non-zero SJ exit code from the subsequent abort must not overwrite it. Otherwise
-    list_jobs would show FINISHED:ABORTED instead of FINISHED:EXECUTION_EXCEPTION.
-    """
-    run_process_info = {
-        RunProcessKey.PARTICIPANTS: {},
-        RunProcessKey.PROCESS_RETURN_CODE: ProcessExitCode.EXCEPTION,
-    }
-    exception_run_processes = {"job-1": run_process_info}
-    engine = _make_wait_engine(run_process_info, exception_run_processes)
-    process = MagicMock()
-
-    with patch(
-        "nvflare.private.fed.server.server_engine.get_return_code",
-        return_value=JobReturnCode.ABORTED,
-    ):
-        engine.wait_for_complete(workspace="/tmp", job_id="job-1", process=process)
-
-    assert run_process_info[RunProcessKey.PROCESS_RETURN_CODE] == ProcessExitCode.EXCEPTION
-    assert "job-1" not in engine.run_processes
-
-
-def test_wait_for_complete_records_nonzero_return_code_for_first_failure():
-    """When no external path has marked the run as failed, wait_for_complete should
-    still record the SJ's non-zero exit code in exception_run_processes.
-    """
-    run_process_info = {RunProcessKey.PARTICIPANTS: {}}
-    exception_run_processes = {}
-    engine = _make_wait_engine(run_process_info, exception_run_processes)
-    process = MagicMock()
-
-    with patch(
-        "nvflare.private.fed.server.server_engine.get_return_code",
-        return_value=ProcessExitCode.EXCEPTION,
-    ):
-        engine.wait_for_complete(workspace="/tmp", job_id="job-1", process=process)
-
-    assert exception_run_processes["job-1"] is run_process_info
-    assert run_process_info[RunProcessKey.PROCESS_RETURN_CODE] == ProcessExitCode.EXCEPTION
-    assert "job-1" not in engine.run_processes
-
-
-def _job_engine(workspace_root):
-    fobs_ctx = {}
-    cell = SimpleNamespace(get_fobs_context=lambda: dict(fobs_ctx), update_fobs_context=fobs_ctx.update)
-    workspace = SimpleNamespace(get_root_dir=lambda: str(workspace_root))
-    return SimpleNamespace(run_manager=None, get_cell=lambda: cell, get_workspace=lambda: workspace)
-
-
-def test_wait_for_complete_removes_tensor_offload_root_left_by_exited_job(tmp_path, monkeypatch):
-    """A killed or fail-fast job process never runs its own cleanup; its parent reclaims the root."""
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-    this_server, other_server = _job_engine(tmp_path / "server_a"), _job_engine(tmp_path / "server_b")
-    root_dir = Path(setup_tensor_disk_offload(engine=this_server, enabled=True, job_id="job-1").root_dir)
-    (root_dir / "chunk_0.safetensors").write_bytes(b"accepted update")
-    # Custom job ids can start with another job's id.
-    other_job_root = Path(setup_tensor_disk_offload(engine=this_server, enabled=True, job_id="job-1_retry").root_dir)
-    # Another server sharing this host and temp dir can run a job with the same custom id.
-    other_server_root = Path(setup_tensor_disk_offload(engine=other_server, enabled=True, job_id="job-1").root_dir)
-    # A Swarm client of the same job can share this host and temp dir.
-    client_root = tmp_path / "nvflare_tensor_offload_job-1_abc"
-    client_root.mkdir()
-    engine = _make_wait_engine({RunProcessKey.PARTICIPANTS: {}, RunProcessKey.PROCESS_FINISHED: True}, {})
-    root_existed_while_job_ran = []
-    process = MagicMock()
-    process.wait.side_effect = lambda: root_existed_while_job_ran.append(root_dir.exists())
-
-    with patch("nvflare.private.fed.server.server_engine.get_return_code", return_value=ProcessExitCode.EXCEPTION):
-        engine.wait_for_complete(workspace=str(tmp_path / "server_a"), job_id="job-1", process=process)
-
-    assert root_existed_while_job_ran == [True]
-    assert not root_dir.exists()
-    assert other_job_root.exists() and other_server_root.exists() and client_root.exists()
-
-
-def _make_remove_engine(run_processes):
-    engine = ServerEngine.__new__(ServerEngine)
-    engine.lock = threading.Lock()
-    engine.run_processes = run_processes
-    engine.logger = MagicMock()
-    return engine
-
-
-def _make_abort_engine(job_handle):
-    engine = _make_remove_engine({"job-1": {RunProcessKey.JOB_HANDLE: job_handle}})
-    engine.send_command_to_child_runner_process = MagicMock(return_value="OK")
-    return engine
-
-
-def test_abort_app_on_server_schedules_cleanup_in_background_after_in_band_abort():
-    """Cleanup must run in a background thread so the admin reply returns within the
-    CLI's default cmd_timeout (5.0s). The thread must be non-daemon so process
-    exit waits for bounded cleanup instead of orphaning launcher-managed resources.
-    """
-    job_handle = MagicMock()
-    engine = _make_abort_engine(job_handle)
-    engine._remove_run_processes = MagicMock()
-
-    with patch("nvflare.private.fed.server.server_engine.threading.Thread") as thread_cls:
-        result = engine.abort_app_on_server("job-1")
-
-    assert result == ""
-    thread_cls.assert_called_once_with(
-        target=engine._remove_run_processes,
-        kwargs={"job_id": "job-1", "job_handle": job_handle, "max_wait": 10.0},
-        daemon=False,
-    )
-    thread_cls.return_value.start.assert_called_once()
-    engine._remove_run_processes.assert_not_called()
-
-
-def test_abort_app_on_server_skips_graceful_wait_when_in_band_abort_fails():
-    job_handle = MagicMock()
-    engine = _make_abort_engine(job_handle)
-    engine.send_command_to_child_runner_process.side_effect = RuntimeError("child unavailable")
-    engine._remove_run_processes = MagicMock()
-
-    with patch("nvflare.private.fed.server.server_engine.threading.Thread") as thread_cls:
-        result = engine.abort_app_on_server("job-1")
-
-    assert result == ""
-    thread_cls.assert_called_once_with(
-        target=engine._remove_run_processes,
-        kwargs={"job_id": "job-1", "job_handle": job_handle, "max_wait": 0.0},
-        daemon=False,
-    )
-    thread_cls.return_value.start.assert_called_once()
-
-
-def test_remove_run_processes_terminates_job_handle_when_graceful_wait_expires():
-    """If the SJ does not exit on its own (e.g. K8s pod hung during shutdown), the
-    abort cleanup must call job_handle.terminate() so launcher resources (the K8s
-    server pod) are deleted instead of leaking after an admin abort. Without this
-    fallback, FINISHED:ABORTED can be reported while the pod stays Running.
-    """
-    job_handle = MagicMock()
-    run_process_info = {RunProcessKey.JOB_HANDLE: job_handle}
-    engine = _make_remove_engine({"job-1": run_process_info})
-
-    engine._remove_run_processes("job-1", max_wait=0.0)
-
-    job_handle.terminate.assert_called_once()
-    assert "job-1" not in engine.run_processes
-
-
-def test_remove_run_processes_terminates_captured_handle_when_run_exits_gracefully():
-    """Even if wait_for_complete pops the entry before max_wait expires, abort
-    cleanup must still terminate the captured launcher handle. For K8s this is
-    what deletes the server job pod after an admin abort.
-    """
-    job_handle = MagicMock()
-    engine = _make_remove_engine({})  # entry already removed by wait_for_complete
-
-    engine._remove_run_processes("job-1", job_handle=job_handle)
-
-    job_handle.terminate.assert_called_once()
-
-
-def test_remove_run_processes_has_nothing_to_terminate_without_run_or_handle():
-    engine = _make_remove_engine({})  # entry already removed by wait_for_complete
-
-    engine._remove_run_processes("job-1")
-
-    assert "job-1" not in engine.run_processes
-
-
-def test_remove_run_processes_tolerates_terminate_failure():
-    """A failure to delete the launcher resource (e.g. K8s API error) must not crash
-    abort cleanup; the run_processes entry is still popped so the engine state
-    stays consistent.
-    """
-    job_handle = MagicMock()
-    job_handle.terminate.side_effect = RuntimeError("k8s api down")
-    run_process_info = {RunProcessKey.JOB_HANDLE: job_handle}
-    engine = _make_remove_engine({"job-1": run_process_info})
-
-    engine._remove_run_processes("job-1", max_wait=0.0)
-
-    job_handle.terminate.assert_called_once()
-    assert "job-1" not in engine.run_processes
-
-
 def _basic_engine():
     engine = ServerEngine.__new__(ServerEngine)
     engine.logger = MagicMock()
-    engine.lock = threading.Lock()
     engine.client_manager = MagicMock()
     engine.server = MagicMock()
     engine.run_manager = None
@@ -758,15 +502,6 @@ def test_send_child_command_supports_fire_and_forget_and_request_reply():
         payload={"value": 1},
         get_header=MagicMock(return_value=CellReturnCode.OK),
     )
-    engine_lock_held_while_sending = []
-
-    def send(**kwargs):
-        engine_lock_held_while_sending.append(engine.lock.locked())
-        return DEFAULT
-
-    engine.server.cell.fire_and_forget.side_effect = send
-    engine.server.cell.send_request.side_effect = send
-
     assert engine.send_command_to_child_runner_process("job-1", "command", {}, timeout=0.0, optional=True) is None
     fire_call = engine.server.cell.fire_and_forget.call_args.kwargs
     assert fire_call["targets"] == "server.job-1"
@@ -777,8 +512,37 @@ def test_send_child_command_supports_fire_and_forget_and_request_reply():
     engine.server.cell.send_request.return_value.get_header.return_value = CellReturnCode.TIMEOUT
     assert engine.send_command_to_child_runner_process("job-1", "command", {}) is None
 
-    # A server job that answers slowly, or not at all, must not hold up the other users of the engine lock.
-    assert engine_lock_held_while_sending == [False, False, False]
+
+def test_server_is_started_while_it_works_on_a_job_and_names_the_app_of_each(tmp_path):
+    engine = _basic_engine()
+    engine.args = SimpleNamespace(workspace=str(tmp_path))
+    engine.engine_info = server_engine.EngineInfo()
+    engine.job_runner = MagicMock()
+    engine.job_runner.unpublished_job_ids.return_value = ["job-1", "job-2"]
+    for folder in ("startup", "local"):
+        tmp_path.joinpath(folder).mkdir()
+    run_dir = Path(Workspace(str(tmp_path)).get_run_dir("job-1"))
+    run_dir.mkdir(parents=True)
+    (run_dir / "fl_app.txt").write_text("app_one\n")
+
+    info = engine.get_engine_info()
+
+    # The app of a job is not known before it is deployed and after its run folder was archived.
+    assert (info.status, info.app_names) == (MachineStatus.STARTED, {"job-1": "app_one", "job-2": "?"})
+
+    engine.job_runner.unpublished_job_ids.return_value = []
+    info = engine.get_engine_info()
+    assert (info.status, info.app_names) == (MachineStatus.STOPPED, {})
+
+
+def test_engine_without_job_runner_is_stopped():
+    engine = _basic_engine()
+    engine.engine_info = server_engine.EngineInfo()
+    engine.job_runner = None
+
+    info = engine.get_engine_info()
+
+    assert (info.status, info.app_names) == (MachineStatus.STOPPED, {})
 
 
 def test_set_job_participants_takes_the_clients_of_the_hello_reply():

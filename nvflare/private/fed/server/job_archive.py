@@ -49,7 +49,7 @@ def archive_meta(state: ArchiveState, detail: str = "") -> dict:
     return {JobMetaKey.ARCHIVE.value: {"state": state.value, "detail": detail}}
 
 
-def job_client_names(job_meta: Mapping) -> Set[str]:
+def _job_client_names(job_meta: Mapping) -> Set[str]:
     """The names of the clients that a job meta lists as the job's clients."""
     clients = job_meta.get(JobMetaKey.JOB_CLIENTS)
     if not isinstance(clients, list):
@@ -68,7 +68,7 @@ def _is_archive_source(path: str) -> bool:
     return os.path.isdir(path) and not os.path.islink(path)
 
 
-def archive_source_dirs(workspace: Workspace, job_id: str) -> List[str]:
+def _archive_source_dirs(workspace: Workspace, job_id: str) -> List[str]:
     """The folders of the job that are on disk now. A symbolic link is never one of them."""
     return [path for path in _job_dirs(workspace, job_id) if _is_archive_source(path)]
 
@@ -122,7 +122,7 @@ def archive_workspace(
 
 def remove_archive_sources(workspace: Workspace, job_id: str) -> None:
     """Removes the folders of a job whose workspace archive is stored. A folder that is already gone is fine."""
-    for path in archive_source_dirs(workspace, job_id):
+    for path in _archive_source_dirs(workspace, job_id):
         try:
             shutil.rmtree(path)
         except FileNotFoundError:
@@ -158,7 +158,7 @@ def _save_job_outputs(job_manager, job_id: str, ws_dirs: list, client_names: Col
             logger.debug(f"Job {job_id} cannot be read; storing its workspace whole")
         else:
             split = link_job_outputs(
-                ws_dirs, _deployed_files(job, fl_ctx), set(client_names) or job_client_names(job.meta)
+                ws_dirs, _deployed_files(job, fl_ctx), set(client_names) or _job_client_names(job.meta)
             )
             if not split:
                 logger.info(f"The outputs of job {job_id} are kept in its workspace archive")

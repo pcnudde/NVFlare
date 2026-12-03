@@ -729,7 +729,7 @@ def test_framework_termination_path_handles_job_without_slurm_system_end_sweep(t
     server.engine = MagicMock()
     order = []
 
-    def stop_all_jobs():
+    def stop_every_job(source, reason, fl_ctx):
         handle.terminate()
         order.append("terminate")
 
@@ -737,7 +737,7 @@ def test_framework_termination_path_handles_job_without_slurm_system_end_sweep(t
         order.append(event_type)
         manager.shutdown()
 
-    server.engine.stop_all_jobs.side_effect = stop_all_jobs
+    server.engine.job_runner.stop_all.side_effect = stop_every_job
     server.engine.fire_event.side_effect = fire_event
     with patch("nvflare.private.fed.server.fed_server.BaseServer.fl_shutdown"):
         server.fl_shutdown()

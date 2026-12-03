@@ -23,21 +23,21 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 from cryptography.hazmat.primitives import serialization
 
+import nvflare
 from nvflare.apis.client import Client, ClientDictKey, ClientPropKey
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_constant import (
+    AdminCommandNames,
     ConnPropKey,
     FLContextKey,
     MachineStatus,
     ReservedKey,
-    RunProcessKey,
     SecureTrainConst,
     ServerCommandKey,
     ServerCommandNames,
 )
 from nvflare.apis.fl_context import FLContext, FLContextManager
 from nvflare.apis.job_def import JobMetaKey, RunStatus
-from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.apis.shareable import Shareable
 from nvflare.apis.utils.event import fire_event_to_components
 from nvflare.app_opt.confidential_computing.cc_manager import CC_INFO, CC_NAMESPACE, CC_TOKEN, CCManager
@@ -53,16 +53,21 @@ from nvflare.lighter.utils import Identity, generate_cert, generate_keys, sign_c
 from nvflare.private.defs import (
     CellChannel,
     CellMessageHeaderKeys,
+    ClientEndReason,
     ClientRegMsgKey,
     ClientType,
     JobOutcomeMsgKey,
+    JobProcessReplyKey,
+    TrainingTopic,
     new_cell_message,
 )
 from nvflare.private.fed.authenticator import MISSING_CLIENT_FQCN
+from nvflare.private.fed.resource_stats.coordinator import RESOURCE_REPORT_NOT_PROVIDED
 from nvflare.private.fed.server import fed_server
 from nvflare.private.fed.server.auth_registry import NonRegularAuthRegistry
 from nvflare.private.fed.server.client_manager import ClientManager
 from nvflare.private.fed.server.fed_server import DEFAULT_SERVICE_SESSION_ID, BaseServer, FederatedServer
+from nvflare.private.fed.server.job_record import LifecycleConfig, StopSource
 from nvflare.private.fed.server.job_roster import JobRoster, RosterReason, SiteStatus
 from nvflare.private.fed.server.server_command_agent import ServerCommandAgent
 from nvflare.private.fed.server.server_commands import GetTaskCommand
@@ -70,11 +75,9 @@ from nvflare.private.fed.server.server_engine import ServerEngine
 from nvflare.private.fed.server.server_json_config import ServerJsonConfigurator
 from nvflare.private.fed.server.server_runner import ServerRunner
 from nvflare.private.fed.utils.end_cause import EndOutcome, EndReason
+from nvflare.private.fed.utils.fed_utils import job_process_version_error
+from tests.job_lifecycle_test_utils import RIG_WATCHDOG, RunnerRig
 from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup, join_thread, wait_for
-
-
-def assert_client_outcome_unresolved(job_runner):
-    job_runner.resolve_client_outcome.assert_not_called()
 
 
 @pytest.fixture(scope="module")
@@ -194,90 +197,239 @@ def test_registration_rejects_unexpected_cc_exceptions(stage, failure, caplog):
 def parent_command_server():
     server = FederatedServer.__new__(FederatedServer)
     server.logger = MagicMock()
-    server.lock = Lock()
     client = Client("site-1", "test-token")
     server.client_manager = SimpleNamespace(clients={client.token: client})
     server.engine = MagicMock()
-    server.engine.run_processes = {"job-a": {RunProcessKey.PARTICIPANTS: server.client_manager.clients}}
-    server.engine.exception_run_processes = {}
-    server._set_job_aborted = MagicMock()
     return server
 
 
-def _parent_command(origin, peer, command=ServerCommandNames.GET_CLIENTS, job_id="job-a", execution_error=False):
-    request = new_cell_message(
-        {
-            MessageHeaderKey.ORIGIN: origin,
-            MessageHeaderKey.TOPIC: command,
-            CellMessageHeaderKeys.JOB_ID: job_id,
-            CellMessageHeaderKeys.CLIENT_NAME: "site-1",
-            CellMessageHeaderKeys.TOKEN: "test-token",
-        },
-        {"execution_error": execution_error},
-    )
+def _parent_command(
+    origin,
+    peer,
+    command=ServerCommandNames.GET_CLIENTS,
+    job_id="job-a",
+    payload=None,
+    version=None,
+    token="test-token",
+):
+    headers = {
+        MessageHeaderKey.ORIGIN: origin,
+        MessageHeaderKey.TOPIC: command,
+        CellMessageHeaderKeys.JOB_ID: job_id,
+        CellMessageHeaderKeys.CLIENT_NAME: "site-1",
+        CellMessageHeaderKeys.TOKEN: token,
+    }
+    if version is not None:
+        headers[CellMessageHeaderKeys.NVFLARE_VERSION] = version
+    request = new_cell_message(headers, payload)
     if peer:
         request.set_prop(MessagePropKey.ENDPOINT, Endpoint(peer))
     return request
 
 
-@pytest.mark.parametrize("active", [True, False])
+def _server_job_command(job_id, command=ServerCommandNames.GET_CLIENTS, **content):
+    """A request of the server job process of the job, as the server parent receives it."""
+    origin = f"server.{job_id}"
+    return _parent_command(origin, origin, command, job_id, **content)
+
+
+def _report(outcome=EndOutcome.COMPLETED, reason=EndReason.WORKFLOWS_DONE, detail=""):
+    return {"outcome": outcome, "reason": reason, "detail": detail, "time": 1.0}
+
+
+@pytest.fixture
+def make_rig(tmp_path, monkeypatch):
+    """Makes server parents with a real job runner; their sites and server jobs are fakes."""
+    rigs = []
+
+    def make(**settings):
+        rigs.append(RunnerRig(tmp_path / f"rig-{len(rigs)}", monkeypatch, **settings))
+        return rigs[-1]
+
+    yield make
+    for rig in rigs:
+        rig.close()
+
+
+@pytest.fixture
+def rig(make_rig):
+    return make_rig()
+
+
+@RIG_WATCHDOG
+def test_server_job_hello_is_answered_with_the_registered_participants_by_token(rig):
+    job_id = rig.run_job()
+    rig.logout("site-2")
+
+    reply = rig.server._listen_command(_server_job_command(job_id, version=nvflare.__version__))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    # The server job gets the session that each participant holds now; one without a session is left out.
+    assert reply.payload == {
+        ServerCommandKey.JOB_ID: job_id,
+        ServerCommandKey.CLIENTS: {rig.token("site-1"): rig.engine.get_client_from_name("site-1")},
+    }
+
+
+@RIG_WATCHDOG
+def test_server_job_hello_of_another_version_is_rejected_and_fails_the_start(rig):
+    job_id = rig.run_job()
+
+    reply = rig.server._listen_command(_server_job_command(job_id, version="0.1.0"))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.INVALID_REQUEST
+    assert reply.get_header(MessageHeaderKey.ERROR) == job_process_version_error(nvflare.__version__, "0.1.0")
+    assert reply.payload is None
+    assert rig.view(job_id).end_cause.status == RunStatus.FAILED_TO_RUN
+
+
+@RIG_WATCHDOG
+def test_get_clients_from_cj_and_job_code_is_never_version_checked(rig):
+    job_id = rig.run_job()
+    assert rig.sj_hello(job_id).reject is None
+    rig.engine.get_client_from_name("site-1").set_fqcn("site-1")
+    client_job = f"site-1.{job_id}"
+
+    replies = [
+        rig.server._listen_command(_parent_command(client_job, client_job, job_id=job_id, token=rig.token("site-1"))),
+        # Job code that runs in the server job process asks without a version.
+        rig.server._listen_command(_server_job_command(job_id)),
+    ]
+
+    assert [reply.get_header(MessageHeaderKey.RETURN_CODE) for reply in replies] == [F3ReturnCode.OK] * 2
+    assert replies[0].payload == {ServerCommandKey.JOB_ID: job_id, ServerCommandKey.CLIENTS: {}}
+    assert set(replies[1].payload[ServerCommandKey.CLIENTS]) == {rig.token("site-1"), rig.token("site-2")}
+    assert rig.view(job_id).end_cause is None
+
+
+@RIG_WATCHDOG
 @pytest.mark.parametrize(
-    "site,origin,peer,full_clients",
+    "command", [ServerCommandNames.GET_CLIENTS, ServerCommandNames.UPDATE_RUN_STATUS, ServerCommandNames.HEARTBEAT]
+)
+def test_server_job_that_the_server_does_not_track_is_told_to_stop(rig, command):
+    writes_before = rig.timeline.kinds()
+
+    reply = rig.server._listen_command(_server_job_command("job-of-an-earlier-server", command, payload=_report()))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    assert reply.payload[JobProcessReplyKey.STOP] == EndReason.NOT_TRACKED
+    assert reply.payload[JobProcessReplyKey.DETAIL]
+    if command == ServerCommandNames.GET_CLIENTS:
+        assert reply.payload[ServerCommandKey.CLIENTS] is None
+    # Nothing is stored for the job and nothing is sent to its process.
+    assert rig.timeline.kinds() == writes_before
+    assert rig.registry.views() == []
+
+
+@RIG_WATCHDOG
+def test_server_job_report_is_acknowledged_once_its_end_cause_is_stored(rig):
+    job_id = rig.run_job()
+    request = _server_job_command(
+        job_id, ServerCommandNames.UPDATE_RUN_STATUS, payload=_report(EndOutcome.EXECUTION_EXCEPTION, "runner_failed")
+    )
+
+    reply = rig.server._listen_command(request)
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    assert reply.payload == {}
+    stored = rig.meta(job_id)[JobMetaKey.END_CAUSE.value]
+    assert (stored["status"], stored["reason"]) == (RunStatus.FINISHED_EXECUTION_EXCEPTION.value, "runner_failed")
+    assert rig.status(job_id) == RunStatus.RUNNING
+
+
+@RIG_WATCHDOG
+@pytest.mark.parametrize("payload", [None, "completed", {"outcome": "finished"}])
+def test_server_job_report_that_makes_no_sense_ends_the_job_as_failed(rig, payload):
+    job_id = rig.run_job()
+
+    reply = rig.server._listen_command(
+        _server_job_command(job_id, ServerCommandNames.UPDATE_RUN_STATUS, payload=payload)
+    )
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    assert rig.view(job_id).end_cause.status == RunStatus.FINISHED_EXECUTION_EXCEPTION
+
+
+def test_server_job_report_is_answered_with_the_return_code_of_the_job_runner(parent_command_server):
+    server = parent_command_server
+    server.engine.job_runner.on_sj_report.return_value = (F3ReturnCode.SERVICE_UNAVAILABLE, {})
+    request = _server_job_command("job-a", ServerCommandNames.UPDATE_RUN_STATUS, payload=_report(detail="done"))
+
+    reply = server._listen_command(request)
+
+    # The server job repeats a report that is not acknowledged.
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.SERVICE_UNAVAILABLE
+    server.engine.job_runner.on_sj_report.assert_called_once_with(
+        "job-a", EndOutcome.COMPLETED, EndReason.WORKFLOWS_DONE, "done"
+    )
+
+
+@RIG_WATCHDOG
+def test_server_job_probe_is_answered_with_the_stop_of_its_job(rig):
+    job_id = rig.run_job()
+    probe = _server_job_command(job_id, ServerCommandNames.HEARTBEAT)
+
+    running = rig.server._listen_command(probe)
+    rig.stop(job_id, reason="aborted by admin")
+    stopped = rig.server._listen_command(probe)
+
+    assert [reply.get_header(MessageHeaderKey.RETURN_CODE) for reply in (running, stopped)] == [F3ReturnCode.OK] * 2
+    assert running.payload == {}
+    assert stopped.payload == {
+        JobProcessReplyKey.STOP: EndReason.STOP_REQUESTED,
+        JobProcessReplyKey.DETAIL: "aborted by admin",
+    }
+
+
+@pytest.mark.parametrize(
+    "command", [ServerCommandNames.GET_CLIENTS, ServerCommandNames.UPDATE_RUN_STATUS, ServerCommandNames.HEARTBEAT]
+)
+def test_server_job_is_not_served_by_a_server_without_job_runner(parent_command_server, command):
+    parent_command_server.engine.job_runner = None
+
+    reply = parent_command_server._listen_command(_server_job_command("job-a", command, payload=_report()))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.SERVICE_UNAVAILABLE
+
+
+@pytest.mark.parametrize("server_runs_job", [True, False])
+@pytest.mark.parametrize(
+    "site,origin,peer",
     [
-        ("site-1", "server.job-a", "server.job-a", True),
-        ("site-1", "site-1.job-a", "site-1.job-a", False),
-        ("site-1", "site-1.job-a", "site-1", False),
-        ("relay.site-1", "relay.site-1.job-a", "relay.site-1", False),
-        ("relay.site-1", "relay.site-1.job-a", "relay", False),
+        ("site-1", "site-1.job-a", "site-1.job-a"),
+        ("site-1", "site-1.job-a", "site-1"),
+        ("relay.site-1", "relay.site-1.job-a", "relay.site-1"),
+        ("relay.site-1", "relay.site-1.job-a", "relay"),
     ],
 )
-def test_parent_get_clients_preserves_role_and_job_presence(
-    parent_command_server, site, origin, peer, full_clients, active
+def test_client_job_get_clients_is_answered_by_the_job_lookup_a_server_can_replace(
+    parent_command_server, site, origin, peer, server_runs_job
 ):
     server = parent_command_server
     server.client_manager.clients["test-token"].set_fqcn(site)
-    if not active:
-        server.engine.run_processes.clear()
+    server._cj_job_exists = MagicMock(return_value=server_runs_job)
 
     reply = server._listen_command(_parent_command(origin, peer))
 
     assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
-    assert reply.payload[ServerCommandKey.JOB_ID] == "job-a"
-    clients = reply.payload[ServerCommandKey.CLIENTS]
-    if not active:
-        assert clients is None
-    elif full_clients:
-        assert clients is server.client_manager.clients
-    else:
-        assert clients == {}
-
-
-@pytest.mark.parametrize("server_runs_job", [True, False])
-def test_client_job_get_clients_is_answered_by_the_job_lookup_a_server_can_replace(
-    parent_command_server, server_runs_job
-):
-    server = parent_command_server
-    server.client_manager.clients["test-token"].set_fqcn("site-1")
-    # The server job table says the opposite of the lookup: the two origins must not share an answer.
-    if server_runs_job:
-        server.engine.run_processes.clear()
-    server._cj_job_exists = MagicMock(return_value=server_runs_job)
-
-    client_job_reply = server._listen_command(_parent_command("site-1.job-a", "site-1.job-a"))
-
-    assert client_job_reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
-    assert client_job_reply.payload == {
+    assert reply.payload == {
         ServerCommandKey.JOB_ID: "job-a",
         ServerCommandKey.CLIENTS: {} if server_runs_job else None,
     }
     server._cj_job_exists.assert_called_once_with("job-a")
+    # A client job is not a server job: its request does not reach the record of the job.
+    assert server.engine.job_runner.mock_calls == []
 
-    server_job_reply = server._listen_command(_parent_command("server.job-a", "server.job-a"))
 
-    assert server_job_reply.payload[ServerCommandKey.CLIENTS] is (
-        None if server_runs_job else server.client_manager.clients
-    )
-    server._cj_job_exists.assert_called_once()
+@pytest.mark.parametrize("job_runner_answer", [True, False, None])
+def test_client_job_has_a_server_job_as_long_as_the_job_runner_says_so(parent_command_server, job_runner_answer):
+    server = parent_command_server
+    if job_runner_answer is None:
+        server.engine.job_runner = None
+    else:
+        server.engine.job_runner.cj_may_run.return_value = job_runner_answer
+
+    assert server._cj_job_exists("job-a") is bool(job_runner_answer)
 
 
 @pytest.mark.parametrize(
@@ -289,6 +441,7 @@ def test_client_job_get_clients_is_answered_by_the_job_lookup_a_server_can_repla
         ("server.job-a", "site-1.job-a", "job-a"),
         ("server.job-a", "server.job-b", "job-a"),
         ("server", "site-1", "job-a"),
+        ("server", "server", "job-a"),
         ("site-1.job-b.job-a", "site-1.job-b", "job-a"),
         ("server.job-a", None, "job-a"),  # e.g. a bulk item without transport metadata
         (None, "server.job-a", "job-a"),
@@ -306,23 +459,21 @@ def test_parent_commands_reject_wrong_job_or_peer_without_side_effects(
 ):
     server = parent_command_server
 
-    reply = server._listen_command(_parent_command(origin, peer, command, job_id, execution_error=True))
+    reply = server._listen_command(_parent_command(origin, peer, command, job_id, payload=_report()))
 
     assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.UNAUTHENTICATED
     assert reply.payload is None
-    assert set(server.engine.run_processes["job-a"]) == {RunProcessKey.PARTICIPANTS}
-    assert server.engine.exception_run_processes == {}
-    server.engine.abort_app_on_server.assert_not_called()
-    server._set_job_aborted.assert_not_called()
+    assert server.engine.job_runner.mock_calls == []
 
 
 @pytest.mark.parametrize("command", [ServerCommandNames.UPDATE_RUN_STATUS, ServerCommandNames.HEARTBEAT])
 def test_client_job_cannot_report_server_job_lifecycle(parent_command_server, command):
-    reply = parent_command_server._listen_command(_parent_command("site-1.job-a", "site-1.job-a", command))
+    reply = parent_command_server._listen_command(
+        _parent_command("site-1.job-a", "site-1.job-a", command, payload=_report())
+    )
 
     assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.UNAUTHENTICATED
-    assert set(parent_command_server.engine.run_processes["job-a"]) == {RunProcessKey.PARTICIPANTS}
-    parent_command_server.engine.abort_app_on_server.assert_not_called()
+    assert parent_command_server.engine.job_runner.mock_calls == []
 
 
 @pytest.mark.parametrize("header", [CellMessageHeaderKeys.CLIENT_NAME, CellMessageHeaderKeys.TOKEN])
@@ -342,41 +493,7 @@ def test_parent_rejects_unknown_command(parent_command_server):
     reply = parent_command_server._listen_command(request)
 
     assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.INVALID_REQUEST
-    parent_command_server.engine.abort_app_on_server.assert_not_called()
-
-
-@pytest.mark.parametrize("execution_error", [False, True])
-def test_server_job_can_update_its_own_status(parent_command_server, execution_error):
-    server = parent_command_server
-    request = _parent_command(
-        "server.job-a", "server.job-a", ServerCommandNames.UPDATE_RUN_STATUS, execution_error=execution_error
-    )
-
-    reply = server._listen_command(request)
-
-    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
-    info = server.engine.run_processes["job-a"]
-    assert info[RunProcessKey.PROCESS_FINISHED] is True
-    assert info.get(RunProcessKey.PROCESS_EXE_ERROR, False) is execution_error
-    assert ("job-a" in server.engine.exception_run_processes) is execution_error
-
-
-@pytest.mark.parametrize("origin", ["server.job-a", "server"])
-@pytest.mark.parametrize("active", [True, False])
-def test_parent_accepts_server_job_and_simulator_self_heartbeat(parent_command_server, origin, active):
-    server = parent_command_server
-    if not active:
-        server.engine.run_processes.clear()
-
-    reply = server._listen_command(_parent_command(origin, origin, ServerCommandNames.HEARTBEAT))
-
-    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
-    if active:
-        server.engine.abort_app_on_server.assert_not_called()
-        server._set_job_aborted.assert_not_called()
-    else:
-        server.engine.abort_app_on_server.assert_called_once_with("job-a")
-        server._set_job_aborted.assert_called_once_with("job-a")
+    assert parent_command_server.engine.job_runner.mock_calls == []
 
 
 @pytest.mark.parametrize("held_by_another_thread", [False, True])
@@ -1312,261 +1429,6 @@ class TestFederatedServer:
         assert server.ssid == DEFAULT_SERVICE_SESSION_ID
         assert isinstance(server.ssid, str) and server.ssid
 
-    def test_heart_beat_abort_jobs(self):
-        with patch("nvflare.private.fed.server.fed_server.ServerEngine"):
-            server = FederatedServer(
-                project_name="project_name",
-                min_num_clients=1,
-                max_num_clients=100,
-                cmd_modules=None,
-                heart_beat_timeout=600,
-                args=MagicMock(),
-                secure_train=False,
-            )
-
-            request = new_cell_message(
-                {
-                    CellMessageHeaderKeys.TOKEN: "token",
-                    CellMessageHeaderKeys.SSID: "ssid",
-                    CellMessageHeaderKeys.CLIENT_NAME: "client_name",
-                    CellMessageHeaderKeys.PROJECT_NAME: "task_name",
-                    CellMessageHeaderKeys.JOB_IDS: ["extra_job"],
-                },
-                Shareable(),
-            )
-
-            result = server.client_heartbeat(request)
-            assert result.get_header(CellMessageHeaderKeys.ABORT_JOBS, []) == ["extra_job"]
-
-    @pytest.mark.parametrize(
-        "run_processes, exception_run_processes, expected",
-        [
-            ({"job1": {}}, {}, []),
-            ({}, {}, []),
-            ({}, {"job1": {}}, ["job1"]),
-        ],
-        ids=["server-running", "awaiting-client-outcome", "server-failed"],
-    )
-    def test_sync_client_jobs_keeps_outcome_barrier_only_without_terminal_server_failure(
-        self, run_processes, exception_run_processes, expected
-    ):
-        with (
-            patch("nvflare.private.fed.server.fed_server.ServerEngine"),
-            patch("nvflare.private.fed.server.fed_server.ConfigService.get_bool_var", return_value=True),
-        ):
-            server = FederatedServer(
-                project_name="project_name",
-                min_num_clients=1,
-                max_num_clients=10,
-                cmd_modules=None,
-                heart_beat_timeout=600,
-                args=MagicMock(),
-                secure_train=False,
-            )
-            server.engine.run_processes = run_processes
-            server.engine.exception_run_processes = exception_run_processes
-            server.engine.job_runner.get_client_outcome_jobs.return_value = {"job1"}
-            request = new_cell_message({CellMessageHeaderKeys.JOB_IDS: ["job1"]}, Shareable())
-
-            assert server._sync_client_jobs(request, "token-1") == expected
-            if exception_run_processes:
-                client = MagicMock()
-                client.name = "C1"
-                server.client_manager.clients = {"token-1": client}
-                server.engine.job_runner.is_client_outcome_pending.return_value = True
-                request = new_cell_message({CellMessageHeaderKeys.JOB_IDS: []}, Shareable())
-
-                assert server._sync_client_jobs(request, "token-1") == []
-                server.engine.job_runner.fail_run.assert_not_called()
-                server.engine.job_runner.resolve_client_outcome.assert_called_once_with("job1", "C1")
-
-    def test_set_job_aborted_marks_runner_without_publishing_status(self):
-        server = object.__new__(FederatedServer)
-        server.logger = MagicMock()
-        server.engine = MagicMock()
-
-        job_manager = MagicMock()
-        server.engine.get_component.return_value = job_manager
-        job_manager.get_job.return_value = MagicMock(meta={JobMetaKey.STATUS: RunStatus.RUNNING})
-
-        fl_ctx = MagicMock()
-        server.engine.new_context.return_value = nullcontext(fl_ctx)
-        server.engine.job_runner.mark_run_aborted.return_value = ""
-
-        server._set_job_aborted("job-1")
-
-        server.engine.job_runner.mark_run_aborted.assert_called_once_with("job-1", fl_ctx)
-        job_manager.set_status.assert_not_called()
-
-    def test_sync_client_jobs_legacy_reports_missing_immediately(self):
-        with (
-            patch("nvflare.private.fed.server.fed_server.ServerEngine"),
-            patch("nvflare.private.fed.server.fed_server.ConfigService.get_bool_var", return_value=False),
-        ):
-            server = FederatedServer(
-                project_name="project_name",
-                min_num_clients=1,
-                max_num_clients=10,
-                cmd_modules=None,
-                heart_beat_timeout=600,
-                args=MagicMock(),
-                secure_train=False,
-            )
-
-            token = "token-1"
-            client = MagicMock()
-            client.name = "C1"
-            server.engine.run_processes = {"job1": {RunProcessKey.PARTICIPANTS: {token: client}}}
-            server.engine.notify_dead_job = MagicMock()
-
-            no_job_request = new_cell_message({CellMessageHeaderKeys.JOB_IDS: []}, Shareable())
-            server._sync_client_jobs(no_job_request, token)
-
-            server.engine.notify_dead_job.assert_called_once_with("job1", "C1", "missing job on client")
-
-    def test_sync_client_jobs_reports_missing_only_after_prior_seen_when_enabled(self):
-        with (
-            patch("nvflare.private.fed.server.fed_server.ServerEngine"),
-            patch("nvflare.private.fed.server.fed_server.ConfigService.get_bool_var", return_value=True),
-        ):
-            server = FederatedServer(
-                project_name="project_name",
-                min_num_clients=1,
-                max_num_clients=10,
-                cmd_modules=None,
-                heart_beat_timeout=600,
-                args=MagicMock(),
-                secure_train=False,
-            )
-
-            token = "token-1"
-            client = MagicMock()
-            client.name = "C1"
-            server.engine.run_processes = {"job1": {RunProcessKey.PARTICIPANTS: {token: client}}}
-            server.engine.notify_dead_job = MagicMock()
-
-            no_job_request = new_cell_message({CellMessageHeaderKeys.JOB_IDS: []}, Shareable())
-            server._sync_client_jobs(no_job_request, token)
-            server.engine.notify_dead_job.assert_not_called()
-
-            job_present_request = new_cell_message({CellMessageHeaderKeys.JOB_IDS: ["job1"]}, Shareable())
-            server._sync_client_jobs(job_present_request, token)
-            server.engine.notify_dead_job.assert_not_called()
-
-            server._sync_client_jobs(no_job_request, token)
-            server.engine.notify_dead_job.assert_called_once_with("job1", "C1", "missing job on client")
-
-    def test_sync_client_jobs_default_requires_prior_report(self):
-        """Default behaviour (require_previous_report=True) must not fire on the
-        first missing-job heartbeat — no config override needed."""
-        with (
-            patch("nvflare.private.fed.server.fed_server.ServerEngine"),
-            patch("nvflare.private.fed.server.fed_server.ConfigService.get_bool_var", return_value=True),
-        ):
-            server = FederatedServer(
-                project_name="project_name",
-                min_num_clients=1,
-                max_num_clients=10,
-                cmd_modules=None,
-                heart_beat_timeout=600,
-                args=MagicMock(),
-                secure_train=False,
-            )
-
-            token = "token-1"
-            client = MagicMock()
-            client.name = "C1"
-            server.engine.run_processes = {"job1": {RunProcessKey.PARTICIPANTS: {token: client}}}
-            server.engine.notify_dead_job = MagicMock()
-
-            # First heartbeat: client says it has no job1 — should NOT fire yet
-            no_job_request = new_cell_message({CellMessageHeaderKeys.JOB_IDS: []}, Shareable())
-            server._sync_client_jobs(no_job_request, token)
-            server.engine.notify_dead_job.assert_not_called()
-
-    def test_sync_client_jobs_tracking_in_server_attr_not_job_info(self):
-        """Positive observations must be recorded in server._job_reported_clients,
-        NOT injected into the job_info dict."""
-        with (
-            patch("nvflare.private.fed.server.fed_server.ServerEngine"),
-            patch("nvflare.private.fed.server.fed_server.ConfigService.get_bool_var", return_value=True),
-        ):
-            server = FederatedServer(
-                project_name="project_name",
-                min_num_clients=1,
-                max_num_clients=10,
-                cmd_modules=None,
-                heart_beat_timeout=600,
-                args=MagicMock(),
-                secure_train=False,
-            )
-
-            token = "token-1"
-            client = MagicMock()
-            client.name = "C1"
-            job_info = {RunProcessKey.PARTICIPANTS: {token: client}}
-            server.engine.run_processes = {"job1": job_info}
-            server.engine.notify_dead_job = MagicMock()
-
-            # Positive observation heartbeat
-            job_present_request = new_cell_message({CellMessageHeaderKeys.JOB_IDS: ["job1"]}, Shareable())
-            server._sync_client_jobs(job_present_request, token)
-
-            # Token recorded in server attribute
-            assert "job1" in server._job_reported_clients
-            assert token in server._job_reported_clients["job1"]
-
-            # NOT injected into job_info dict
-            assert "_reported_clients" not in job_info
-
-    def test_sync_client_jobs_cleans_up_stale_job_tracking(self):
-        """When a job is removed from run_processes the corresponding tracking
-        entry in _job_reported_clients must be purged on the next sync call."""
-        with (
-            patch("nvflare.private.fed.server.fed_server.ServerEngine"),
-            patch("nvflare.private.fed.server.fed_server.ConfigService.get_bool_var", return_value=True),
-        ):
-            server = FederatedServer(
-                project_name="project_name",
-                min_num_clients=1,
-                max_num_clients=10,
-                cmd_modules=None,
-                heart_beat_timeout=600,
-                args=MagicMock(),
-                secure_train=False,
-            )
-
-            token = "token-1"
-            client = MagicMock()
-            client.name = "C1"
-            server.engine.run_processes = {"job1": {RunProcessKey.PARTICIPANTS: {token: client}}}
-            server.engine.notify_dead_job = MagicMock()
-
-            # Positive observation — entry created in _job_reported_clients
-            job_present = new_cell_message({CellMessageHeaderKeys.JOB_IDS: ["job1"]}, Shareable())
-            server._sync_client_jobs(job_present, token)
-            assert "job1" in server._job_reported_clients
-
-            # Job finishes — removed from run_processes
-            server.engine.run_processes = {}
-
-            # Next sync call for any client should purge the stale entry
-            other_request = new_cell_message({CellMessageHeaderKeys.JOB_IDS: []}, Shareable())
-            server._sync_client_jobs(other_request, token)
-            assert "job1" not in server._job_reported_clients
-
-            # A client that no longer has a barrier-only job cannot report again.
-            server.client_manager.clients = {token: client}
-            server.engine.job_runner.get_client_outcome_jobs.return_value = {"job1"}
-            server.engine.job_runner.is_client_outcome_pending.return_value = True
-            fl_ctx = MagicMock()
-            server.engine.new_context.return_value = nullcontext(fl_ctx)
-            server._sync_client_jobs(other_request, token)
-            server.engine.job_runner.fail_run.assert_called_once_with(
-                "job1", ProcessExitCode.INFRASTRUCTURE_ERROR, fl_ctx
-            )
-            server.engine.job_runner.resolve_client_outcome.assert_called_once_with("job1", "C1")
-
     def test_disabled_client_heartbeat_is_rejected(self, tmp_path):
         with patch("nvflare.private.fed.server.fed_server.ServerEngine"):
             args = MagicMock()
@@ -1580,6 +1442,7 @@ class TestFederatedServer:
                 args=args,
                 secure_train=False,
             )
+            server.engine.new_context.side_effect = FLContext
             server.client_manager.disable_client("client_name")
 
             request = new_cell_message(
@@ -1598,6 +1461,7 @@ class TestFederatedServer:
             assert result.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.UNAUTHENTICATED
             assert "disabled" in result.get_header(MessageHeaderKey.ERROR)
             assert "token" not in server.client_manager.clients
+            assert server.engine.job_runner.mock_calls == []
 
     def test_heartbeat_after_restart_restores_org_from_direct_mtls_peer(self):
         with patch("nvflare.private.fed.server.fed_server.ServerEngine"):
@@ -1610,6 +1474,8 @@ class TestFederatedServer:
                 args=MagicMock(),
                 secure_train=False,
             )
+            server.engine.new_context.side_effect = FLContext
+            server.engine.job_runner.get_abort_jobs.return_value = []
             private_key, public_key = generate_keys()
             cert = generate_cert(Identity("site-a", org="org_a"), Identity("root"), private_key, public_key)
             connection = MagicMock()
@@ -1631,10 +1497,12 @@ class TestFederatedServer:
             request.set_prop(MessagePropKey.ENDPOINT, Endpoint("site-a"))
             request.set_prop(MessagePropKey.CONNECTION, connection)
 
-            server.client_heartbeat(request)
+            reply = server.client_heartbeat(request)
 
+            assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
             client = server.client_manager.clients["token-from-before-restart"]
             assert client.get_prop(ClientPropKey.ORG) == "org_a"
+            server.engine.job_runner.observe_site_heartbeat.assert_called_once_with("site-a", set())
 
     def test_registered_job_outcome_callback_preserves_handler_override(self):
         calls = []
@@ -1685,216 +1553,21 @@ class TestFederatedServer:
 
         assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.UNAUTHENTICATED
         server.client_manager.is_from_authorized_client.assert_called_once_with("unauthorized-token")
-        server.engine.job_runner.resolve_client_outcome.assert_not_called()
-        server.engine.job_runner.fail_run.assert_not_called()
-        server.engine.job_runner.stop_run.assert_not_called()
+        server.engine.job_runner.on_client_report.assert_not_called()
 
-    def test_process_job_outcome_stops_run_for_reported_unsafe_client_failure(self):
-        with patch("nvflare.private.fed.server.fed_server.ServerEngine"):
-            server = FederatedServer(
-                project_name="project_name",
-                min_num_clients=1,
-                max_num_clients=10,
-                cmd_modules=None,
-                heart_beat_timeout=600,
-                args=MagicMock(),
-                secure_train=False,
-            )
-
-            server.client_manager.is_from_authorized_client = MagicMock(return_value=True)
-            server.client_manager.clients = {"token-1": MagicMock(name="site-1")}
-            server.client_manager.clients["token-1"].name = "site-1"
-            server.engine.job_runner.is_client_outcome_pending.return_value = True
-            fl_ctx = MagicMock()
-            server.engine.new_context.return_value = nullcontext(fl_ctx)
-            server.engine.job_runner.stop_run = MagicMock()
-            server.engine.job_runner.fail_run = MagicMock()
-
-            request = new_cell_message(
-                {
-                    CellMessageHeaderKeys.TOKEN: "token-1",
-                    MessageHeaderKey.ORIGIN: "site-1",
-                },
-                {
-                    JobOutcomeMsgKey.JOB_ID: "job-1",
-                    JobOutcomeMsgKey.CODE: ProcessExitCode.UNSAFE_COMPONENT,
-                    JobOutcomeMsgKey.REASON: "fatal client failure",
-                },
-            )
-
-            server.process_job_outcome(request)
-
-            server.engine.job_runner.stop_run.assert_called_once_with("job-1", fl_ctx)
-            server.engine.job_runner.fail_run.assert_not_called()
-            server.engine.job_runner.resolve_client_outcome.assert_called_once_with("job-1", "site-1")
-
-    @pytest.mark.parametrize(
-        "failure_code, expected_code",
-        [
-            (ProcessExitCode.CONFIG_ERROR, ProcessExitCode.EXCEPTION),
-            (ProcessExitCode.EXCEPTION, ProcessExitCode.EXCEPTION),
-            (ProcessExitCode.INFRASTRUCTURE_ERROR, ProcessExitCode.INFRASTRUCTURE_ERROR),
-            (JobReturnCode.ABORTED, JobReturnCode.ABORTED),
-        ],
-    )
-    def test_process_job_outcome_fails_run_for_reported_client_failures(self, failure_code, expected_code):
-        with patch("nvflare.private.fed.server.fed_server.ServerEngine"):
-            server = FederatedServer(
-                project_name="project_name",
-                min_num_clients=1,
-                max_num_clients=10,
-                cmd_modules=None,
-                heart_beat_timeout=600,
-                args=MagicMock(),
-                secure_train=False,
-            )
-
-            server.client_manager.is_from_authorized_client = MagicMock(return_value=True)
-            server.client_manager.clients = {"token-1": MagicMock(name="site-1")}
-            server.client_manager.clients["token-1"].name = "site-1"
-            server.engine.job_runner.is_client_outcome_pending.return_value = True
-            fl_ctx = MagicMock()
-            server.engine.new_context.return_value = nullcontext(fl_ctx)
-            server.engine.job_runner.stop_run = MagicMock()
-            server.engine.job_runner.fail_run = MagicMock()
-            server.engine.job_runner.fail_run.side_effect = lambda *_: assert_client_outcome_unresolved(
-                server.engine.job_runner
-            )
-
-            request = new_cell_message(
-                {
-                    CellMessageHeaderKeys.TOKEN: "token-1",
-                    MessageHeaderKey.ORIGIN: "site-1",
-                },
-                {
-                    JobOutcomeMsgKey.JOB_ID: "job-1",
-                    JobOutcomeMsgKey.CODE: failure_code,
-                    JobOutcomeMsgKey.REASON: "fatal client failure",
-                },
-            )
-
-            server.process_job_outcome(request)
-
-            server.engine.job_runner.fail_run.assert_called_once_with("job-1", expected_code, fl_ctx)
-            server.engine.job_runner.stop_run.assert_not_called()
-            server.engine.job_runner.resolve_client_outcome.assert_called_once_with("job-1", "site-1")
-
-    @pytest.mark.parametrize(
-        "return_code", [JobReturnCode.SUCCESS, JobReturnCode.EXECUTION_ERROR, JobReturnCode.UNKNOWN]
-    )
-    def test_process_job_outcome_resolves_non_failure_result_without_failing_run(self, return_code):
-        with patch("nvflare.private.fed.server.fed_server.ServerEngine"):
-            server = FederatedServer(
-                project_name="project_name",
-                min_num_clients=1,
-                max_num_clients=10,
-                cmd_modules=None,
-                heart_beat_timeout=600,
-                args=MagicMock(),
-                secure_train=False,
-            )
-
-            server.client_manager.is_from_authorized_client = MagicMock(return_value=True)
-            server.client_manager.clients = {"token-1": MagicMock(name="site-1")}
-            server.client_manager.clients["token-1"].name = "site-1"
-            server.engine.job_runner.is_client_outcome_pending.return_value = True
-            server.engine.job_runner.stop_run = MagicMock()
-            server.engine.job_runner.fail_run = MagicMock()
-
-            request = new_cell_message(
-                {
-                    CellMessageHeaderKeys.TOKEN: "token-1",
-                    MessageHeaderKey.ORIGIN: "site-1",
-                },
-                {
-                    JobOutcomeMsgKey.JOB_ID: "job-1",
-                    JobOutcomeMsgKey.CODE: return_code,
-                    JobOutcomeMsgKey.REASON: None,
-                },
-            )
-
-            # Clients send the report on the wire topic "report_job_failure". Exercise dispatch
-            # through the registered callback so the wire contract is covered.
-            server.cell = MagicMock()
-            with patch("nvflare.private.fed.server.fed_server.threading.Thread"):
-                server._register_cellnet_cbs()
-            server.cell.register_request_cb.assert_any_call(
-                channel=CellChannel.SERVER_MAIN,
-                topic=CellChannelTopic.REPORT_JOB_OUTCOME,
-                cb=server.process_job_outcome,
-            )
-            outcome_cb = next(
-                call.kwargs["cb"]
-                for call in server.cell.register_request_cb.call_args_list
-                if call.kwargs["topic"] == "report_job_failure"
-            )
-            result = outcome_cb(request)
-
-            assert result.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
-            server.engine.job_runner.fail_run.assert_not_called()
-            server.engine.job_runner.stop_run.assert_not_called()
-            server.engine.job_runner.is_client_outcome_pending.return_value = False
-            result = server.process_job_outcome(request)
-            assert result.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
-            server.engine.job_runner.resolve_client_outcome.assert_called_once_with("job-1", "site-1")
-
-    def test_process_job_outcome_binds_resource_report_to_authenticated_client(self):
-        with patch("nvflare.private.fed.server.fed_server.ServerEngine"):
-            server = FederatedServer(
-                project_name="project_name",
-                min_num_clients=1,
-                max_num_clients=10,
-                cmd_modules=None,
-                heart_beat_timeout=600,
-                args=MagicMock(),
-                secure_train=False,
-            )
-            server.client_manager.is_from_authorized_client = MagicMock(return_value=True)
-            client = MagicMock()
-            client.name = "site-1"
-            server.client_manager.clients = {"token-1": client}
-            server.engine.job_runner.is_client_outcome_pending.return_value = True
-            server.engine.job_runner.accept_client_resource_report.return_value = "accepted"
-            report = {JobOutcomeMsgKey.PARTICIPANT_SUMMARY: b"{}"}
-            request = new_cell_message(
-                {CellMessageHeaderKeys.TOKEN: "token-1", MessageHeaderKey.ORIGIN: "spoofed-name"},
-                {
-                    JobOutcomeMsgKey.JOB_ID: "job-1",
-                    JobOutcomeMsgKey.CODE: 0,
-                    JobOutcomeMsgKey.REASON: "",
-                    JobOutcomeMsgKey.RESOURCE_REPORT: report,
-                },
-            )
-
-            reply = server.process_job_outcome(request)
-
-            server.engine.job_runner.accept_client_resource_report.assert_called_once_with("job-1", "site-1", report)
-            assert reply.payload == {JobOutcomeMsgKey.RESOURCE_REPORT_STATUS: "accepted"}
-
-            server.engine.job_runner.resolve_client_outcome.reset_mock()
-            server.engine.job_runner.accept_client_resource_report.side_effect = RuntimeError("write failed")
-            reply = server.process_job_outcome(request)
-
-            assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
-            assert reply.payload == {JobOutcomeMsgKey.RESOURCE_REPORT_STATUS: "server_error"}
-            server.engine.job_runner.resolve_client_outcome.assert_called_once_with("job-1", "site-1")
-
-    def test_notify_dead_client_fails_barrier_only_job(self):
+    def test_job_outcome_is_served_on_the_wire_topic_that_client_sites_send_it_on(self):
         server = object.__new__(FederatedServer)
+        server.cell = MagicMock()
         server.logger = MagicMock()
-        server.engine = MagicMock()
-        server.engine.run_processes = {}
-        server.engine.job_runner.get_client_outcome_jobs.return_value = {"job-1"}
-        server.engine.job_runner.is_client_outcome_pending.return_value = True
-        fl_ctx = MagicMock()
-        server.engine.new_context.return_value = nullcontext(fl_ctx)
-        client = MagicMock()
-        client.name = "site-1"
+        with patch("nvflare.private.fed.server.fed_server.threading.Thread"):
+            server._register_cellnet_cbs()
 
-        server.notify_dead_client(client)
-
-        server.engine.job_runner.fail_run.assert_called_once_with("job-1", ProcessExitCode.INFRASTRUCTURE_ERROR, fl_ctx)
-        server.engine.job_runner.resolve_client_outcome.assert_called_once_with("job-1", "site-1")
+        server.cell.register_request_cb.assert_any_call(
+            channel=CellChannel.SERVER_MAIN,
+            topic=CellChannelTopic.REPORT_JOB_OUTCOME,
+            cb=server.process_job_outcome,
+        )
+        assert CellChannelTopic.REPORT_JOB_OUTCOME == "report_job_failure"
 
 
 class TestGetValidatedSiteConfig:
@@ -1938,6 +1611,8 @@ SITE_CONFIG = {"allow_log_streaming": False, "labels": {"region": "us-east"}}
 def _server_with_request_contexts():
     server = _server_with_fake_engine()
     server.engine.new_context.side_effect = FLContext
+    # The job runner of a server that works on no job tells a site to stop every job that it lists.
+    server.engine.job_runner.get_abort_jobs.side_effect = lambda site, job_ids: sorted(job_ids)
     return server
 
 
@@ -1980,6 +1655,244 @@ def _register_request(site):
 def _register(server, site):
     """The site registers with the client manager; a session it held before is superseded."""
     return server.client_manager.authenticate(_register_request(site), FLContext())
+
+
+def _heartbeat(rig, site, job_ids):
+    """The heartbeat of the site's current session; returns the server's reply."""
+    return rig.server.client_heartbeat(_heartbeat_request(site, rig.token(site), job_ids=job_ids))
+
+
+def _abort_jobs(reply):
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    return reply.get_header(CellMessageHeaderKeys.ABORT_JOBS)
+
+
+def _told_to_server_job(rig, job_id):
+    """What the server job of the job was told about its sites: (site, reason) in order."""
+    return [
+        (told["site"], told["reason"]) for told in rig.sent(f"sj:{ServerCommandNames.HANDLE_DEAD_JOB}", job_id=job_id)
+    ]
+
+
+@RIG_WATCHDOG
+def test_heart_beat_abort_jobs(rig):
+    job_id = rig.run_job()
+
+    abort_jobs = _abort_jobs(_heartbeat(rig, "site-1", [job_id, "job-b", "job-a"]))
+
+    # The client takes the header only as a list.
+    assert abort_jobs == ["job-a", "job-b"] and type(abort_jobs) is list
+    assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) is None
+
+
+@RIG_WATCHDOG
+@pytest.mark.parametrize("job_ids", [None, "job-1", 7, {"job-1": True}])
+def test_heartbeat_without_a_list_of_jobs_lists_none(rig, job_ids):
+    job_id = rig.run_job()
+    _heartbeat(rig, "site-1", [job_id])
+    request = _heartbeat_request("site-1", rig.token("site-1"))
+    request.set_header(CellMessageHeaderKeys.JOB_IDS, job_ids)
+
+    reply = rig.server.client_heartbeat(request)
+
+    assert _abort_jobs(reply) is None
+    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.JOB_NOT_LISTED}
+
+
+@RIG_WATCHDOG
+def test_heartbeat_that_does_not_list_a_job_suspects_the_site_until_it_lists_the_job_again(rig):
+    job_id = rig.run_job()
+
+    # The site answered the start request: its client parent knows the job from then on.
+    assert _abort_jobs(_heartbeat(rig, "site-1", [])) is None
+    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.JOB_NOT_LISTED}
+    assert _told_to_server_job(rig, job_id) == [("site-1", RosterReason.JOB_NOT_LISTED)]
+
+    # The server job is told again with every heartbeat, for as long as the suspicion stands.
+    _heartbeat(rig, "site-1", [])
+    assert _told_to_server_job(rig, job_id) == [("site-1", RosterReason.JOB_NOT_LISTED)] * 2
+    _heartbeat(rig, "site-1", [job_id])
+    assert rig.view(job_id).unhealthy == {}
+    assert len(_told_to_server_job(rig, job_id)) == 2
+
+
+@RIG_WATCHDOG
+def test_heartbeat_of_a_site_that_did_not_answer_the_start_request_makes_it_a_participant_that_runs_the_job(rig):
+    rig.transport.silence(f"cp:{TrainingTopic.START_JOB}", "site-1")
+    job_id = rig.run_job()
+    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.START_NO_REPLY}
+
+    # Not listing the job is no news about a site that never said it has the job.
+    assert _abort_jobs(_heartbeat(rig, "site-1", [])) is None
+    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.START_NO_REPLY}
+
+    assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) is None
+    assert rig.view(job_id).unhealthy == {}
+
+
+@RIG_WATCHDOG
+@pytest.mark.parametrize(
+    "outcome, protected",
+    [(EndOutcome.COMPLETED, True), (EndOutcome.EXECUTION_EXCEPTION, False), (EndOutcome.ABORTED, False)],
+)
+def test_heartbeat_protects_the_sites_of_a_completed_job_until_the_client_grace_is_over(rig, outcome, protected):
+    job_id = rig.run_job()
+    rig.sj_report(job_id, outcome)
+
+    # Only the client jobs of a job that completed may end by themselves.
+    assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) == (None if protected else [job_id])
+
+    rig.clock.advance(LifecycleConfig().client_end_grace)
+    assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) == [job_id]
+
+
+@RIG_WATCHDOG
+def test_reregistered_site_is_suspected_by_name(rig):
+    job_id = rig.run_job()
+    for site in rig.sites:
+        _heartbeat(rig, site, [job_id])
+    old_token = rig.token("site-1")
+
+    rig.register("site-1")
+    assert rig.token("site-1") != old_token
+    reply = _heartbeat(rig, "site-1", [])
+
+    # The new session of the site runs no client job: the job has lost what the old session ran.
+    assert _abort_jobs(reply) is None
+    assert rig.view(job_id).unhealthy == {"site-1": RosterReason.JOB_NOT_LISTED}
+    assert _told_to_server_job(rig, job_id) == [("site-1", RosterReason.JOB_NOT_LISTED)]
+    rig.stop(job_id)
+    assert sorted(rig.told(f"cp:{TrainingTopic.ABORT}", job_id)) == ["site-1", "site-2"]
+
+
+@RIG_WATCHDOG
+def test_site_without_session_is_suspected_in_the_jobs_it_takes_part_in(make_rig):
+    rig = make_rig(sites=("site-1", "site-2", "site-3"))
+    with_site_2 = rig.run_job()
+    without_site_2 = rig.run_job(**{JobMetaKey.DEPLOY_MAP.value: {"app": ["server", "site-1", "site-3"]}})
+    ended = rig.run_job()
+    rig.sj_report(ended, EndOutcome.COMPLETED)
+
+    assert rig.server.logout_client(rig.token("site-2")).name == "site-2"
+
+    assert rig.view(with_site_2).unhealthy == {"site-2": RosterReason.NO_SESSION}
+    assert _told_to_server_job(rig, with_site_2) == [("site-2", RosterReason.NO_SESSION)]
+    # A job that has its end cause loses no site any more.
+    assert rig.view(without_site_2).unhealthy == {} and rig.view(ended).unhealthy == {}
+    assert rig.view(ended).end_cause.status == RunStatus.FINISHED_COMPLETED
+
+
+def test_dead_client_is_ignored_by_a_server_without_job_runner():
+    server = _server_with_fake_engine()
+    server.engine.job_runner = None
+
+    server.notify_dead_client(_client("site-1"))
+
+
+def _job_outcome_request(token, origin="site-1", **payload):
+    return new_cell_message({CellMessageHeaderKeys.TOKEN: token, MessageHeaderKey.ORIGIN: origin}, payload)
+
+
+@RIG_WATCHDOG
+@pytest.mark.parametrize(
+    "reason, lost_as",
+    [
+        (ClientEndReason.UNSAFE_JOB, RosterReason.UNSAFE_JOB),
+        (ClientEndReason.RUNNER_FAILED, RosterReason.CJ_ENDED),
+        (ClientEndReason.CRASHED, RosterReason.CJ_ENDED),
+        (ClientEndReason.STOP_REQUESTED, RosterReason.CJ_ENDED),
+    ],
+)
+def test_job_outcome_of_a_client_marks_the_site_lost_and_leaves_the_job_to_the_server_job(rig, reason, lost_as):
+    job_id = rig.run_job()
+    request = _job_outcome_request(
+        rig.token("site-1"),
+        **{
+            JobOutcomeMsgKey.JOB_ID: job_id,
+            JobOutcomeMsgKey.OUTCOME: EndOutcome.EXECUTION_EXCEPTION,
+            JobOutcomeMsgKey.REASON: reason,
+            JobOutcomeMsgKey.DETAIL: "what went wrong",
+            JobOutcomeMsgKey.FINAL: True,
+            JobOutcomeMsgKey.CODE: ProcessExitCode.EXCEPTION,
+        },
+    )
+
+    reply = rig.server.process_job_outcome(request)
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    assert reply.payload == {JobOutcomeMsgKey.RESOURCE_REPORT_STATUS: RESOURCE_REPORT_NOT_PROVIDED}
+    # The server parent ends no job for a client: the server job decides with the site policy of the job.
+    assert rig.view(job_id).end_cause is None and rig.status(job_id) == RunStatus.RUNNING
+    assert rig.view(job_id).unhealthy == {"site-1": lost_as}
+    assert _told_to_server_job(rig, job_id) == [("site-1", lost_as)]
+    assert rig.sent(f"sj:{AdminCommandNames.ABORT}") == [] and rig.sent(f"cp:{TrainingTopic.ABORT}") == []
+    # The site said that its client job is gone: it is told to stop whatever it still lists.
+    assert _abort_jobs(_heartbeat(rig, "site-1", [job_id])) == [job_id]
+
+
+@pytest.mark.parametrize("final, expected_final", [(None, True), (True, True), (False, False)])
+def test_job_outcome_reaches_the_job_runner_under_the_name_of_the_authenticated_client(final, expected_final, caplog):
+    server = _server_with_fake_engine()
+    caplog.set_level(logging.INFO, logger=server.logger.name)
+    server.client_manager.is_from_authorized_client = MagicMock(return_value=True)
+    server.client_manager.clients = {"token-1": Client("site-1", "token-1")}
+    server.engine.job_runner.on_client_report.return_value = "accepted"
+    report = {JobOutcomeMsgKey.PARTICIPANT_SUMMARY: b"{}"}
+    payload = {
+        JobOutcomeMsgKey.JOB_ID: "job-1",
+        JobOutcomeMsgKey.OUTCOME: EndOutcome.ABORTED,
+        JobOutcomeMsgKey.REASON: ClientEndReason.STOP_REQUESTED,
+        JobOutcomeMsgKey.DETAIL: "stopped by the server",
+        JobOutcomeMsgKey.RESOURCE_REPORT: report,
+    }
+    if final is not None:
+        payload[JobOutcomeMsgKey.FINAL] = final
+
+    reply = server.process_job_outcome(_job_outcome_request("token-1", origin="spoofed-name", **payload))
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.OK
+    assert reply.payload == {JobOutcomeMsgKey.RESOURCE_REPORT_STATUS: "accepted"}
+    server.engine.job_runner.on_client_report.assert_called_once_with(
+        "job-1", "site-1", ClientEndReason.STOP_REQUESTED, "aborted: stopped by the server", expected_final, report
+    )
+    # The server log says why the client job of the site ended.
+    assert "job job-1: site site-1 ended (stop_requested): aborted: stopped by the server" in caplog.messages
+
+
+@pytest.mark.parametrize(
+    "token, payload, return_code",
+    [
+        ("token-1", "not a dict", F3ReturnCode.INVALID_REQUEST),
+        ("token-1", {JobOutcomeMsgKey.OUTCOME: EndOutcome.COMPLETED}, F3ReturnCode.INVALID_REQUEST),
+        ("token-of-no-session", {JobOutcomeMsgKey.JOB_ID: "job-1"}, F3ReturnCode.UNAUTHENTICATED),
+        (None, {JobOutcomeMsgKey.JOB_ID: "job-1"}, F3ReturnCode.UNAUTHENTICATED),
+    ],
+)
+def test_job_outcome_that_cannot_be_taken_does_not_reach_the_job_runner(token, payload, return_code):
+    server = _server_with_fake_engine()
+    server.client_manager.clients = {"token-1": Client("site-1", "token-1")}
+    request = new_cell_message({CellMessageHeaderKeys.TOKEN: token, MessageHeaderKey.ORIGIN: "site-1"}, payload)
+
+    reply = server.process_job_outcome(request)
+
+    assert reply.get_header(MessageHeaderKey.RETURN_CODE) == return_code
+    server.engine.job_runner.on_client_report.assert_not_called()
+
+
+def test_server_shutdown_stops_every_job_before_it_announces_the_end_of_the_system():
+    server = _server_with_fake_engine()
+    fl_ctx = MagicMock()
+    server.engine.new_context.return_value.__enter__.return_value = fl_ctx
+    server.shutdown_period = 0.0
+    server.close = MagicMock()
+
+    server.fl_shutdown()
+
+    order = [name for name, _, _ in server.engine.mock_calls if name in ("job_runner.stop_all", "fire_event")]
+    assert order == ["job_runner.stop_all", "fire_event"]
+    server.engine.job_runner.stop_all.assert_called_once_with(StopSource.SERVER_SHUTDOWN, "server shutdown", fl_ctx)
+    assert server.engine.fire_event.call_args.args[0] == EventType.SYSTEM_END
+    server.close.assert_called_once_with()
 
 
 def _sessions_seen_by_admission_wakes(server):
@@ -2048,6 +1961,7 @@ def test_superseded_token_heartbeat_changes_no_roster():
 
     assert reply.get_header(MessageHeaderKey.RETURN_CODE) == F3ReturnCode.COMM_ERROR
     server.admin_server.client_heartbeat.assert_not_called()
+    server.engine.job_runner.observe_site_heartbeat.assert_not_called()
     assert server.client_manager.clients == {current.token: current}
     assert reply.get_header(CellMessageHeaderKeys.ABORT_JOBS) == ["job-of-no-server"]
 

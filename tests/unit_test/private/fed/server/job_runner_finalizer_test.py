@@ -26,6 +26,8 @@ import logging
 import os
 import tempfile
 import threading
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -35,7 +37,7 @@ from nvflare.apis.fl_context import FLContext
 from nvflare.apis.job_def import JobMetaKey, RunStatus
 from nvflare.apis.job_launcher_spec import JobReturnCode
 from nvflare.apis.utils.job_utils import get_event_job_id
-from nvflare.app_common.utils.tensor_disk_offload_context import server_root_dir_prefix
+from nvflare.app_common.utils.tensor_disk_offload_context import server_root_dir_prefix, setup_tensor_disk_offload
 from nvflare.fuel.common.exit_codes import ProcessExitCode
 from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellReturnCode
 from nvflare.fuel.utils.archive_source import ArchivePlatformUnsupported
@@ -732,6 +734,39 @@ def test_watcher_that_cannot_be_started_is_started_again_later(rig, caplog):
     rig.clock.advance(WATCH_RETRY_MAX)
     assert rig.run_due() == 1
     assert rig.spawner.held("sj-watch-") == [f"sj-watch-{job_id}"]
+
+
+def _tensor_offload_engine(workspace_root):
+    """The engine of a job process as the setup of its tensor offload folder reads it."""
+    fobs_ctx = {}
+    cell = SimpleNamespace(get_fobs_context=lambda: dict(fobs_ctx), update_fobs_context=fobs_ctx.update)
+    workspace = SimpleNamespace(get_root_dir=lambda: str(workspace_root))
+    return SimpleNamespace(run_manager=None, get_cell=lambda: cell, get_workspace=lambda: workspace)
+
+
+def test_watcher_removes_only_the_tensor_offload_roots_that_the_exited_server_job_left(rig, monkeypatch, tmp_path):
+    """A killed or fail-fast job process never runs its own cleanup; its parent reclaims the root."""
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    job_id = rig.run_job()
+    this_server = _tensor_offload_engine(rig.runner.workspace_root)
+    other_server = _tensor_offload_engine(tmp_path / "server_b")
+    root_dir = Path(setup_tensor_disk_offload(engine=this_server, enabled=True, job_id=job_id).root_dir)
+    (root_dir / "chunk_0.safetensors").write_bytes(b"accepted update")
+    # Custom job ids can start with another job's id.
+    other_job_root = Path(
+        setup_tensor_disk_offload(engine=this_server, enabled=True, job_id=f"{job_id}_retry").root_dir
+    )
+    # Another server sharing this host and temp dir can run a job with the same custom id.
+    other_server_root = Path(setup_tensor_disk_offload(engine=other_server, enabled=True, job_id=job_id).root_dir)
+    # A Swarm client of the same job can share this host and temp dir.
+    client_root = tmp_path / f"nvflare_tensor_offload_{job_id}_abc"
+    client_root.mkdir()
+    assert root_dir.exists()
+
+    rig.sj_exit(job_id, ProcessExitCode.EXCEPTION)
+
+    assert not root_dir.exists()
+    assert other_job_root.exists() and other_server_root.exists() and client_root.exists()
 
 
 def test_failing_removal_of_tensor_offload_leftovers_does_not_lose_the_exit(rig, monkeypatch):

@@ -1086,6 +1086,15 @@ def test_scenario_cc_shutdown_tells_the_sites_to_shut_down(scenario):
     assert {sent["site"] for sent in scenario.sent(f"cp:{TrainingTopic.SHUTDOWN}")} == set(SITES)
 
 
+def test_scenario_cc_shutdown_that_cannot_be_scheduled_fails_instead_of_ending_the_test_process(scenario, tmp_path):
+    scenario._server.engine.shutdown_server = lambda: "the server is starting"
+
+    with pytest.raises(AssertionError, match="ended with exit code 1"):
+        scenario.cc_shutdown()
+
+    assert not list(tmp_path.rglob("shutdown.fl"))
+
+
 def test_scenario_admin_commands_leave_the_audit_context_of_the_test_as_it_was(scenario):
     job_id = run_job(scenario)
     of_the_test = AdminContext(user="tester")
@@ -1100,6 +1109,37 @@ def test_scenario_admin_commands_leave_the_audit_context_of_the_test_as_it_was(s
         scenario.cc_shutdown()
 
         assert snapshot() == of_the_test
+
+
+def test_scenario_close_fails_when_a_held_step_was_never_released(tmp_path, monkeypatch):
+    scenario = SPScenario(tmp_path, monkeypatch)
+    job_id = scenario.submit()
+    gate = scenario.hold("deploy")
+    gate._timeout = HELD_CHECK
+
+    scenario.admit()
+    wait_for(lambda: gate.expired, message="the thread at the gate did not give up")
+    scenario.settle()
+
+    # The server went on after the step failed at its gate: only the close tells the test.
+    assert scenario.status(job_id) == RunStatus.FAILED_TO_RUN and scenario.thread_alive("admission")
+    with pytest.raises(AssertionError, match="never released"):
+        scenario.close()
+
+
+def test_scenario_waits_for_the_client_reports_of_a_completed_job(scenario):
+    job_id = run_job(scenario)
+    scenario.sj_report(job_id, COMPLETED)
+    scenario.sj_exit(job_id, JobReturnCode.SUCCESS)
+    scenario.client_outcome("site-1", job_id, COMPLETED)
+
+    scenario.settle()
+    assert scenario.status(job_id) == RunStatus.RUNNING and scenario.thread_alive("close")
+
+    scenario.clock.advance(scenario.client_end_grace)
+    scenario.settle()
+    assert scenario.status(job_id) == RunStatus.FINISHED_COMPLETED
+    assert scenario.tracked() == set()
 
 
 def test_scenario_close_ends_the_server_threads_without_a_further_write(tmp_path, monkeypatch):

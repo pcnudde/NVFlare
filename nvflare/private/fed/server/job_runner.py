@@ -1,4 +1,4 @@
-# Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,35 +12,54 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Runs the jobs of the server parent process on the job records of ``job_record``.
+
+The ``JobRunner`` owns the registry of job records. Every thread that learns something about a job (an admin
+command, a message of the server job process or of a client site, the exit of the server job process, a
+deadline) applies one event to the record of the job and then carries out, with no lock held, the effects that
+the record returned: the write of the end cause, stop messages, the kill of the server job process.
+
+Three workers do the rest. Job admission (``job_admission``) takes queued jobs to a running server job process.
+The finalizer applies the deadlines of the records. The close worker closes one job after the other: resource
+statistics, workspace archive, the write of the final status, the job events.
+"""
+
+import glob
+import os
+import shutil
+import tempfile
 import threading
 import time
-from dataclasses import dataclass
-from typing import Dict, List
+from typing import Callable, Iterable, Optional, Tuple
 
-from nvflare.apis.client import Client
+import nvflare
 from nvflare.apis.event_type import EventType
 from nvflare.apis.fl_component import FLComponent
 from nvflare.apis.fl_constant import (
+    AdminCommandNames,
     ConfigVarName,
     FLContextKey,
-    RunProcessKey,
+    ServerCommandKey,
     SiteType,
     SystemComponents,
     SystemConfigs,
 )
 from nvflare.apis.fl_context import FLContext
-from nvflare.apis.job_def import Job, JobMetaKey, RunStatus
-from nvflare.apis.job_launcher_spec import JobReturnCode
-from nvflare.apis.job_scheduler_spec import DispatchInfo
-from nvflare.fuel.common.exit_codes import ProcessExitCode
+from nvflare.apis.job_def import JobMetaKey, RunStatus
+from nvflare.apis.job_launcher_spec import JobHandleSpec, JobReturnCode
+from nvflare.apis.shareable import Shareable
+from nvflare.app_common.utils.tensor_disk_offload_context import server_root_dir_prefix
+from nvflare.fuel.f3.cellnet.defs import ReturnCode as CellReturnCode
 from nvflare.fuel.utils.archive_source import ArchivePlatformUnsupported
 from nvflare.fuel.utils.config_service import ConfigService
 from nvflare.private.admin_defs import Message
-from nvflare.private.defs import RequestHeader, TrainingTopic
+from nvflare.private.defs import JobProcessReplyKey, RequestHeader, TrainingTopic
 from nvflare.private.fed.resource_stats.collector import assemble_participant_summary
 from nvflare.private.fed.resource_stats.coordinator import (
     RESOURCE_REPORT_ACCEPTED,
     RESOURCE_REPORT_DUPLICATE,
+    RESOURCE_REPORT_NOT_PROVIDED,
+    RESOURCE_REPORT_SERVER_ERROR,
     ResourceStatsCoordinator,
 )
 from nvflare.private.fed.resource_stats.handoff import (
@@ -49,96 +68,155 @@ from nvflare.private.fed.resource_stats.handoff import (
     remove_terminal_handoff,
 )
 from nvflare.private.fed.resource_stats.message_traffic import retire_job_traffic
-from nvflare.private.fed.server.admin import check_client_replies
-from nvflare.private.fed.server.job_admission import deploy_job
-from nvflare.private.fed.server.job_archive import (
+from nvflare.private.fed.server.job_admission import JobAdmission, send_to_sites
+from nvflare.private.fed.server.job_archive import archive_meta, archive_workspace, remove_archive_sources
+from nvflare.private.fed.server.job_record import (
+    CLIENT_REASON_UNSAFE_JOB,
+    NOT_TRACKED,
+    WATCH_RETRY_MAX,
     ArchiveState,
-    archive_workspace,
-    job_client_names,
-    remove_archive_sources,
+    CausePersisted,
+    CauseSource,
+    ClientReport,
+    CloseFailed,
+    CloseProgress,
+    CloseStage,
+    EndCause,
+    JobRegistry,
+    LifecycleConfig,
+    PersistCause,
+    PersistSJExit,
+    Published,
+    RecordView,
+    Resolved,
+    SiteHeartbeat,
+    SiteLost,
+    SiteSuspected,
+    SJAnswer,
+    SJExited,
+    SJHello,
+    SJProbe,
+    SJReported,
+    StartWatcher,
+    Stop,
+    StopClients,
+    StopKind,
+    StopReply,
+    StopResult,
+    StopSJ,
+    StopSource,
+    TerminateSJ,
+    Tick,
+    WatchFailed,
 )
+from nvflare.private.fed.server.job_roster import Liveness, RosterReason
+from nvflare.private.fed.utils.end_cause import EndOutcome
+from nvflare.private.fed.utils.fed_utils import job_process_version_error
 from nvflare.private.fed.utils.job_cert_utils import JOB_CERT_VALID_DAYS
-from nvflare.security.logging import secure_format_exception
+from nvflare.security.logging import secure_format_exception, secure_log_traceback
 
-WORKSPACE_SAVE_RETRY_GRACE_TIME = 60
-FAILED_JOB_REPORT_GRACE_TIME = 20.0
+# Seconds
+CAUSE_PERSIST_PAUSE = 0.5  # between two attempts to write an end cause
+CAUSE_RESOLVE_WAIT = 5.0  # how long a stop request waits for the write of an end cause that another thread makes
+# A server job process gives one report attempt 5 seconds: the answer has to leave well before that.
+REPORT_RESOLVE_WAIT = min(CAUSE_RESOLVE_WAIT, 3.0)
+WATCH_RETRY_START = 1.0  # first pause after a failed wait for the exit of a server job process; it doubles
+WORKER_ERROR_PAUSE = 0.5  # after a worker failed to wait for its next piece of work
 
+CAUSE_PERSIST_ATTEMPTS = 3
 
-@dataclass
-class _FinishedJobState:
-    status: RunStatus
-    resource_stats_finalized: bool = False
-    workspace_archival_complete: bool = False
-    workspace_save_started_at: float | None = None
-    archive: ArchiveState = ArchiveState.NONE
-    report_deadline: float | None = None
+_SITE_EVENTS = (SiteHeartbeat, SiteSuspected, SiteLost, ClientReport)
 
+_STATUS_OF_OUTCOME = {
+    EndOutcome.COMPLETED: RunStatus.FINISHED_COMPLETED,
+    EndOutcome.ABORTED: RunStatus.FINISHED_ABORTED,
+    EndOutcome.EXECUTION_EXCEPTION: RunStatus.FINISHED_EXECUTION_EXCEPTION,
+}
 
-def _archive_finished_job(job_manager, job: Job, finished_state: _FinishedJobState, fl_ctx: FLContext):
-    """Archives the workspace of a finished job and removes its folders; a repeated call goes on where it failed."""
-    workspace = fl_ctx.get_workspace()
-    if finished_state.archive is ArchiveState.NONE:
-        finished_state.archive = archive_workspace(
-            job_manager, workspace, job.job_id, job_client_names(job.meta), fl_ctx
-        )
-    if finished_state.archive is ArchiveState.STORED:
-        remove_archive_sources(workspace, job.job_id)
-        finished_state.archive = ArchiveState.DONE
-
-
-def _send_to_clients(admin_server, client_sites: List[str], engine, message, timeout=None, optional=False):
-    clients, invalid_inputs = engine.validate_targets(client_sites)
-    if invalid_inputs:
-        raise RuntimeError(f"unknown clients: {invalid_inputs}.")
-    requests = {}
-    for c in clients:
-        requests.update({c.token: message})
-
-    if timeout is None:
-        timeout = admin_server.timeout
-    with admin_server.sai.new_context() as fl_ctx:
-        replies = admin_server.send_requests(requests, fl_ctx, timeout_secs=timeout, optional=optional)
-    return replies
+_OBSOLETE_APPLICATION_CONF_VARS = (
+    # (name, the getter that read the setting, what the server does instead)
+    (
+        "client_outcome_wait_timeout",
+        ConfigService.get_float_var,
+        "client reports no longer delay job completion",
+    ),
+    (
+        "strict_start_job_reply_check",
+        ConfigService.get_bool_var,
+        "min_sites and required sites are always enforced at job start",
+    ),
+)
 
 
-def _get_active_job_participants(connected_clients: Dict[str, Client], participants: Dict[str, Client]) -> List[str]:
-    """Gets active job participants.
+def warn_obsolete_config_vars(logger) -> None:
+    """Logs one warning for each obsolete job setting that is still configured."""
+    for name, getter, why in _OBSOLETE_APPLICATION_CONF_VARS:
+        try:
+            configured = getter(name=name, conf=SystemConfigs.APPLICATION_CONF, default=None) is not None
+        except ValueError:
+            configured = True  # a value that cannot be parsed is ignored as well
+        if configured:
+            logger.warning(f"'{name}' is obsolete and ignored: {why}")
 
-        Some clients might be dropped/dead during job execution.
-        No need to abort those clients.
 
-    Args:
-        connected_clients: Clients that are currently connected.
-        participants: Clients that were participating when the job started.
+def _server_config_seconds(name: str, default: float) -> float:
+    value = ConfigService.get_float_var(
+        name=name, conf=[SystemConfigs.STARTUP_CONF, SystemConfigs.RESOURCES_CONF], default=default
+    )
+    if value < 0:
+        raise ValueError(f"{name} must not be negative, got {value}")
+    return value
 
-    Returns:
-        A list of active job participants name.
-    """
-    client_sites_names = []
-    for token, client in participants.items():
-        if token in connected_clients:
-            client_sites_names.append(client.name)
 
-    return client_sites_names
+def _lifecycle_config() -> LifecycleConfig:
+    defaults = LifecycleConfig()
+    return LifecycleConfig(
+        client_end_grace=_server_config_seconds(ConfigVarName.CLIENT_END_GRACE, defaults.client_end_grace),
+        sj_stop_timeout=_server_config_seconds(ConfigVarName.SERVER_JOB_STOP_TIMEOUT, defaults.sj_stop_timeout),
+        sj_end_timeout=_server_config_seconds(ConfigVarName.SERVER_JOB_END_TIMEOUT, defaults.sj_end_timeout),
+        sj_exit_confirm=defaults.sj_exit_confirm,
+    )
+
+
+def _stop_directive(answer: SJAnswer) -> dict:
+    """Returns the part of a reply to a server job process that tells it to stop; empty when it may go on."""
+    if answer.stop is None:
+        return {}
+    return {JobProcessReplyKey.STOP: answer.stop, JobProcessReplyKey.DETAIL: answer.detail}
+
+
+def _site_change(event) -> Tuple[str, str]:
+    """Returns the (liveness, reason) that a site has after an event that changed it."""
+    if isinstance(event, SiteSuspected):
+        return Liveness.SUSPECT, event.reason
+    if isinstance(event, SiteLost):
+        return Liveness.LOST, event.reason
+    if isinstance(event, SiteHeartbeat):
+        return (Liveness.OK, "") if event.lists_job else (Liveness.SUSPECT, RosterReason.JOB_NOT_LISTED)
+    unsafe = event.reason == CLIENT_REASON_UNSAFE_JOB
+    return Liveness.LOST, RosterReason.UNSAFE_JOB if unsafe else RosterReason.CJ_ENDED
 
 
 class JobRunner(FLComponent):
-    STARTING = object()
+    def __init__(
+        self,
+        workspace_root: str,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+    ) -> None:
+        """Runs the jobs of the server parent process.
 
-    def __init__(self, workspace_root: str) -> None:
+        Args:
+            workspace_root: root folder of the server workspace
+            clock: monotonic time source of every deadline
+            wall: time source of the times that are stored with a job
+        """
         super().__init__()
         self.workspace_root = workspace_root
-        self.ask_to_stop = False
+        self.engine = None
         self.scheduler = None
-        self.running_jobs = {}
-        self._finished_job_states = {}
-        self._server_resource_generations = {}
-        self._pending_client_outcomes = {}
-        self._client_outcome_deadlines = {}
         self.resource_stats = ResourceStatsCoordinator()
-        self.client_outcome_wait_timeout = ConfigService.get_float_var(
-            name=ConfigVarName.CLIENT_OUTCOME_WAIT_TIMEOUT, conf=SystemConfigs.APPLICATION_CONF, default=900.0
-        )
         self.job_cert_valid_days = ConfigService.get_int_var(
             name=ConfigVarName.JOB_CERT_VALID_DAYS,
             conf=[SystemConfigs.STARTUP_CONF, SystemConfigs.RESOURCES_CONF],
@@ -146,662 +224,512 @@ class JobRunner(FLComponent):
         )
         if self.job_cert_valid_days <= 0:
             raise ValueError(f"{ConfigVarName.JOB_CERT_VALID_DAYS} must be positive, got {self.job_cert_valid_days}")
-        self.lock = threading.Lock()
-        self._start_lock = threading.Lock()
-        self._starting_jobs = set()
-        self._admission_wake = threading.Event()
-
-    def wake_admission(self) -> None:
-        """Tells job admission that a job was stored or that a site connected."""
-        self._admission_wake.set()
-
-    def is_client_outcome_pending(self, job_id: str, client_name: str) -> bool:
-        with self.lock:
-            return client_name in self._pending_client_outcomes.get(job_id, set())
-
-    def resolve_client_outcome(self, job_id: str, client_name: str):
-        with self.lock:
-            self._pending_client_outcomes.get(job_id, set()).discard(client_name)
-
-    def get_client_outcome_jobs(self, client_name: str = None) -> set:
-        with self.lock:
-            if client_name is None:
-                return set(self._pending_client_outcomes)
-            return {job_id for job_id, clients in self._pending_client_outcomes.items() if client_name in clients}
-
-    def accept_client_resource_report(self, job_id: str, client_name: str, resource_report) -> str:
-        """Accept a report using the authenticated client name supplied by FedServer."""
-
-        return self.resource_stats.accept_resource_report(job_id, client_name, resource_report)
-
-    def bind_server_resource_generation(self, job_id: str, generation: str) -> None:
-        with self.lock:
-            self._server_resource_generations[job_id] = generation
-
-    def _accept_server_resource_report(self, job_id: str, fl_ctx: FLContext) -> None:
-        """Use the parent-owned launch generation to consume the server-child report."""
-
-        workspace = fl_ctx.get_workspace()
-        with self.lock:
-            expected_generation = self._server_resource_generations.get(job_id) or ""
-
-        try:
-            run_dir = workspace.get_run_dir(job_id)
-            try:
-                handoff = read_terminal_handoff(run_dir, expected_generation=expected_generation)
-            finally:
-                remove_terminal_handoff(run_dir, expected_generation=expected_generation)
-            report = assemble_participant_summary(
-                job_id=job_id,
-                participant_name=SiteType.SERVER,
-                child_handoff=handoff,
-            )
-            status = self.resource_stats.accept_resource_report(
-                job_id,
-                SiteType.SERVER,
-                {"participant_summary": canonical_json_bytes(report)},
-            )
-            if status not in {RESOURCE_REPORT_ACCEPTED, RESOURCE_REPORT_DUPLICATE}:
-                self.log_warning(fl_ctx, f"Server resource report for job ({job_id}) was {status}")
-        except Exception as e:
-            # A failed server observation must not discard accepted client reports.
-            self.log_exception(
-                fl_ctx, f"Failed to collect server resource statistics for job ({job_id}): {secure_format_exception(e)}"
-            )
+        self.registry = JobRegistry(_lifecycle_config(), clock, wall)
+        self.admission = JobAdmission(self)
+        self._wall = wall
+        self._effects = {
+            PersistCause: self._persist_cause,
+            PersistSJExit: self._persist_sj_exit,
+            StartWatcher: self._start_watcher,
+            StopSJ: self._stop_sj,
+            StopClients: self._stop_clients,
+            TerminateSJ: self._start_terminate,
+        }
+        warn_obsolete_config_vars(self.logger)
 
     def handle_event(self, event_type: str, fl_ctx: FLContext):
         if event_type == EventType.SYSTEM_START:
-            engine = fl_ctx.get_engine()
-            self.scheduler = engine.get_component(SystemComponents.JOB_SCHEDULER)
-        elif event_type == EventType.SYSTEM_END:
-            self.stop()
+            self.scheduler = fl_ctx.get_engine().get_component(SystemComponents.JOB_SCHEDULER)
+            self.wake_admission()
 
-    def _start_run(
-        self,
-        job_id: str,
-        job: Job,
-        client_sites: Dict[str, DispatchInfo],
-        fl_ctx: FLContext,
-        expected_client_names=None,
-    ):
-        """Start the application
-
-        Args:
-            job_id: job_id
-            client_sites: participating sites
-            fl_ctx: FLContext
-        """
-        engine = fl_ctx.get_engine()
-        job_clients = engine.get_job_clients(client_sites)
-
-        # job_clients is a dict of: token => Client
-        assert isinstance(job_clients, dict)
-        run_dir = fl_ctx.get_workspace().get_run_dir(job_id)
-        expected_names = list(client_sites.keys() if expected_client_names is None else expected_client_names)
-        try:
-            self.resource_stats.start_job(job_id, expected_names, run_dir)
-            expected_resource_participants = sorted(expected_names)
-            job.meta[JobMetaKey.RESOURCE_PARTICIPANTS] = expected_resource_participants
-            try:
-                job_manager = engine.get_component(SystemComponents.JOB_MANAGER)
-                job_manager.update_meta(
-                    job_id,
-                    {JobMetaKey.RESOURCE_PARTICIPANTS.value: expected_resource_participants},
-                    fl_ctx,
-                )
-            except Exception as e:
-                # The report can still be produced in this server process.  A
-                # persistence failure only reduces roster fidelity if the root
-                # server itself restarts before finalization.
-                self.log_warning(
-                    fl_ctx,
-                    f"Could not persist the resource participant list for job ({job_id}): "
-                    f"{secure_format_exception(e)}",
-                )
-        except Exception as e:
-            # Resource reporting is optional observability and must not prevent a job
-            # from starting when its local staging path cannot be prepared.
-            self.resource_stats.forget_job(job_id)
-            try:
-                self.resource_stats.discard_run_artifacts(run_dir)
-            except Exception:
-                pass
-            self.log_warning(
-                fl_ctx,
-                f"Resource statistics are unavailable for job ({job_id}): {secure_format_exception(e)}",
-            )
-        participating_clients = [c.to_dict() for c in job_clients.values()]
-        # start_client_job serializes job.meta into request headers; make sure
-        # JOB_CLIENTS is available before client startup.
-        job.meta[JobMetaKey.JOB_CLIENTS] = participating_clients
-        err = engine.start_app_on_server(fl_ctx, job=job, job_clients=job_clients)
-        if err:
-            raise RuntimeError(f"Could not start the server App for job: {job_id}.")
-
-        with self.lock:
-            self._pending_client_outcomes[job_id] = set(client_sites)
-        replies = engine.start_client_job(job, client_sites, fl_ctx)
-        all_client_sites = list(client_sites.keys())
-        active_client_sites = list(all_client_sites)
-        strict_start_reply_check = ConfigService.get_bool_var(
-            name=ConfigVarName.STRICT_START_JOB_REPLY_CHECK,
-            conf=SystemConfigs.APPLICATION_CONF,
-            default=False,
-        )
-        timed_out = check_client_replies(
-            replies=replies,
-            client_sites=all_client_sites,
-            command=f"start job ({job_id})",
-            strict=strict_start_reply_check,
-        )
-        if timed_out:
-            active_count = len(all_client_sites) - len(timed_out)
-
-            # A required site timing out is fatal regardless of min_sites, same as deploy phase.
-            if job.required_sites:
-                for c in timed_out:
-                    if c in job.required_sites:
-                        raise RuntimeError(f"start job ({job_id}): required client {c} timed out")
-
-            if job.min_sites and active_count < job.min_sites:
-                raise RuntimeError(
-                    f"start job ({job_id}): {len(timed_out)} client(s) timed out and remaining "
-                    f"{active_count} < min_sites {job.min_sites}: {timed_out}"
-                )
-            self.log_warning(
-                fl_ctx,
-                f"start job ({job_id}): {len(timed_out)} client(s) timed out at start-job: {timed_out}; "
-                f"{active_count} of {len(all_client_sites)} clients started successfully.",
-            )
-            active_client_sites = [c for c in all_client_sites if c not in timed_out]
-
-        if not strict_start_reply_check:
-            # In non-strict mode, check_client_replies() does not return timed-out clients.
-            # Build active clients directly from actual replies so JOB_CLIENTS stays accurate.
-            replies_by_client = {r.client_name: r for r in replies}
-            active_client_sites = []
-            for client_name in all_client_sites:
-                client_reply = replies_by_client.get(client_name)
-                if client_reply and client_reply.reply:
-                    active_client_sites.append(client_name)
-
-        # Set metadata once, after any timeout exclusion, so it always reflects active participants.
-        active_sites = set(active_client_sites)
-        participating_clients = [c.to_dict() for c in job_clients.values() if c.name in active_sites]
-        job.meta[JobMetaKey.JOB_CLIENTS] = participating_clients
-        with self.lock:
-            self._pending_client_outcomes[job_id].intersection_update(active_client_sites)
-        display_sites = ",".join(active_client_sites)
-
-        self.log_info(fl_ctx, f"Started run: {job_id} for clients: {display_sites}")
-        self._fire_job_lifecycle_event(EventType.JOB_STARTED, job_id, fl_ctx)
-
-    def _fire_job_lifecycle_event(self, event_type: str, job_id: str, fl_ctx: FLContext):
-        self.fire_event_with_data(
-            event_type,
-            fl_ctx,
-            FLContextKey.EVENT_DATA,
-            {JobMetaKey.JOB_ID.value: job_id},
-        )
-
-    def _stop_run(self, job_id, fl_ctx: FLContext):
-        """Stop the application
-
-        Args:
-            job_id: job_id to be stopped
-            fl_ctx: FLContext
-        """
-        engine = fl_ctx.get_engine()
-        run_process = engine.run_processes.get(job_id)
-        if run_process:
-            participants: Dict[str, Client] = run_process.get(RunProcessKey.PARTICIPANTS)
-            active_client_sites_names = _get_active_job_participants(
-                connected_clients=engine.client_manager.clients, participants=participants
-            )
-
-            self.abort_client_run(job_id, active_client_sites_names, fl_ctx)
-
-            err = engine.abort_app_on_server(job_id)
-            if err:
-                self.log_error(fl_ctx, f"Failed to abort the server for run: {job_id}: {err}")
-
-    def abort_client_run(self, job_id, client_sites: List[str], fl_ctx):
-        """Send the abort run command to the clients
-
-        Args:
-            job_id: job_id
-            client_sites: Clients to be aborted
-            fl_ctx: FLContext
-        """
-        engine = fl_ctx.get_engine()
-        admin_server = engine.server.admin_server
-        message = Message(topic=TrainingTopic.ABORT, body="")
-        message.set_header(RequestHeader.JOB_ID, str(job_id))
-        self.log_debug(fl_ctx, f"Send abort command to the clients for run: {job_id}")
-        try:
-            _ = _send_to_clients(admin_server, client_sites, engine, message, timeout=2.0, optional=True)
-            # There isn't much we can do here if a client didn't get the message or send a reply
-            # check_client_replies(replies=replies, client_sites=client_sites, command="abort the run")
-        except RuntimeError as e:
-            self.log_error(fl_ctx, f"Failed to abort run ({job_id}) on the clients: {secure_format_exception(e)}")
-
-    def _job_complete_process(self, engine):
-        job_manager = engine.get_component(SystemComponents.JOB_MANAGER)
-        while not self.ask_to_stop:
-            for job_id in list(self.running_jobs.keys()):
-                if job_id not in engine.run_processes.keys():
-                    job = self.running_jobs.get(job_id)
-                    if job:
-                        with engine.lock:
-                            exception_process = engine.exception_run_processes.get(job_id)
-                            server_status = self._classify_finished_job_status(exception_process)
-                        abnormal = job.run_aborted or server_status != RunStatus.FINISHED_COMPLETED
-                        with self.lock:
-                            if abnormal:
-                                self._pending_client_outcomes.pop(job_id, None)
-                                outcome_deadline = self._client_outcome_deadlines.pop(job_id, None)
-                            pending = self._pending_client_outcomes.get(job_id)
-                            if pending:
-                                now = time.monotonic()
-                                deadline = self._client_outcome_deadlines.setdefault(
-                                    job_id, now + self.client_outcome_wait_timeout
-                                )
-                                if now < deadline:
-                                    continue
-                                unresolved = sorted(pending)
-                                pending.clear()
-                            else:
-                                unresolved = None
-                        if unresolved:
-                            self.logger.warning(
-                                f"Timed out after {self.client_outcome_wait_timeout} seconds waiting for client outcomes "
-                                f"for job ({job_id}): {unresolved}. Finalizing from the server outcome."
-                            )
-                        with engine.new_context() as completion_ctx:
-                            completion_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, job.job_id, sticky=False)
-                            finished_state = self._finished_job_states.get(job.job_id)
-                            if finished_state is None:
-                                report_deadline = None
-                                if abnormal and self.resource_stats.has_job(job_id):
-                                    grace = min(FAILED_JOB_REPORT_GRACE_TIME, self.client_outcome_wait_timeout)
-                                    report_deadline = time.monotonic() + grace
-                                    if outcome_deadline is not None:
-                                        report_deadline = min(report_deadline, outcome_deadline)
-                                if job.run_aborted:
-                                    status = RunStatus.FINISHED_ABORTED
-                                else:
-                                    status = self._get_finished_job_status(engine, job, completion_ctx)
-                                finished_state = _FinishedJobState(status=status, report_deadline=report_deadline)
-                                self._finished_job_states[job.job_id] = finished_state
-                            status = finished_state.status
-                            # Client cancellation has started. Other jobs can finish while these reports arrive.
-                            if (
-                                finished_state.report_deadline is not None
-                                and time.monotonic() < finished_state.report_deadline
-                                and self.resource_stats.has_missing_client_reports(job_id)
-                            ):
-                                continue
-                            # Publish terminal status only after artifacts are ready for download.
-                            if not finished_state.workspace_archival_complete:
-                                if not finished_state.resource_stats_finalized:
-                                    if self.resource_stats.has_job(job.job_id):
-                                        try:
-                                            self._accept_server_resource_report(
-                                                job.job_id,
-                                                completion_ctx,
-                                            )
-                                            self.resource_stats.finalize_job(job.job_id)
-                                        except Exception as e:
-                                            # Resource statistics are observability data. Never change the job outcome or
-                                            # suppress its normal workspace archive when this optional bundle cannot be built.
-                                            self.log_exception(
-                                                completion_ctx,
-                                                f"Failed to finalize resource statistics for job ({job.job_id}): "
-                                                f"{secure_format_exception(e)}",
-                                            )
-                                            try:
-                                                self.resource_stats.discard_job_artifacts(job.job_id)
-                                            except Exception as cleanup_error:
-                                                self.log_exception(
-                                                    completion_ctx,
-                                                    f"Failed to discard incomplete resource statistics for job "
-                                                    f"({job.job_id}): {secure_format_exception(cleanup_error)}",
-                                                )
-                                    finished_state.resource_stats_finalized = True
-                                try:
-                                    _archive_finished_job(job_manager, job, finished_state, completion_ctx)
-                                except ArchivePlatformUnsupported as e:
-                                    self.log_error(
-                                        completion_ctx,
-                                        f"Cannot archive workspace for finished job ({job.job_id}) on this platform. "
-                                        f"Workspace sources were retained. {secure_format_exception(e)}",
-                                    )
-                                except Exception as e:
-                                    now = time.monotonic()
-                                    if finished_state.workspace_save_started_at is None:
-                                        finished_state.workspace_save_started_at = now
-                                    if now - finished_state.workspace_save_started_at < WORKSPACE_SAVE_RETRY_GRACE_TIME:
-                                        self.log_exception(
-                                            completion_ctx,
-                                            f"Failed to save workspace for finished job ({job.job_id}): "
-                                            f"{secure_format_exception(e)}",
-                                        )
-                                        continue
-                                    if finished_state.archive is ArchiveState.STORED:
-                                        self.log_error(
-                                            completion_ctx,
-                                            f"Workspace cleanup for finished job ({job.job_id}) kept failing for "
-                                            f"{WORKSPACE_SAVE_RETRY_GRACE_TIME} seconds; publishing terminal status with "
-                                            f"archived artifacts: {secure_format_exception(e)}",
-                                        )
-                                    else:
-                                        self.log_error(
-                                            completion_ctx,
-                                            f"Workspace archival for finished job ({job.job_id}) kept failing for "
-                                            f"{WORKSPACE_SAVE_RETRY_GRACE_TIME} seconds; publishing terminal status without "
-                                            f"archived artifacts: {secure_format_exception(e)}",
-                                        )
-                                finished_state.workspace_archival_complete = True
-                            try:
-                                job_manager.set_status(job.job_id, status, completion_ctx)
-                            except Exception as e:
-                                self.log_exception(
-                                    completion_ctx,
-                                    f"Failed to publish finished status for job ({job.job_id}): {secure_format_exception(e)}",
-                                )
-                                continue
-                            try:
-                                retire_job_traffic(engine.get_cell(), job_id, job.meta.get(JobMetaKey.JOB_CLIENTS, ()))
-                            except Exception:
-                                pass
-                            with self.lock:
-                                del self.running_jobs[job_id]
-                                self._finished_job_states.pop(job_id, None)
-                                self._server_resource_generations.pop(job_id, None)
-                                self._pending_client_outcomes.pop(job_id, None)
-                                self._client_outcome_deadlines.pop(job_id, None)
-                            self.resource_stats.forget_job(job_id)
-                            if status == RunStatus.FINISHED_ABORTED:
-                                self._fire_job_lifecycle_event(EventType.JOB_ABORTED, job_id, completion_ctx)
-                            self._fire_job_lifecycle_event(EventType.JOB_COMPLETED, job_id, completion_ctx)
-                            self.log_debug(completion_ctx, f"Finished running job:{job.job_id}")
-                    engine.remove_exception_process(job_id)
-            time.sleep(1.0)
-
-    @staticmethod
-    def _classify_finished_job_status(run_process):
-        if run_process is None:
-            return RunStatus.FINISHED_COMPLETED
-
-        finished = run_process.get(RunProcessKey.PROCESS_FINISHED, False)
-        process_return_code = run_process.get(RunProcessKey.PROCESS_RETURN_CODE)
-        if process_return_code == ProcessExitCode.INFRASTRUCTURE_ERROR:
-            return RunStatus.FINISHED_ABNORMAL
-        if process_return_code == JobReturnCode.ABORTED:
-            return RunStatus.FINISHED_ABORTED
-        if process_return_code in (
-            ProcessExitCode.CONFIG_ERROR,
-            ProcessExitCode.EXCEPTION,
-            ProcessExitCode.UNSAFE_COMPONENT,
-            JobReturnCode.EXECUTION_ERROR,
-        ):
-            # An external failure (e.g. launcher resource timeout) marked
-            # the run as exception. Preserve that even if the SJ later
-            # reported a clean shutdown via UPDATE_RUN_STATUS.
-            return RunStatus.FINISHED_EXECUTION_EXCEPTION
-        if finished:
-            # job status is already reported from the Job cell!
-            if run_process.get(RunProcessKey.PROCESS_EXE_ERROR, False):
-                return RunStatus.FINISHED_EXECUTION_EXCEPTION
-            return RunStatus.FINISHED_COMPLETED
-        # never got job status report from job cell
-        if process_return_code == -9:
-            return RunStatus.FINISHED_ABNORMAL
-        return RunStatus.FINISHED_EXECUTION_EXCEPTION
-
-    def _get_finished_job_status(self, engine, job, fl_ctx):
-        run_process = engine.exception_run_processes.get(job.job_id)
-        if run_process is not None:
-            self.log_info(fl_ctx, f"Try to abort job ({job.job_id}) on clients ...")
-
-            # stop client run
-            participants: Dict[str, Client] = run_process.get(RunProcessKey.PARTICIPANTS)
-            active_client_sites_names = _get_active_job_participants(
-                connected_clients=engine.client_manager.clients, participants=participants
-            )
-            self.abort_client_run(job.job_id, active_client_sites_names, fl_ctx)
-        return self._classify_finished_job_status(run_process)
-
-    def run(self, fl_ctx: FLContext):
-        """Starts job runner."""
-        engine = fl_ctx.get_engine()
-        job_manager = engine.get_component(SystemComponents.JOB_MANAGER)
-        if job_manager:
-            thread = threading.Thread(target=self._job_complete_process, args=[engine])
-            thread.start()
-
-            while not self.ask_to_stop:
-                time.sleep(1.0)
-                if not engine.get_clients():
-                    # no clients registered yet - don't try to schedule!
-                    continue
-
-                approved_jobs = job_manager.get_jobs_to_schedule(fl_ctx)
-                self.log_debug(
-                    fl_ctx, f"{fl_ctx.get_identity_name()} Got approved_jobs: {approved_jobs} from the job_manager"
-                )
-
-                if self.scheduler:
-                    ready_job, sites = self.scheduler.schedule_job(
-                        job_manager=job_manager, job_candidates=approved_jobs, fl_ctx=fl_ctx
-                    )
-
-                    if ready_job:
-                        if self._check_job_status(job_manager, ready_job.job_id, RunStatus.SUBMITTED, fl_ctx):
-                            self.log_info(fl_ctx, f"Job: {ready_job.job_id} is not in SUBMITTED. It won't be deployed.")
-                            continue
-                        client_sites = {k: v for k, v in sites.items() if k != SiteType.SERVER}
-                        job_id = None
-                        try:
-                            self.log_info(fl_ctx, f"Got the job: {ready_job.job_id} from the scheduler to run")
-                            fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, ready_job.job_id, sticky=False)
-                            job_id, failed_clients = deploy_job(
-                                ready_job,
-                                sites,
-                                fl_ctx,
-                                workspace_root=self.workspace_root,
-                                job_cert_valid_days=self.job_cert_valid_days,
-                                fire_event=self.fire_event,
-                            )
-                            # Claim start atomically with pre-run abort. Once claimed, abort
-                            # returns busy until startup finishes; deployment and launch stay unlocked.
-                            with self._start_lock:
-                                if self._check_job_status(job_manager, ready_job.job_id, RunStatus.SUBMITTED, fl_ctx):
-                                    self.log_info(
-                                        fl_ctx,
-                                        f"Job {ready_job.job_id} is no longer SUBMITTED after deployment; skipping start.",
-                                    )
-                                    continue
-                                self._starting_jobs.add(ready_job.job_id)
-                            job_manager.set_status(ready_job.job_id, RunStatus.DISPATCHED, fl_ctx)
-
-                            deploy_detail = fl_ctx.get_prop(FLContextKey.JOB_DEPLOY_DETAIL)
-                            if deploy_detail:
-                                job_manager.update_meta(
-                                    ready_job.job_id,
-                                    {
-                                        JobMetaKey.JOB_DEPLOY_DETAIL.value: deploy_detail,
-                                        JobMetaKey.SCHEDULE_COUNT.value: ready_job.meta[
-                                            JobMetaKey.SCHEDULE_COUNT.value
-                                        ],
-                                        JobMetaKey.LAST_SCHEDULE_TIME.value: ready_job.meta[
-                                            JobMetaKey.LAST_SCHEDULE_TIME.value
-                                        ],
-                                        JobMetaKey.SCHEDULE_HISTORY.value: ready_job.meta[
-                                            JobMetaKey.SCHEDULE_HISTORY.value
-                                        ],
-                                    },
-                                    fl_ctx,
-                                )
-                                self.log_info(fl_ctx, f"Updated the schedule history of Job: {job_id}")
-
-                            if failed_clients:
-                                deployable_clients = {k: v for k, v in client_sites.items() if k not in failed_clients}
-                            else:
-                                deployable_clients = client_sites
-
-                            self._start_run(
-                                job_id=job_id,
-                                job=ready_job,
-                                client_sites=deployable_clients,
-                                fl_ctx=fl_ctx,
-                                expected_client_names=client_sites.keys(),
-                            )
-                            if failed_clients:
-                                # These sites are still registered as expected resource-statistics
-                                # participants (so their utilization roster stays complete), but they
-                                # never launch a worker process, so mark them "disabled" instead of
-                                # letting them render as "missing" for a reason the server already knows.
-                                self.resource_stats.disable_clients(job_id, failed_clients)
-                            with self.lock:
-                                self.running_jobs[job_id] = ready_job
-                            job_manager.set_status(ready_job.job_id, RunStatus.RUNNING, fl_ctx)
-                            self.log_info(fl_ctx, f"Job: {job_id} started to run, status changed to RUNNING.")
-                        except Exception as e:
-                            if job_id:
-                                with self.lock:
-                                    if job_id in self.running_jobs:
-                                        del self.running_jobs[job_id]
-                                    self._pending_client_outcomes.pop(job_id, None)
-                                try:
-                                    self._stop_run(job_id, fl_ctx)
-                                except Exception as stop_error:
-                                    self.log_error(
-                                        fl_ctx, f"Failed to stop job {job_id}: {secure_format_exception(stop_error)}"
-                                    )
-                                try:
-                                    self.resource_stats.discard_job_artifacts(job_id)
-                                except Exception as cleanup_error:
-                                    self.log_warning(
-                                        fl_ctx,
-                                        f"Failed to discard incomplete resource statistics for job ({job_id}): "
-                                        f"{secure_format_exception(cleanup_error)}",
-                                    )
-                                self.resource_stats.forget_job(job_id)
-                                try:
-                                    retire_job_traffic(
-                                        engine.get_cell(), job_id, ready_job.meta.get(JobMetaKey.JOB_CLIENTS, ())
-                                    )
-                                except Exception:
-                                    pass
-                            try:
-                                # Cancel pending reservations without freeing allocations of started clients.
-                                engine.cancel_client_resources(
-                                    {site: (True, info.token) for site, info in client_sites.items()},
-                                    {site: info.resource_requirements for site, info in client_sites.items()},
-                                    fl_ctx,
-                                )
-                            except Exception:
-                                self.log_exception(fl_ctx, f"Failed to cancel resources for job {ready_job.job_id}")
-                            with self._start_lock:
-                                if self._check_job_status(
-                                    job_manager, ready_job.job_id, RunStatus.FINISHED_ABORTED, fl_ctx
-                                ):
-                                    job_manager.set_status(ready_job.job_id, RunStatus.FAILED_TO_RUN, fl_ctx)
-
-                            deploy_detail = fl_ctx.get_prop(FLContextKey.JOB_DEPLOY_DETAIL)
-                            if deploy_detail:
-                                job_manager.update_meta(
-                                    ready_job.job_id, {JobMetaKey.JOB_DEPLOY_DETAIL.value: deploy_detail}, fl_ctx
-                                )
-
-                            self._fire_job_lifecycle_event(EventType.JOB_ABORTED, ready_job.job_id, fl_ctx)
-                            self.log_error(
-                                fl_ctx, f"Failed to run the Job ({ready_job.job_id}): {secure_format_exception(e)}"
-                            )
-                        finally:
-                            with self._start_lock:
-                                self._starting_jobs.discard(ready_job.job_id)
-            thread.join()
-        else:
+    def start(self, fl_ctx: FLContext) -> None:
+        """Starts job admission, the finalizer and the close worker. They run until the process ends."""
+        self.engine = fl_ctx.get_engine()
+        if not self._job_manager():
             self.log_error(fl_ctx, "There's no Job Manager defined. Won't be able to run the jobs.")
+            return
+        self.admission.start(fl_ctx)
+        self._spawn("job-finalizer", self._finalizer_loop)
+        self._spawn("job-close", self._close_loop)
 
-    def abort_before_start(self, job_id: str, fl_ctx: FLContext):
-        """Abort an unclaimed job; return its previous status or STARTING if startup is claimed."""
-        manager = fl_ctx.get_engine().job_def_manager
-        with self._start_lock:
-            if job_id in self._starting_jobs:
-                return self.STARTING
-            status = manager.get_job(job_id, fl_ctx).meta.get(JobMetaKey.STATUS)
-            if status in (RunStatus.SUBMITTED, RunStatus.DISPATCHED):
-                manager.set_status(job_id, RunStatus.FINISHED_ABORTED, fl_ctx)
-            return status
+    def wake_admission(self) -> None:
+        """Tells job admission that a job was stored or that a site connected."""
+        self.admission.wake()
+
+    # Stop and shutdown
+
+    def request_stop(self, job_id: str, source: StopSource, reason: str, fl_ctx: FLContext) -> StopResult:
+        """Stops a job. The stop is recorded, and stored with the job, before anything is told to stop.
+
+        The call sends no message itself, does not wait for a job process to end and does not wait for the
+        job to be closed.
+
+        Args:
+            job_id: the job
+            source: who asks
+            reason: why, as stored with the job
+            fl_ctx: FLContext
+
+        Returns: what the request did, with the status that the job has or will get
+
+        Raises:
+            RuntimeError: the job is stored as dispatched or running but this server does not track it
+        """
+        cause = EndCause(RunStatus.FINISHED_ABORTED, reason, CauseSource(source.value), self._wall())
+        job_manager = self._job_manager()
+        queued_abort_lost = False
+        while True:
+            outcome = self.registry.apply(job_id, Stop(cause))
+            reply = outcome.reply
+            if reply is not NOT_TRACKED:
+                self._run(job_id, outcome.effects)
+                gone = self.registry.wait_cause_resolved(job_id, CAUSE_RESOLVE_WAIT) is Resolved.GONE
+                if gone and reply.kind is not StopKind.ALREADY_FINISHED:
+                    # The record went away under the stop: answer from what the job is now.
+                    continue
+                return self._stop_result(job_id, reply)
+
+            if not queued_abort_lost:
+                aborted = RunStatus.FINISHED_ABORTED
+                if job_manager.transition_status(
+                    job_id, RunStatus.SUBMITTED, aborted, fl_ctx, extra_meta=cause.to_meta()
+                ):
+                    return StopResult(StopKind.ABORTED_BEFORE_START, aborted.value, aborted.value)
+                # A claim that took the job from the queue made its record before it wrote the status.
+                queued_abort_lost = True
+                continue
+
+            job = job_manager.get_job(job_id, fl_ctx)
+            status = job.meta.get(JobMetaKey.STATUS.value) if job else None
+            if status is None or status == RunStatus.SUBMITTED:
+                return StopResult(StopKind.NO_SUCH_JOB, None, None)
+            if status in (RunStatus.DISPATCHED, RunStatus.RUNNING):
+                raise RuntimeError(f"job {job_id} is stored {status} but not tracked by this server")
+            return StopResult(StopKind.ALREADY_FINISHED, status, status)
+
+    def stop_all(self, source: StopSource, reason: str, fl_ctx: FLContext) -> list:
+        """Closes job admission for good and stops every job whose final status is not stored yet.
+
+        Returns once the stop of each job is recorded and stored; it does not wait for a job to end. Never
+        raises.
+
+        Returns: ids of the jobs that had no end cause and got this one
+        """
+        job_ids = self.registry.close_admission()
+        self.admission.wake()
+        cause = EndCause(RunStatus.FINISHED_ABORTED, reason, CauseSource(source.value), self._wall())
+        stopped = []
+        for job_id in job_ids:
+            try:
+                reply = self._dispatch(job_id, Stop(cause))
+                if isinstance(reply, StopReply) and reply.kind is StopKind.STOP_ACCEPTED:
+                    stopped.append(job_id)
+            except Exception as e:
+                self._log_failure(f"job {job_id}: stop of all jobs failed", e)
+        return stopped
+
+    def jobs_blocking_shutdown(self) -> list:
+        """Returns the ids of the jobs that a shutdown or restart has to wait for."""
+        return self.registry.blocking_shutdown()
+
+    # Queries
+
+    def is_server_job_reachable(self, job_id: str) -> bool:
+        """Whether the server job process of the job was launched and has not been seen to exit."""
+        view = self.registry.view(job_id)
+        return view is not None and view.sj_live
+
+    def unpublished_job_ids(self) -> list:
+        """Returns the ids of the jobs that this server works on: every job whose final status is not stored."""
+        return [view.job_id for view in self.registry.views() if not view.published]
+
+    def cj_may_run(self, job_id: str) -> bool:
+        """Whether a client job process of the job still has a server job to work for."""
+        view = self.registry.view(job_id)
+        return view is not None and not view.boot and view.accepts_site_events
+
+    def get_abort_jobs(self, site: str, job_ids: Iterable[str]) -> list:
+        """Returns those of the jobs that the site says it runs and that it has to stop."""
+        return self.registry.abort_jobs(site, job_ids)
+
+    # Messages of the server job process and of the client sites
+
+    def on_sj_hello(self, job_id: str, version: Optional[str]) -> SJAnswer:
+        """Answers the request of a server job process for the participants of its job.
+
+        Args:
+            job_id: the job
+            version: the version that the process stated, None when it stated none
+        """
+        version_error = job_process_version_error(nvflare.__version__, version)
+        return self._dispatch(job_id, SJHello(has_version=version is not None, version_error=version_error))
+
+    def on_sj_report(self, job_id: str, outcome: str, reason: str, detail: str) -> Tuple[str, dict]:
+        """Takes the report of a server job process on how its run ended.
+
+        Returns: (cell return code, reply payload). The return code is OK only when the end cause of the job
+            is stored, or when there is nothing to store because this server does not track the process.
+        """
+        status = _STATUS_OF_OUTCOME.get(outcome) if isinstance(outcome, str) else None
+        if status is None:
+            report = SJReported(RunStatus.FINISHED_EXECUTION_EXCEPTION, f"invalid outcome '{outcome}' reported")
+        else:
+            report = SJReported(status, f"{reason}: {detail}" if detail else reason)
+        answer = self._dispatch(job_id, report)
+        if answer.tracked:
+            resolved = self.registry.wait_cause_resolved(job_id, REPORT_RESOLVE_WAIT)
+            if resolved in (Resolved.FAILED, Resolved.TIMEOUT):
+                return CellReturnCode.SERVICE_UNAVAILABLE, {}
+        return CellReturnCode.OK, _stop_directive(answer)
+
+    def on_sj_probe(self, job_id: str, roster_version: Optional[int]) -> SJAnswer:
+        """Answers a server job process that asks whether this server still owns it.
+
+        Args:
+            job_id: the job
+            roster_version: the roster version that the process holds, None when it did not say
+        """
+        return self._dispatch(job_id, SJProbe(roster_version))
+
+    def on_client_report(self, job_id: str, site: str, reason: str, detail: str, final: bool, resource_report) -> str:
+        """Takes the report of a site that its job process ended its run and will not be replaced.
+
+        Returns: what became of the resource report in the message
+        """
+        status = self._accept_resource_report(job_id, site, resource_report)
+        self._dispatch(job_id, ClientReport(site, reason, detail, final))
+        return status
+
+    def observe_site_heartbeat(self, site: str, job_ids: Iterable[str]) -> None:
+        """Takes the list of jobs that a site says it runs."""
+        for view in self.registry.views():
+            if view.accepts_site_events and site in view.participants:
+                if not self._dispatch(view.job_id, SiteHeartbeat(site, view.job_id in job_ids)):
+                    self._feed_site_state(view.job_id, site)
+
+    def _accept_resource_report(self, job_id: str, site: str, resource_report) -> str:
+        if resource_report is None:
+            return RESOURCE_REPORT_NOT_PROVIDED
+        try:
+            return self.resource_stats.accept_resource_report(job_id, site, resource_report)
+        except Exception as e:
+            self.logger.error(
+                f"Failed to accept resource report for job/client {job_id}/{site}: {secure_format_exception(e)}"
+            )
+            return RESOURCE_REPORT_SERVER_ERROR
+
+    def _feed_site_state(self, job_id: str, site: str) -> None:
+        """Tells the server job process of a started job that a site is suspected or lost."""
+        view = self.registry.view(job_id)
+        if view is not None and view.admission is None and site in view.unhealthy:
+            self.engine.notify_dead_job(job_id, site, view.unhealthy[site])
+
+    def _feed_unhealthy_sites(self, job_id: str) -> None:
+        view = self.registry.view(job_id)
+        for site in sorted(view.unhealthy) if view is not None else ():
+            self._feed_site_state(job_id, site)
+
+    # Events and effects
+
+    def _spawn(self, name: str, target, *args) -> None:
+        threading.Thread(target=target, args=args, name=name, daemon=True).start()
+
+    def _dispatch(self, job_id: str, event):
+        """Applies an event to the record of a job and carries out the effects, with no lock held.
+
+        Returns: the reply of the record to the event
+        """
+        outcome = self.registry.apply(job_id, event)
+        self._run(job_id, outcome.effects)
+        if outcome.reply is True and isinstance(event, _SITE_EVENTS):
+            self._log_site_change(job_id, event)
+        return outcome.reply
+
+    def _run(self, job_id: str, effects) -> None:
+        for effect in effects:
+            try:
+                self._effects[type(effect)](job_id, effect)
+            except Exception as e:
+                self._log_failure(f"job {job_id}: {type(effect).__name__} failed", e)
+
+    def _log_site_change(self, job_id: str, event) -> None:
+        state, reason = _site_change(event)
+        self.logger.info(f"job {job_id}: site {event.site} is {state}" + (f" ({reason})" if reason else ""))
+        self._feed_site_state(job_id, event.site)
+
+    def _persist_cause(self, job_id: str, effect: PersistCause) -> None:
+        cause = effect.cause
+        self.logger.info(f"job {job_id}: ends as {cause.status.value} ({cause.source.value}): {cause.reason}")
+        stored = False
+        try:
+            stored = self._write_cause(job_id, cause, CAUSE_PERSIST_ATTEMPTS)
+        finally:
+            # What follows from the cause is released also when it could not be stored.
+            self._dispatch(job_id, CausePersisted(stored))
+
+    def _write_cause(self, job_id: str, cause: EndCause, attempts: int) -> bool:
+        """Writes the end cause to the job store. Returns whether it is stored; never raises."""
+        for attempt in range(1, attempts + 1):
+            try:
+                with self.engine.new_context() as fl_ctx:
+                    if self._job_manager().update_meta(job_id, cause.to_meta(), fl_ctx) is not False:
+                        return True
+                self.logger.error(f"job {job_id}: cannot store the end cause: the job is no longer stored")
+                return False
+            except Exception as e:
+                self.logger.error(
+                    f"job {job_id}: cannot store the end cause (attempt {attempt} of {attempts}): "
+                    f"{secure_format_exception(e)}"
+                )
+            if attempt < attempts:
+                time.sleep(CAUSE_PERSIST_PAUSE)
+        return False
+
+    def _persist_sj_exit(self, job_id: str, effect: PersistSJExit) -> None:
+        with self.engine.new_context() as fl_ctx:
+            self._job_manager().update_meta(job_id, {JobMetaKey.SJ_EXIT.value: effect.value}, fl_ctx)
+
+    def _start_watcher(self, job_id: str, effect: StartWatcher) -> None:
+        try:
+            self._spawn(f"sj-watch-{job_id}", self._watch_sj, job_id, effect.handle)
+        except Exception as e:
+            self._log_failure(f"job {job_id}: cannot watch the server job process", e)
+            self._dispatch(job_id, WatchFailed())
+
+    def _stop_sj(self, job_id: str, effect: StopSJ) -> None:
+        command = Shareable()
+        command.set_header(ServerCommandKey.REASON, effect.reason)
+        self.engine.send_command_to_child_runner_process(
+            job_id=job_id, command_name=AdminCommandNames.ABORT, command_data=command, timeout=0.0, optional=True
+        )
+
+    def _stop_clients(self, job_id: str, effect: StopClients) -> None:
+        request = Message(topic=TrainingTopic.ABORT, body="")
+        request.set_header(RequestHeader.JOB_ID, job_id)
+        request.set_header(RequestHeader.REASON, effect.reason)
+        send_to_sites(self.engine, effect.sites, request)
+
+    def _start_terminate(self, job_id: str, effect: TerminateSJ) -> None:
+        self._spawn(f"sj-terminate-{job_id}", self._terminate_sj, job_id, effect.handle, effect.why)
+
+    def _terminate_sj(self, job_id: str, handle: JobHandleSpec, why: str) -> None:
+        self.logger.info(f"job {job_id}: terminating the server job process ({why})")
+        try:
+            handle.terminate()
+        except Exception as e:
+            self._log_failure(f"job {job_id}: cannot terminate the server job process", e)
+
+    # Finalizer and watcher of the server job process
+
+    def _finalizer_loop(self) -> None:
+        while True:
+            try:
+                due = self.registry.wait_due()
+            except Exception as e:
+                self._log_failure("cannot wait for the next job deadline", e)
+                time.sleep(WORKER_ERROR_PAUSE)
+                continue
+            self._tick(due)
+
+    def _tick(self, job_ids) -> None:
+        for job_id in job_ids:
+            try:
+                self._dispatch(job_id, Tick())
+            except Exception as e:
+                self._log_failure(f"job {job_id}: cannot apply a deadline", e)
+
+    def _watch_sj(self, job_id: str, handle: JobHandleSpec) -> None:
+        """Waits for the server job process of a job to exit and applies its exit code."""
+        pause = WATCH_RETRY_START
+        while True:
+            try:
+                handle.wait()
+                code = handle.poll()
+                break
+            except Exception as e:
+                self.logger.error(f"job {job_id}: waiting for the server job failed: {secure_format_exception(e)}")
+                view = self.registry.view(job_id)
+                if view is None or view.sj_exit is not None:
+                    return
+                time.sleep(pause)
+                pause = min(pause * 2, WATCH_RETRY_MAX)
+        try:
+            self._remove_tensor_offload_leftovers(job_id)
+        except Exception as e:
+            self._log_failure(f"job {job_id}: cannot remove tensor offload leftovers", e)
+        self._dispatch(job_id, SJExited(None if code == JobReturnCode.UNKNOWN else code))
+
+    def _remove_tensor_offload_leftovers(self, job_id: str) -> None:
+        # A killed or fail-fast job process skips its own tensor offload cleanup.
+        prefix = os.path.join(tempfile.gettempdir(), server_root_dir_prefix(self.workspace_root, job_id))
+        for root_dir in glob.glob(glob.escape(prefix) + "*"):
+            self.logger.warning(f"Job: {job_id} exited without removing tensor offload dir {root_dir}; removing it")
+            shutil.rmtree(root_dir, ignore_errors=True)
+
+    # Close worker
+
+    def _close_loop(self) -> None:
+        while True:
+            try:
+                job_id = self.registry.next_to_close()
+            except Exception as e:
+                self._log_failure("cannot wait for the next job to close", e)
+                time.sleep(WORKER_ERROR_PAUSE)
+                continue
+            self._close_one(job_id)
+
+    def _close_one(self, job_id: str) -> None:
+        """Closes a job that the registry handed out for closing: every way out reports back to the record."""
+        stage, view = CloseStage.PREPARE, None
+        try:
+            view = self.registry.view(job_id)
+            job_manager, workspace = self._job_manager(), self.engine.get_workspace()
+            with self.engine.new_context() as fl_ctx:
+                fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, job_id, sticky=False)
+                if view.cause_persist is False:
+                    self._dispatch(job_id, CausePersisted(self._write_cause(job_id, view.end_cause, attempts=1)))
+                state = view.archive
+                if view.has_workspace and state is ArchiveState.NONE:
+                    stage = CloseStage.STATS
+                    if not view.stats_done:
+                        self._finalize_resource_stats(view, workspace.get_run_dir(job_id))
+                        self._dispatch(job_id, CloseProgress(stats_done=True))
+                    stage = CloseStage.ARCHIVE
+                    try:
+                        state = archive_workspace(job_manager, workspace, job_id, view.participants, fl_ctx)
+                    except ArchivePlatformUnsupported as e:
+                        self.logger.error(
+                            f"Cannot archive workspace for finished job ({job_id}) on this platform. "
+                            f"Workspace sources were retained. {secure_format_exception(e)}"
+                        )
+                        state = ArchiveState.SKIPPED
+                    self._dispatch(job_id, CloseProgress(archive=state))
+                stage = CloseStage.CLEANUP
+                if state is ArchiveState.STORED and not view.skip_cleanup:
+                    remove_archive_sources(workspace, job_id)
+                    state = ArchiveState.DONE
+                stage = CloseStage.PUBLISH
+                published = job_manager.transition_status(
+                    job_id,
+                    (RunStatus.DISPATCHED, RunStatus.RUNNING),
+                    view.end_cause.status,
+                    fl_ctx,
+                    extra_meta=self._final_meta(view, state),
+                )
+                if not published:
+                    self.logger.error(f"job {job_id}: status was not DISPATCHED or RUNNING when the job was closed")
+            self._dispatch(job_id, Published(published))
+        except Exception as e:
+            self._close_failed(job_id, stage, e)
+            return
+        self.logger.info(f"job {job_id}: finished as {view.end_cause.status.value}")
+        self._after_publish(view)
+
+    def _close_failed(self, job_id: str, stage: str, error: Exception) -> None:
+        text = secure_format_exception(error)
+        self.logger.error(f"job {job_id}: closing the job failed at stage '{stage}': {text}")
+        secure_log_traceback(self.logger)
+        try:
+            self._dispatch(job_id, CloseFailed(stage, text))
+        except Exception as e:
+            self._log_failure(f"job {job_id}: cannot record the failed close", e)
 
     @staticmethod
-    def _check_job_status(job_manager, job_id, job_run_status, fl_ctx: FLContext):
-        reload_job = job_manager.get_job(job_id, fl_ctx)
-        return reload_job.meta.get(JobMetaKey.STATUS) != job_run_status
+    def _final_meta(view: RecordView, archive: ArchiveState) -> dict:
+        meta = {**view.end_cause.to_meta(), **archive_meta(archive)}
+        if view.sj_exit is not None:
+            meta[JobMetaKey.SJ_EXIT.value] = view.sj_exit.to_meta(view.sj_post_run_error)
+        return meta
 
-    def stop(self):
-        self.ask_to_stop = True
+    def _finalize_resource_stats(self, view: RecordView, run_dir: str) -> None:
+        """Builds the resource statistics of the job in its run folder. Never raises: they are optional."""
+        job_id = view.job_id
+        try:
+            if view.boot:
+                # The reports that an earlier server parent accepted are gone with it.
+                self.resource_stats.discard_run_artifacts(run_dir)
+            elif view.stats:
+                self._accept_server_resource_report(job_id, view.generation, run_dir)
+                self.resource_stats.finalize_job(job_id)
+        except Exception as e:
+            self._log_failure(f"Failed to finalize resource statistics for job ({job_id})", e)
+            try:
+                self.resource_stats.discard_job_artifacts(job_id)
+            except Exception as cleanup_error:
+                self._log_failure(f"Failed to discard incomplete resource statistics for job ({job_id})", cleanup_error)
 
-    def stop_run(self, job_id: str, fl_ctx: FLContext):
-        self._stop_run(job_id, fl_ctx)
-        return self.mark_run_aborted(job_id, fl_ctx)
+    def _accept_server_resource_report(self, job_id: str, generation: str, run_dir: str) -> None:
+        """Takes the resource report that the server job process of this launch left in the run folder."""
+        try:
+            try:
+                handoff = read_terminal_handoff(run_dir, expected_generation=generation)
+            finally:
+                remove_terminal_handoff(run_dir, expected_generation=generation)
+            report = assemble_participant_summary(
+                job_id=job_id, participant_name=SiteType.SERVER, child_handoff=handoff
+            )
+            status = self.resource_stats.accept_resource_report(
+                job_id, SiteType.SERVER, {"participant_summary": canonical_json_bytes(report)}
+            )
+            if status not in {RESOURCE_REPORT_ACCEPTED, RESOURCE_REPORT_DUPLICATE}:
+                self.logger.warning(f"Server resource report for job ({job_id}) was {status}")
+        except Exception as e:
+            # A failed server observation must not discard accepted client reports.
+            self._log_failure(f"Failed to collect server resource statistics for job ({job_id})", e)
 
-    def mark_run_aborted(self, job_id: str, fl_ctx: FLContext):
-        job = self.running_jobs.get(job_id)
-        if job:
-            self.log_info(fl_ctx, f"Stop the job run: {job_id}")
-            fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, job.job_id, sticky=False)
-            job.run_aborted = True
-            return ""
-        else:
-            self.log_info(fl_ctx, f"Job {job_id} is not running. It can not be stopped.")
-            return f"Job {job_id} is not running."
+    def _after_publish(self, view: RecordView) -> None:
+        """What follows the stored final status of a job. Each part is tried once."""
+        job_id = view.job_id
+        for what, part in (
+            ("retire the message traffic", self._retire_traffic),
+            ("forget the resource statistics", self._forget_resource_stats),
+            ("remove the deployed app from the sites that never ran the job", self._delete_unstarted_runs),
+            ("fire the job events", self._fire_terminal_events),
+        ):
+            try:
+                part(view)
+            except Exception as e:
+                self._log_failure(f"job {job_id}: cannot {what}", e)
+        self.wake_admission()
 
-    def fail_run(self, job_id: str, process_return_code: int, fl_ctx: FLContext):
-        engine = fl_ctx.get_engine()
-        with self.lock:
-            with engine.lock:
-                if job_id not in self.running_jobs and job_id not in engine.run_processes:
-                    job_is_active = False
-                else:
-                    job_is_active = True
-                    # Keep this synchronized with ServerEngine.wait_for_complete(), which
-                    # may record the SJ's own exit code at the same time.
-                    run_process = engine.exception_run_processes.get(job_id)
-                    if run_process is None:
-                        run_process = engine.run_processes.get(job_id)
-                    if run_process is None:
-                        run_process = {RunProcessKey.PARTICIPANTS: {}}
-                    existing_code = run_process.get(RunProcessKey.PROCESS_RETURN_CODE)
-                    if existing_code != ProcessExitCode.INFRASTRUCTURE_ERROR and (
-                        existing_code is None or process_return_code != JobReturnCode.ABORTED
-                    ):
-                        run_process[RunProcessKey.PROCESS_RETURN_CODE] = process_return_code
-                    engine.exception_run_processes[job_id] = run_process
-            if not job_is_active:
-                self.log_info(fl_ctx, f"Job {job_id} is not running. It can not be failed.")
-                return f"Job {job_id} is not running."
-            # Cancel immediately. An existing deadline also caps the shorter statistics wait.
-            self._pending_client_outcomes.pop(job_id, None)
-        self._stop_run(job_id, fl_ctx)
+    def _retire_traffic(self, view: RecordView) -> None:
+        retire_job_traffic(self.engine.get_cell(), view.job_id, view.job_clients)
 
-        job = self.running_jobs.get(job_id)
-        if job:
-            self.log_info(fl_ctx, f"Fail the job run: {job_id}")
-            fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, job.job_id, sticky=False)
-            return ""
-        else:
-            self.log_info(fl_ctx, f"Job {job_id} is not running. It can not be failed.")
-            return f"Job {job_id} is not running."
+    def _forget_resource_stats(self, view: RecordView) -> None:
+        self.resource_stats.forget_job(view.job_id)
 
-    def stop_all_runs(self, fl_ctx: FLContext):
-        engine = fl_ctx.get_engine()
-        for job_id in engine.run_processes.keys():
-            self.stop_run(job_id, fl_ctx)
+    def _delete_unstarted_runs(self, view: RecordView) -> None:
+        request = Message(topic=TrainingTopic.DELETE_RUN, body="")
+        request.set_header(RequestHeader.JOB_ID, view.job_id)
+        send_to_sites(self.engine, sorted(view.unstarted_sites), request)
 
-        self.log_info(fl_ctx, "Stop all the running jobs.")
-        # also stop the job runner
-        self.ask_to_stop = True
+    def _fire_terminal_events(self, view: RecordView) -> None:
+        if view.boot:
+            # No component of this process saw the job start.
+            return
+        job_id = view.job_id
+        with self.engine.new_context() as fl_ctx:
+            fl_ctx.set_prop(FLContextKey.CURRENT_JOB_ID, job_id, sticky=False)
+            if not view.started or view.end_cause.status == RunStatus.FINISHED_ABORTED:
+                self.fire_job_event(EventType.JOB_ABORTED, job_id, fl_ctx)
+            if view.started:
+                self.fire_job_event(EventType.JOB_COMPLETED, job_id, fl_ctx)
+
+    def fire_job_event(self, event_type: str, job_id: str, fl_ctx: FLContext) -> None:
+        """Fires a job event with the id of the job as its data."""
+        self.fire_event_with_data(event_type, fl_ctx, FLContextKey.EVENT_DATA, {JobMetaKey.JOB_ID.value: job_id})
+
+    # Helpers
+
+    def _job_manager(self):
+        return self.engine.get_component(SystemComponents.JOB_MANAGER)
+
+    def _stop_result(self, job_id: str, reply: StopReply) -> StopResult:
+        view = self.registry.view(job_id)
+        # A record that is gone by now was closed with the status that the reply names.
+        stored = view.stored_status if view is not None else reply.verdict
+        return StopResult(reply.kind, stored.value, reply.verdict.value)
+
+    def _log_failure(self, text: str, error: Exception) -> None:
+        self.logger.error(f"{text}: {secure_format_exception(error)}")
+        secure_log_traceback(self.logger)
